@@ -364,17 +364,109 @@ impl<'a> TsFile<'a> {
         self.node(value, ctx.nested());
     }
 
+    /// An anonymous keyword token among `n`'s children (`?`, `readonly`, `static`).
+    fn has_token(&self, n: Node<'a>, token: &str) -> bool {
+        let mut c = n.walk();
+        let found = n.children(&mut c).any(|k| !k.is_named() && k.kind() == token);
+        found
+    }
+
+    /// A member a type declares: an interface's property, a class's field. A
+    /// member that holds a function is that function, declared as one.
+    fn member_field(&self, n: Node<'a>, in_class: bool) -> Option<FieldNode> {
+        let name = n.child_by_field_name("name").or_else(|| n.child_by_field_name("property"))?;
+        if name.kind() == "computed_property_name" {
+            return None;
+        }
+        let value = n.child_by_field_name("value");
+        if value.is_some_and(|v| FUNCTION_VALUES.contains(&v.kind())) {
+            return None;
+        }
+        let mut attributes = self.decorators(n);
+        for token in ["declare", "abstract", "static", "override", "readonly"] {
+            if self.has_token(n, token) {
+                attributes.push(token.to_string());
+            }
+        }
+        let text = self.text(name);
+        Some(FieldNode {
+            name: if name.kind() == "string" { unquote(text) } else { text.to_string() },
+            type_annotation: n.child_by_field_name("type").map(|t| self.type_text(t)),
+            visibility: if in_class { self.member_visibility(n, name) } else { Visibility::Public },
+            is_embedded: false,
+            doc_comment: self.doc(n),
+            attributes,
+            location: Some(self.loc(name, n)),
+            initializer: value.map(|v| self.text(v).to_string()),
+            is_optional: self.has_token(n, "?"),
+        })
+    }
+
+    /// The members a class body declares, and the ones its constructor
+    /// assigns to `this` (`this.x = value`), typed by a JSDoc `@type {T}`.
+    fn class_fields(&self, body: Node<'a>) -> Vec<FieldNode> {
+        // Declarations first, wherever they stand: a field declared after the
+        // constructor that assigns it is that one member.
+        let mut c = body.walk();
+        let members: Vec<Node> = body.named_children(&mut c).collect();
+        let mut out: Vec<FieldNode> = members
+            .iter()
+            .filter(|m| matches!(m.kind(), "public_field_definition" | "field_definition"))
+            .filter_map(|m| self.member_field(*m, true))
+            .collect();
+        for m in members {
+            match m.kind() {
+                "method_definition" if m.child_by_field_name("name").is_some_and(|n| self.text(n) == "constructor") => {
+                    let Some(block) = m.child_by_field_name("body") else { continue };
+                    let mut k = block.walk();
+                    for stmt in block.named_children(&mut k).filter(|s| s.kind() == "expression_statement") {
+                        let mut sk = stmt.walk();
+                        let Some(assign) = stmt.named_children(&mut sk).next().filter(|a| a.kind() == "assignment_expression") else { continue };
+                        let Some(left) = assign.child_by_field_name("left").filter(|l| l.kind() == "member_expression") else { continue };
+                        if !left.child_by_field_name("object").is_some_and(|o| o.kind() == "this") {
+                            continue;
+                        }
+                        let Some(prop) = left.child_by_field_name("property") else { continue };
+                        let name = self.text(prop).to_string();
+                        if out.iter().any(|f| f.name == name) {
+                            continue;
+                        }
+                        let doc = self.doc(stmt);
+                        let jsdoc_type = stmt
+                            .prev_named_sibling()
+                            .filter(|p| p.kind() == "comment" && self.text(*p).starts_with("/**"))
+                            .and_then(|p| jsdoc_tag_type(self.text(p), "@type"));
+                        out.push(FieldNode {
+                            visibility: if prop.kind() == "private_property_identifier" { Visibility::Private } else { Visibility::Public },
+                            name,
+                            type_annotation: jsdoc_type,
+                            is_embedded: false,
+                            doc_comment: doc,
+                            attributes: Vec::new(),
+                            location: Some(self.loc(prop, stmt)),
+                            initializer: assign.child_by_field_name("right").map(|r| self.text(r).to_string()),
+                            is_optional: false,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn class(&mut self, n: Node<'a>, ctx: Ctx) {
         let Some(name) = n.child_by_field_name("name") else { return };
         let mut attributes = self.decorators(n);
         if n.kind() == "abstract_class_declaration" {
             attributes.push("abstract".to_string());
         }
+        let fields = n.child_by_field_name("body").map(|b| self.class_fields(b)).unwrap_or_default();
         self.out.push(AstNode::Struct(StructNode {
             name: self.text(name).to_string(),
             visibility: Self::vis(ctx.exported),
             generics: self.generics(n),
-            fields: vec![],
+            fields,
             is_tuple: false,
             is_unit: false,
             doc_comment: self.doc(n),
@@ -391,12 +483,19 @@ impl<'a> TsFile<'a> {
             let mut k = clause.walk();
             supertraits.extend(clause.named_children(&mut k).map(|t| self.one_line(t)));
         }
+        let mut items = Vec::new();
+        if let Some(body) = n.child_by_field_name("body") {
+            let mut k = body.walk();
+            for m in body.named_children(&mut k).filter(|m| m.kind() == "property_signature") {
+                items.extend(self.member_field(m, false).map(TraitItem::Field));
+            }
+        }
         self.out.push(AstNode::Trait(TraitNode {
             name: self.text(name).to_string(),
             visibility: Self::vis(ctx.exported),
             generics: self.generics(n),
             supertraits,
-            items: vec![],
+            items,
             is_unsafe: false,
             is_auto: false,
             doc_comment: self.doc(n),
@@ -560,6 +659,28 @@ fn unquote(s: &str) -> String {
 
 /// The text of a JSDoc comment: delimiters and leading stars removed, blank
 /// lines at both ends dropped.
+/// The type of a JSDoc tag (`@type {T}`, `@property {T}`): the text between
+/// its braces, nested braces included.
+pub fn jsdoc_tag_type(raw: &str, tag: &str) -> Option<String> {
+    let at = raw.find(&format!("{tag} {{")).or_else(|| raw.find(&format!("{tag}{{")))?;
+    let rest = &raw[at + tag.len()..];
+    let open = rest.find('{')?;
+    let mut depth = 0;
+    for (i, c) in rest[open..].char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(rest[open + 1..open + i].trim().to_string()).filter(|t| !t.is_empty());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn clean_jsdoc(raw: &str) -> String {
     let body = raw.trim().trim_start_matches("/**").trim_end_matches("*/");
     let lines: Vec<String> = body.lines().map(|l| l.trim().trim_start_matches('*').trim().to_string()).collect();

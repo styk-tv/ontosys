@@ -371,6 +371,8 @@ pub async fn run(
     crate::graph::go_members::member_triples(project_id, &go_modules, &mut triples);
     // Python: what each class attribute's annotation names
     crate::graph::py_members::member_triples(&py_files, &mut triples);
+    // TypeScript and JavaScript: what each member's type names
+    crate::graph::js_members::member_triples(&mut triples);
     triples.canonicalize();
 
     build_pb.finish_with_message("Graph built");

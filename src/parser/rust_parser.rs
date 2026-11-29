@@ -372,6 +372,7 @@ impl<'a> RsFile<'a> {
                         attributes: attrs,
                         location: Some(self.loc(name.unwrap_or(f), f)),
                         initializer: None,
+                        is_optional: false,
                     });
                 }
             }
@@ -394,6 +395,7 @@ impl<'a> RsFile<'a> {
                                 attributes: std::mem::take(&mut attrs),
                                 location: Some(self.loc(k, k)),
                                 initializer: None,
+                                is_optional: false,
                             });
                         }
                     }

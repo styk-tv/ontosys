@@ -381,3 +381,96 @@ fn python_class_attributes_are_members_with_shape_and_type_links() {
     // the other file's class has its member too
     assert_eq!(one(&py, "/common.py/struct/Address/field/street", &ann), "str");
 }
+
+const MODEL_TS: &str = r#"interface Owner {
+  name: string;
+}
+
+export class Model {
+  /** Its id. */
+  @Column() id: number = 0;
+  readonly tags?: Set<string>;
+  private owner: Owner | undefined;
+  handler = () => 1;
+  static count: Record<string, Owner[]> = {};
+}
+
+export class Later {
+  constructor() { this.x = 1; }
+  x: number;
+}
+
+interface T { t: number }
+class Box<T> { item: T; }
+"#;
+
+#[test]
+fn typescript_interface_members_and_class_fields() {
+    let ts = build("ts", &[("model.ts", MODEL_TS)]);
+    let (shape, base, rf, opt) = (format!("{OC}typeShape"), format!("{OC}baseType"), format!("{OC}typeRef"), format!("{OC}isOptional"));
+    let (ann, doc, attr) = (format!("{CODE}typeAnnotation"), format!("{CODE}documentation"), format!("{CODE}hasAttribute"));
+    let f = |n: &str| format!("/spec.ts/trait/Spec/field/{n}");
+    assert_eq!(one(&ts, &f("name"), &ann), "string");
+    assert_eq!(one(&ts, &f("name"), &doc), "The name of the thing. @minLength 1");
+    assert_eq!(one(&ts, &f("name"), &base), "string");
+    assert_eq!(one(&ts, &f("replicas"), &opt), "true");
+    assert_eq!(one(&ts, &f("replicas"), &ann), "number");
+    assert!(texts(&ts, &f("name"), &opt).is_empty(), "name is required");
+    assert_eq!((one(&ts, &f("tags"), &shape), one(&ts, &f("tags"), &base)), ("list".into(), "string".into()));
+    assert_eq!(link(&ts, &f("mode"), &rf), "spec.ts/type/Mode");
+    assert_eq!(one(&ts, &f("name"), &format!("{CODE}startLine")), "6");
+
+    let m = |n: &str| format!("/model.ts/struct/Model/field/{n}");
+    assert_eq!(one(&ts, &m("id"), &ann), "number");
+    assert_eq!(one(&ts, &m("id"), &format!("{OC}initializer")), "0");
+    assert_eq!(one(&ts, &m("id"), &doc), "Its id.");
+    assert!(texts(&ts, &m("id"), &attr).contains(&"@Column()".to_string()));
+    assert_eq!(one(&ts, &m("tags"), &opt), "true");
+    assert!(texts(&ts, &m("tags"), &attr).contains(&"readonly".to_string()));
+    assert_eq!((one(&ts, &m("tags"), &shape), one(&ts, &m("tags"), &base)), ("list".into(), "string".into()));
+    assert_eq!((one(&ts, &m("owner"), &shape), one(&ts, &m("owner"), &base)), ("optional".into(), "Owner".into()));
+    assert_eq!(link(&ts, &m("owner"), &rf), "model.ts/trait/Owner");
+    assert_eq!(one(&ts, &m("owner"), &format!("{CODE}visibility")), "private");
+    assert_eq!((one(&ts, &m("count"), &shape), one(&ts, &m("count"), &base)), ("map list".into(), "Owner".into()));
+    assert!(texts(&ts, &m("count"), &attr).contains(&"static".to_string()));
+    // a field declared after the constructor that assigns it is one member: the declaration
+    let x = "/model.ts/struct/Later/field/x";
+    assert_eq!(one(&ts, x, &format!("{CODE}startLine")), "16");
+    assert_eq!(one(&ts, x, &ann), "number");
+    // a class's type parameter is not the interface of the same name
+    assert_eq!(one(&ts, "/model.ts/struct/Box/field/item", &base), "T");
+    assert!(links(&ts, "/model.ts/struct/Box/field/item", &rf).is_empty());
+    // a field that holds a function is the function, not a member
+    assert!(texts(&ts, &m("handler"), &ann).is_empty() && links(&ts, "/model.ts/struct/Model", &format!("http://codeontology.org/ontology/hasField")).iter().all(|l| !l.ends_with("/handler")));
+}
+
+const WIDGET_JS: &str = r#"class Widget {
+  size = 3;
+  #secret = "x";
+  constructor(a) {
+    this.a = a;
+    this.b.c = 1;
+  }
+  method() {
+    this.late = 2;
+  }
+}
+"#;
+
+#[test]
+fn javascript_class_fields_and_constructor_assignments_are_members() {
+    let js = build("js", &[("widget.js", WIDGET_JS)]);
+    let init = format!("{OC}initializer");
+    let w = |n: &str| format!("/widget.js/struct/Widget/field/{n}");
+    assert_eq!(one(&js, &w("size"), &init), "3");
+    // `#` is percent-encoded in an IRI
+    assert_eq!(one(&js, &w("%23secret"), &format!("{CODE}visibility")), "private");
+    assert_eq!(one(&js, &w("a"), &init), "a");
+    let fields = links(&js, "/widget.js/struct/Widget", "http://codeontology.org/ontology/hasField");
+    assert!(!fields.iter().any(|l| l.ends_with("/b") || l.ends_with("/late")), "{fields:?}");
+    // the fixture's constructor assignment, typed by its JSDoc @type
+    let s = "/spec.js/struct/Spec/field/name";
+    assert_eq!(one(&js, s, &init), "name");
+    assert_eq!(one(&js, s, &format!("{CODE}typeAnnotation")), "string");
+    assert_eq!(one(&js, s, &format!("{CODE}documentation")), "The name of the thing. @type {string}");
+}

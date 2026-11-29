@@ -252,6 +252,8 @@ pub struct TraitNode {
 #[derive(Debug, Clone)]
 pub enum TraitItem {
     Method(FunctionNode),
+    /// A member an interface declares (TypeScript `name: T;`)
+    Field(FieldNode),
     Type(AssociatedType),
     Const(ConstNode),
 }
@@ -335,6 +337,8 @@ pub struct FieldNode {
     pub location: Option<SourceLocation>,
     /// The text after its `=`, as written (a Python class attribute's value)
     pub initializer: Option<String>,
+    /// The syntax marks it optional (TypeScript `name?:`, JSDoc `[name]`)
+    pub is_optional: bool,
 }
 
 /// Generic parameter

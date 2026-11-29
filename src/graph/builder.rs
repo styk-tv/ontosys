@@ -535,6 +535,9 @@ impl GraphBuilder {
                 TraitItem::Method(f) => {
                     self.process_function(f, &trait_iri)?;
                 }
+                TraitItem::Field(f) => {
+                    self.process_field(f, &trait_iri)?;
+                }
                 TraitItem::Type(t) => {
                     self.process_associated_type(t, &trait_iri)?;
                 }
@@ -860,6 +863,10 @@ impl GraphBuilder {
 
         if let Some(value) = &field.initializer {
             self.add_initializer(&field_iri, value);
+        }
+
+        if field.is_optional {
+            self.triples.add(Triple::new(field_iri.clone(), OC.iri("isOptional"), Literal::boolean(true)));
         }
 
         if let Some(loc) = &field.location {

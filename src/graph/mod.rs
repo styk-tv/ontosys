@@ -5,6 +5,7 @@
 mod builder;
 pub mod go_members;
 pub mod py_members;
+pub mod js_members;
 mod store;
 pub mod docs_builder;
 

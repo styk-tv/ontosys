@@ -212,6 +212,7 @@ impl<'a> PyFile<'a> {
                 attributes: Vec::new(),
                 location: Some(SourceLocation::new(self.path, s.row + 1, s.column, e.row + 1, e.column)),
                 initializer: assign.child_by_field_name("right").map(|r| self.text(r).to_string()),
+                is_optional: false,
             });
         }
         out

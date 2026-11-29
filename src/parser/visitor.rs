@@ -50,6 +50,7 @@ pub trait AstVisitor {
                 TraitItem::Method(f) => self.visit_function(f),
                 TraitItem::Type(t) => self.visit_associated_type(t),
                 TraitItem::Const(c) => self.visit_const(c),
+                TraitItem::Field(_) => {}
             }
         }
     }
