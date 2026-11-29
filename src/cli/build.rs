@@ -373,6 +373,8 @@ pub async fn run(
     crate::graph::py_members::member_triples(&py_files, &mut triples);
     // TypeScript and JavaScript: what each member's type names
     crate::graph::js_members::member_triples(&js_files, &mut triples);
+    // Rust: what each struct field's type names
+    crate::graph::rs_members::member_triples(&rs_files, &mut triples);
     triples.canonicalize();
 
     build_pb.finish_with_message("Graph built");

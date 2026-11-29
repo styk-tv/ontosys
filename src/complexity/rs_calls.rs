@@ -336,6 +336,30 @@ impl<'a> RsResolver<'a> {
         cur
     }
 
+    /// The type a path written in `file`, inside inline modules `mod_path`,
+    /// names: `(file, inline module path, name)` of its declaration, when
+    /// exactly one answers to it (`use`s, globs, `crate::`, `super::`, the
+    /// workspace's crates followed as calls are).
+    pub fn type_named(&self, file: &str, mod_path: &[String], path: &str) -> Option<(String, Vec<String>, String)> {
+        let segs: Vec<String> = path.split("::").map(|s| s.trim().to_string()).collect();
+        if segs.iter().any(|s| s.is_empty()) {
+            return None;
+        }
+        let ctxs = self.ctx(file, mod_path);
+        if ctxs.is_empty() {
+            return None;
+        }
+        let ents = self.resolve_segs(&ctxs, &[], &segs);
+        // a cfg choice between a type of the repository and one outside it
+        if ents.iter().any(|e| matches!(e, Ent::External(_))) {
+            return None;
+        }
+        let mut found: Vec<TypeRef> = ents.into_iter().filter_map(|e| if let Ent::Type(t) = e { Some(t) } else { None }).collect();
+        found.sort();
+        found.dedup();
+        (found.len() == 1).then(|| found.remove(0))
+    }
+
     // ---- names -----------------------------------------------------------------------
 
     /// What `name` is in module `m`: what it declares, what it imports, its globs, the crates.

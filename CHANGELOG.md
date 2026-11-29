@@ -34,6 +34,21 @@
   - Each import states the name it takes from its module (`oc:importedName`);
     Python's and Rust's imports state it too.
   - TypeScript and JavaScript import IRIs change accordingly.
+- **Rust fields state what their type names.**
+  - Each field gets its wrappers outer to inner (`Option` is optional;
+    `Vec`, the sets, arrays and slices are list; `HashMap` and `BTreeMap`
+    are map; `&`, `Box`, `Rc` and `Arc` are pointer) and the path inside
+    them.
+  - A struct, enum, trait or type alias of the repository is linked by the
+    call resolver's own `use` and module resolution, read in the module the
+    struct is declared in (inline `mod`s included). The `use` the path is
+    written through is linked too.
+  - A `cfg` choice links to neither alternative: two declarations of one
+    name, or a repository type against an outside one.
+  - Type aliases of one name in one file (`cfg` alternatives) are now two
+    nodes, not one with merged facts.
+  - Measured against rust-analyzer on fd, ripgrep, bat and tokio: 907 links,
+    none wrong.
 
 ## 0.11 — record types read whole, identities that survive edits
 

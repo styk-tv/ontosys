@@ -988,7 +988,8 @@ impl GraphBuilder {
     }
 
     fn process_type_alias(&mut self, node: &TypeAliasNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let alias_iri = Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name)));
+        // two aliases of one name (cfg alternatives) are two nodes
+        let alias_iri = self.claim(Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name))), node.location.as_ref());
 
         // Type triple
         self.triples.add(Triple::new(

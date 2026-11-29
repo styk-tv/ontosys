@@ -528,3 +528,75 @@ fn typescript_member_types_resolve_through_imports() {
     let via = link(&ts, f, &format!("{OC}typeVia"));
     assert!(via.starts_with("spec.ts/import/"), "{via}");
 }
+
+const HOLDER_RS: &str = r#"use std::collections::HashMap;
+
+pub struct Inner;
+pub struct Leaf;
+
+pub struct Holder<T> {
+    pub item: T,
+    pub boxed: Box<Inner>,
+    pub map: HashMap<String, Vec<Inner>>,
+    pub maybe: Option<Box<Inner>>,
+}
+
+pub mod inner {
+    pub struct Leaf;
+    pub struct Tree {
+        pub leaf: Leaf,
+    }
+}
+
+#[cfg(feature = "a")]
+pub type Clock = u8;
+#[cfg(not(feature = "a"))]
+pub type Clock = ();
+pub struct UsesClock {
+    pub c: Clock,
+}
+
+pub mod pl {
+    pub struct Condvar;
+}
+#[cfg(feature = "pl")]
+use self::pl::Condvar;
+#[cfg(not(feature = "pl"))]
+use std::sync::Condvar;
+pub struct Waits {
+    pub cv: Condvar,
+    pub direct: pl::Condvar,
+}
+"#;
+
+#[test]
+fn rust_fields_state_their_shape_and_link_through_uses_and_modules() {
+    let rs = build("rs", &[("src/holder.rs", HOLDER_RS)]);
+    let (shape, base, rf, via) = (format!("{OC}typeShape"), format!("{OC}baseType"), format!("{OC}typeRef"), format!("{OC}typeVia"));
+    let f = |n: &str| format!("/src/spec.rs/struct/Spec/field/{n}");
+    assert_eq!(one(&rs, &f("name"), &base), "String");
+    assert!(links(&rs, &f("name"), &rf).is_empty(), "String is std's");
+    assert_eq!((one(&rs, &f("replicas"), &shape), one(&rs, &f("replicas"), &base)), ("optional".into(), "u32".into()));
+    assert_eq!((one(&rs, &f("tags"), &shape), one(&rs, &f("tags"), &base)), ("list".into(), "String".into()));
+    assert_eq!(link(&rs, &f("mode"), &rf), "src/spec.rs/enum/Mode");
+    assert_eq!((one(&rs, &f("address"), &shape), one(&rs, &f("address"), &base)), ("optional".into(), "Addr".into()));
+    assert_eq!(link(&rs, &f("address"), &rf), "src/common.rs/struct/Address");
+    assert!(link(&rs, &f("address"), &via).starts_with("src/spec.rs/import/"));
+
+    let h = |n: &str| format!("/src/holder.rs/struct/Holder/field/{n}");
+    assert_eq!(one(&rs, &h("item"), &base), "T");
+    assert!(links(&rs, &h("item"), &rf).is_empty(), "a type parameter");
+    assert_eq!((one(&rs, &h("boxed"), &shape), link(&rs, &h("boxed"), &rf)), ("pointer".into(), "src/holder.rs/struct/Inner".into()));
+    assert_eq!((one(&rs, &h("map"), &shape), link(&rs, &h("map"), &rf)), ("map list".into(), "src/holder.rs/struct/Inner".into()));
+    assert_eq!(one(&rs, &h("maybe"), &shape), "optional pointer");
+    // in an inline module, its own Leaf, not the file's
+    let leaf = links(&rs, "/src/holder.rs/struct/Tree/field/leaf", &rf);
+    assert_eq!(leaf.len(), 1, "{leaf:?}");
+    assert!(leaf[0].contains("/src/holder.rs/") && leaf[0].ends_with("Leaf~inner"), "{leaf:?}");
+    // two declarations under cfg are two nodes, and a name they both answer to links to neither
+    assert!(links(&rs, "/src/holder.rs/struct/UsesClock/field/c", &rf).is_empty());
+    assert_eq!(texts(&rs, "/src/holder.rs/type/Clock", &format!("{CODE}startLine")).len(), 1, "not merged");
+    // a cfg choice between the repository's type and an outside one links to neither
+    assert!(links(&rs, "/src/holder.rs/struct/Waits/field/cv", &rf).is_empty());
+    assert!(link(&rs, "/src/holder.rs/struct/Waits/field/direct", &rf).ends_with("/struct/Condvar"));
+}
