@@ -349,6 +349,27 @@ The project name in IRIs comes from `project` in `.ontosys/config.json`, else
 the basename of `remote.origin.url`, else the directory name — so two
 worktrees of one repository produce comparable graphs.
 
+## Impact
+
+```bash
+ontosys impact path/to/old-checkout path/to/new-checkout --json impact.json --out impact.md
+```
+
+What a change reaches. Every function the two builds differ in (added,
+removed, moved or changed, with the kind of change `diff` gives it) is listed
+with the functions that call it, nearest first up to `--hops` calls away
+(default 3) and at most `--max` per function (default 200; the rest are
+counted), each marked *also changed* when the change touched it too. A caller
+is a function with a call edge to the changed one. A *possible* caller calls
+through a value whose type the call does not write, and the changed function
+is one of the methods it may be (see *Calls* under Go): possible, never
+asserted, and not followed further. A removed function is listed with the
+callers it had in the old build.
+
+Call edges are stated for C and Go; for the other languages the report says so
+and lists no callers. The result is deterministic: two builds give the same
+bytes. A caller in a test file is listed like any other, with its file.
+
 ## Loading into an RDF Store
 
 `graph.nt` is canonical N-Triples — byte-sorted, de-duplicated, no blank

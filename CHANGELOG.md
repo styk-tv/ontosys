@@ -31,6 +31,10 @@
   ontosys owns print with prefixes (`co:`, `code:`, `oc:`): a C report shows
   `code changed` for `oc:definitionSha256` and `oc:statementCount` for the
   full IRI it used to print. Nothing else in a C report moves.
+- **`ontosys impact OLD NEW`**: for every function two builds differ in, the
+  functions that call it, nearest first (`--hops`, `--max`), each marked when
+  the change touched it too, and the functions that may call it through a
+  value of unwritten type. Stated for C and Go, whose graphs state call edges.
 - A `vendor/` directory holding `modules.txt` is skipped.
 - tree-sitter-go 0.25 does not know Go 1.26's `new(value)`; such a file is
   read a second time with the call renamed (see Known Limitations).

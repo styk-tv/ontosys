@@ -24,7 +24,7 @@ const OC_NS: &str = "https://ontosys.io/ns/code#";
 /// The hash of a function's bytes: what changes when its code does.
 const OC_DEFINITION_SHA256: &str = "https://ontosys.io/ns/code#definitionSha256";
 /// The class of a function in every language but C.
-const CO_FUNCTION: &str = "http://codeontology.org/ontology/Function";
+pub(crate) const CO_FUNCTION: &str = "http://codeontology.org/ontology/Function";
 /// `startLine`, `startColumn`, `endLine`, `endColumn`: where a declaration
 /// sits, not what it is.
 const CODE_POSITIONAL: &[&str] = &["startLine", "endLine", "startColumn", "endColumn", "line"];
@@ -96,6 +96,11 @@ pub struct Graph {
     pub parent: BTreeMap<String, String>,
     pub defined_in: BTreeMap<String, String>,
     pub body_hash: BTreeMap<String, String>,
+    /// Caller → what its calls name (`cx:calls`, `oc:calls`).
+    pub calls: BTreeMap<String, BTreeSet<String>>,
+    /// Symbol → the functions it may be (`oc:candidates`).
+    pub candidates: BTreeMap<String, BTreeSet<String>>,
+    pub visibility: BTreeMap<String, String>,
     pub triples: usize,
 }
 
@@ -196,6 +201,15 @@ impl Graph {
                             if let Some(path) = literal_text(l.o) {
                                 files.insert(l.s.to_string(), path);
                             }
+                        }
+                        "cx:calls" | "https://ontosys.io/ns/code#calls" => {
+                            g.calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                        }
+                        "https://ontosys.io/ns/code#candidates" => {
+                            g.candidates.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                        }
+                        "http://example.org/code/visibility" => {
+                            g.visibility.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
                         }
                         "https://ontosys.io/ns/code#definitionSha256" => {
                             g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());

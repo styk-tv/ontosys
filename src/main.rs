@@ -145,6 +145,31 @@ enum Commands {
         json: Option<PathBuf>,
     },
 
+    /// What a change reaches: the callers of every function two builds differ in
+    Impact {
+        /// Old build: a repository with .ontosys/, or a graph.nt file
+        old: PathBuf,
+
+        /// New build: a repository with .ontosys/, or a graph.nt file
+        new: PathBuf,
+
+        /// How many calls away a caller may be
+        #[arg(long, default_value_t = 3)]
+        hops: usize,
+
+        /// Most callers listed per changed function (nearest first)
+        #[arg(long, default_value_t = 200)]
+        max: usize,
+
+        /// Markdown report path (default: ontosys-impact-<old>-<new>.md)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Also write the result as JSON
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+
     /// Read every .ontosys/ under the roots into a private ledger, read-only;
     /// report progression
     Survey {
@@ -218,6 +243,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Diff { old, new, out, json } => {
             cli::diff::run(&old, &new, out, json).await
+        }
+        Commands::Impact { old, new, hops, max, out, json } => {
+            cli::impact::run(&old, &new, hops, max, out, json).await
         }
         Commands::Survey { roots, depth, report, rebuild, ledger } => {
             cli::survey::run(roots, depth, report, rebuild, ledger).await
