@@ -278,6 +278,10 @@ impl GraphBuilder {
 
     fn process_use(&mut self, node: &UseNode, parent_iri: &Iri) -> Result<(), PipelineError> {
         let mut import = Import::new(parent_iri, &node.path);
+        // one statement importing several names is several imports
+        if let Some(key) = &node.key {
+            import.iri = Import::new(parent_iri, key).iri;
+        }
         // a path imported twice in one file (two aliases, two cfg branches) is two imports
         import.iri = self.claim(import.iri.clone(), node.location.as_ref());
         let import_iri = import.iri.clone();
@@ -298,6 +302,10 @@ impl GraphBuilder {
                 CODE.iri("isGlobImport"),
                 Literal::boolean(true),
             ));
+        }
+
+        if let Some(name) = &node.imported_name {
+            self.triples.add(Triple::new(import_iri.clone(), OC.iri("importedName"), Literal::string(name)));
         }
 
         // Add alias if present
@@ -1259,7 +1267,7 @@ mod tests {
                 is_mutable: true, doc_comment: None, location: at(5) }),
             AstNode::TypeAlias(TypeAliasNode { name: "Id".into(), visibility: crate::parser::Visibility::Public, generics: vec![],
                 aliased_type: "u64".into(), doc_comment: None, location: at(6) }),
-            AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1) }),
+            AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1), imported_name: None, key: None }),
         ];
         let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
         let facts = |label: &str| -> Vec<String> {
@@ -1423,9 +1431,9 @@ mod tests {
             func_at("[a, b]", "a.js", 2),
             func_at("pipe|bar<x>\"q\"`^", "dir with space/b.js", 3),
             AstNode::Use(UseNode { path: "anyhow::{Context, Result}".into(), alias: None, is_glob: false,
-                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("src/main.rs", 1, 0, 1, 30)) }),
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("src/main.rs", 1, 0, 1, 30)), imported_name: None, key: None }),
             AstNode::Use(UseNode { path: "json, sys, urllib.error".into(), alias: None, is_glob: false,
-                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("tool.py", 1, 0, 1, 30)) }),
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("tool.py", 1, 0, 1, 30)), imported_name: None, key: None }),
         ];
         let nt = GraphBuilder::new("my project").build_from_ast(&nodes).unwrap().to_ntriples();
         let bad = crate::ontology::strict_violations(&nt);

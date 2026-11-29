@@ -566,6 +566,88 @@ impl<'a> JsResolver<'a> {
     }
 
     /// The interface a path names, read in `file`.
+    /// The type a name written in `file` is: a class, an interface, a type
+    /// alias or an enum, as `(file, name)`, when exactly one answers to it.
+    /// Imports, aliases, re-exports and `export *` are followed.
+    pub fn type_named(&self, file: &str, path: &str) -> Option<(String, String)> {
+        self.class_of_path(file, path, 0)
+            .or_else(|| self.iface_of_path(file, path))
+            .or_else(|| self.alias_of_path(file, path))
+    }
+
+    /// A type alias or enum a name written in `file` is.
+    fn alias_of_path(&self, file: &str, path: &str) -> Option<(String, String)> {
+        let parts = dotted(path)?;
+        let scope = self.files.get(file)?;
+        let mut found: Vec<(String, String)> = Vec::new();
+        match parts.as_slice() {
+            [name] => {
+                if scope.aliases.iter().any(|a| a == name) {
+                    return Some((file.to_string(), name.to_string()));
+                }
+                for imp in scope.imports.iter().filter(|i| i.local == *name) {
+                    let exported = match &imp.kind {
+                        ImportKind::Named(n) => n.as_str(),
+                        ImportKind::Default => "default",
+                        ImportKind::Namespace => continue,
+                    };
+                    for t in self.find_module(file, &imp.module) {
+                        found.extend(self.alias_export(&t, exported, 0));
+                    }
+                }
+            }
+            [ns, name] => {
+                for imp in scope.imports.iter().filter(|i| i.local == *ns && i.kind == ImportKind::Namespace) {
+                    for t in self.find_module(file, &imp.module) {
+                        found.extend(self.alias_export(&t, name, 0));
+                    }
+                }
+            }
+            _ => {}
+        }
+        found.sort();
+        found.dedup();
+        (found.len() == 1).then(|| found.remove(0))
+    }
+
+    /// The type alias or enum module `file` exports as `name`.
+    fn alias_export(&self, file: &str, name: &str, depth: usize) -> Vec<(String, String)> {
+        if depth > 12 {
+            return Vec::new();
+        }
+        let Some(scope) = self.files.get(file) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in scope.exports.iter().filter(|e| e.name == name) {
+            match &e.target {
+                ExportTarget::Local(local) if scope.aliases.iter().any(|a| a == local) => out.push((file.to_string(), local.clone())),
+                ExportTarget::Local(local) => {
+                    // `export { Mode }` of an imported alias
+                    for imp in scope.imports.iter().filter(|i| i.local == *local) {
+                        if let ImportKind::Named(n) = &imp.kind {
+                            for t in self.find_module(file, &imp.module) {
+                                out.extend(self.alias_export(&t, n, depth + 1));
+                            }
+                        }
+                    }
+                }
+                ExportTarget::From(spec, Some(orig)) => {
+                    for t in self.find_module(file, spec) {
+                        out.extend(self.alias_export(&t, orig, depth + 1));
+                    }
+                }
+                ExportTarget::From(_, None) => {}
+            }
+        }
+        if out.is_empty() && scope.exports.iter().all(|e| e.name != name) {
+            for spec in &scope.star_exports {
+                for t in self.find_module(file, spec) {
+                    out.extend(self.alias_export(&t, name, depth + 1));
+                }
+            }
+        }
+        out
+    }
+
     fn iface_of_path(&self, file: &str, text: &str) -> Option<(String, String)> {
         let base = match text.find('<') {
             Some(i) => text[..i].trim(),

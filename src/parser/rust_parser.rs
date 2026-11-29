@@ -538,13 +538,14 @@ impl<'a> RsFile<'a> {
         };
         // `a::{\n    b,\n    c,\n}` reads as `a::{b, c}`
         let path = target.replace("{ ", "{").replace(" }", "}").replace(",}", "}");
+        // the item a plain `use a::b::C [as D]` names: `C`
+        let imported_name = (!path.contains('{') && !path.ends_with('*')).then(|| path.rsplit("::").next().unwrap_or(&path).to_string());
         let node = UseNode {
             is_glob: path.ends_with("::*") || path == "*",
             path,
             alias,
             visibility: self.vis(n),
-            location: Some(self.loc(n, n)),
-        };
+            location: Some(self.loc(n, n)), imported_name, key: None };
         self.out.push(AstNode::Use(node));
     }
 

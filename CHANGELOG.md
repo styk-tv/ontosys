@@ -17,6 +17,23 @@
     resolve and the source confirms;
   - 9 classes declared only in protobuf `.pyi` stubs are not linked, since
     ontosys reads `.py`.
+- **TypeScript and JavaScript members.** Members are an interface's
+  properties, a class's fields, and a constructor's `this.x = value` (typed
+  by a JSDoc `@type`). Each has its declared type, JSDoc, decorators,
+  modifiers, value and place; `name?:` is `oc:isOptional`. Types state
+  their shape (`T[]`, `Array`, `Set` are list; `Record`, `Map`, index
+  signatures are map; `| undefined`, `| null` are optional) and the name
+  inside. A class, interface, type alias or enum of the repository is linked
+  (`oc:typeRef`) through imports, re-exports and `export *`, and the import
+  it is written through too (`oc:typeVia`). Measured against the TypeScript
+  compiler on opentelemetry-js: 673 links, all right, and every repository
+  type it names is linked.
+- **One import node per imported name.**
+  - `import Def, { A, B as C } from "m"` is three imports: `default`, `A`,
+    and `B` aliased `C`. `const { A, B: C } = require("m")` is two.
+  - Each import states the name it takes from its module (`oc:importedName`);
+    Python's and Rust's imports state it too.
+  - TypeScript and JavaScript import IRIs change accordingly.
 
 ## 0.11 — record types read whole, identities that survive edits
 

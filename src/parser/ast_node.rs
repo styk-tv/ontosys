@@ -196,6 +196,12 @@ pub struct UseNode {
     pub is_glob: bool,
     pub visibility: Visibility,
     pub location: Option<SourceLocation>,
+    /// The name the source module exports, for an import that binds one
+    /// (`import { Address as Addr }`: `Address`; `from m import x`: `x`)
+    pub imported_name: Option<String>,
+    /// What tells this import apart from the file's other imports, when the
+    /// path alone does not (one `import { A, B }` statement is two imports)
+    pub key: Option<String>,
 }
 
 /// Struct definition

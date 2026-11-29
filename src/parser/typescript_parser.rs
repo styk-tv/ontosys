@@ -552,8 +552,31 @@ impl<'a> TsFile<'a> {
                     if let Some(v) = v {
                         if let Some(module) = self.require_of(v) {
                             if ctx.top {
-                                let alias = (name.kind() == "identifier").then(|| self.text(name).to_string());
-                                self.out.push(AstNode::Use(UseNode { path: module, alias, is_glob: false, visibility: Visibility::Private, location: Some(self.loc(n, n)) }));
+                                // `const { A, B: C } = require("m")`: one import per name
+                                let mut bound: Vec<(Option<String>, Option<String>)> = Vec::new();
+                                if name.kind() == "object_pattern" {
+                                    let mut pc = name.walk();
+                                    for prop in name.named_children(&mut pc) {
+                                        match prop.kind() {
+                                            "shorthand_property_identifier_pattern" => bound.push((Some(self.text(prop).to_string()), None)),
+                                            "pair_pattern" => {
+                                                let key = prop.child_by_field_name("key").map(|k| unquote(self.text(k)));
+                                                let value = prop.child_by_field_name("value").filter(|v| v.kind() == "identifier").map(|v| self.text(v).to_string());
+                                                if key.is_some() && value.is_some() {
+                                                    bound.push((key, value));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if bound.is_empty() {
+                                    bound.push((None, (name.kind() == "identifier").then(|| self.text(name).to_string())));
+                                }
+                                for (imported_name, alias) in bound {
+                                    let key = imported_name.as_ref().map(|i| format!("{module}.{i}"));
+                                    self.out.push(AstNode::Use(UseNode { path: module.clone(), alias, is_glob: false, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key }));
+                                }
                             }
                         }
                     }
@@ -594,9 +617,14 @@ impl<'a> TsFile<'a> {
 
     // ---- imports ---------------------------------------------------------------
 
+    /// One import per name the statement binds: the default (`import X`,
+    /// imported name `default`), a namespace (`import * as ns`), each named
+    /// import (`import { A, B as C }`), `import x = require("m")`; a bare
+    /// `import "m"` is one import that binds nothing.
     fn import(&mut self, n: Node<'a>) {
         let mut path = n.child_by_field_name("source").map(|s| unquote(self.text(s)));
-        let (mut alias, mut is_glob) = (None, false);
+        // (imported name, alias, glob)
+        let mut names: Vec<(Option<String>, Option<String>, bool)> = Vec::new();
         let mut c = n.walk();
         for child in n.named_children(&mut c) {
             match child.kind() {
@@ -604,12 +632,19 @@ impl<'a> TsFile<'a> {
                     let mut k = child.walk();
                     for part in child.named_children(&mut k) {
                         match part.kind() {
-                            "identifier" => alias = Some(self.text(part).to_string()),
+                            "identifier" => names.push((Some("default".to_string()), Some(self.text(part).to_string()), false)),
                             "namespace_import" => {
-                                is_glob = true;
                                 let mut m = part.walk();
                                 let ident = part.named_children(&mut m).next();
-                                alias = ident.map(|i| self.text(i).to_string());
+                                names.push((None, ident.map(|i| self.text(i).to_string()), true));
+                            }
+                            "named_imports" => {
+                                let mut m = part.walk();
+                                for spec in part.named_children(&mut m).filter(|s| s.kind() == "import_specifier") {
+                                    let Some(name) = spec.child_by_field_name("name") else { continue };
+                                    let alias = spec.child_by_field_name("alias").map(|a| self.text(a).to_string());
+                                    names.push((Some(unquote(self.text(name))), alias, false));
+                                }
                             }
                             _ => {}
                         }
@@ -620,14 +655,19 @@ impl<'a> TsFile<'a> {
                     let mut k = child.walk();
                     let mut parts = child.named_children(&mut k);
                     let (a, s) = (parts.next(), parts.next());
-                    alias = a.map(|x| self.text(x).to_string());
+                    names.push((None, a.map(|x| self.text(x).to_string()), false));
                     path = s.map(|x| unquote(self.text(x))).or(path);
                 }
                 _ => {}
             }
         }
-        if let Some(path) = path {
-            self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n, n)) }));
+        let Some(path) = path else { return };
+        if names.is_empty() {
+            names.push((None, None, false));
+        }
+        for (imported_name, alias, is_glob) in names {
+            let key = imported_name.as_ref().map(|i| format!("{path}.{i}"));
+            self.out.push(AstNode::Use(UseNode { path: path.clone(), alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key }));
         }
     }
 
@@ -648,8 +688,7 @@ impl<'a> TsFile<'a> {
             alias: ns,
             is_glob,
             visibility: Visibility::Public,
-            location: Some(self.loc(n, n)),
-        }));
+            location: Some(self.loc(n, n)), imported_name: None, key: None }));
     }
 }
 
@@ -785,7 +824,7 @@ mod tests {
     }
 
     #[test]
-    fn every_import_form_is_one_use_and_a_require_is_an_import() {
+    fn every_imported_name_is_one_use_and_a_require_is_an_import() {
         let src = "import React, { useState } from 'react';\nimport * as fs from \"fs\";\nimport type { T } from './types';\nimport './side';\nimport legacy = require('legacy');\nexport * from './all';\nexport * as ns from './ns';\nexport { a } from './a';\nconst x = require('x');\nconst { y } = require('y');\nconst inner = () => { const z = require('z'); };\n";
         let nodes = ts(src);
         let uses: Vec<(String, Option<String>, bool)> =
@@ -795,6 +834,7 @@ mod tests {
             uses,
             vec![
                 w("react", Some("React"), false),
+                w("react", None, false),
                 w("fs", Some("fs"), true),
                 w("./types", None, false),
                 w("./side", None, false),

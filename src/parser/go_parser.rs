@@ -401,8 +401,7 @@ impl<'a> GoFile<'a> {
             alias,
             is_glob,
             visibility: Visibility::Private,
-            location: self.loc(spec),
-        }));
+            location: self.loc(spec), imported_name: None, key: None }));
     }
 
     // ---- functions and methods -----------------------------------------------

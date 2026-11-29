@@ -10,9 +10,13 @@
 //! `ns.Thing`). A member written `name?:` is optional by its syntax
 //! (`isOptional`), not by its type.
 //!
-//! A name the member's own file declares (a class, interface, type alias or
-//! enum) is linked (`typeRef`); a type parameter of the owner never is.
+//! A class, interface, type alias or enum of the repository is linked
+//! (`typeRef`): the member's own file's, or one its imports bring in
+//! (aliases, re-exports and `export *` followed by the call resolver's own
+//! lookup). A name written through an import also links to that import
+//! (`typeVia`). A type parameter of the owner is never a link.
 
+use crate::complexity::js_calls::{JsFiles, JsResolver};
 use crate::ontology::*;
 use std::collections::{BTreeSet, HashMap};
 
@@ -145,7 +149,14 @@ fn lit(t: &Term) -> Option<&str> {
     }
 }
 
-pub fn member_triples(triples: &mut TripleSet) {
+pub fn member_triples(files: &JsFiles, triples: &mut TripleSet) {
+    let resolver = JsResolver::new(&[], files);
+    let mut import_path: HashMap<&str, &str> = HashMap::new();
+    let mut imported: HashMap<&str, &str> = HashMap::new();
+    let mut alias: HashMap<&str, &str> = HashMap::new();
+    let mut imports_of: HashMap<&str, Vec<&str>> = HashMap::new();
+    let has_import = format!("{CODE_NS}hasImport");
+    let imported_name = format!("{}importedName", OC.iri("").as_str());
     let mut types: HashMap<&str, BTreeSet<&str>> = HashMap::new();
     let mut label: HashMap<&str, &str> = HashMap::new();
     let mut path: HashMap<&str, &str> = HashMap::new();
@@ -178,6 +189,14 @@ pub fn member_triples(triples: &mut TripleSet) {
             if let Some(o) = o_iri {
                 type_params.entry(s).or_default().push(o);
             }
+        } else if p == has_import {
+            if let Some(o) = o_iri {
+                imports_of.entry(s).or_default().push(o);
+            }
+        } else if p == imported_name {
+            if let Some(v) = lit(&t.object) {
+                imported.insert(s, v);
+            }
         } else if let Some(local) = p.strip_prefix(CODE_NS) {
             let Some(v) = lit(&t.object) else { continue };
             match local {
@@ -186,6 +205,12 @@ pub fn member_triples(triples: &mut TripleSet) {
                 }
                 "typeAnnotation" => {
                     annotation.insert(s, v);
+                }
+                "importPath" => {
+                    import_path.insert(s, v);
+                }
+                "importAlias" => {
+                    alias.insert(s, v);
                 }
                 _ => {}
             }
@@ -197,13 +222,19 @@ pub fn member_triples(triples: &mut TripleSet) {
             ["Struct", "Trait", "TypeAlias", "Enum"].iter().any(|k| t.contains(format!("{CODE_NS}{k}").as_str()))
         })
     };
-    // (file, name) → the types of that name the file declares
+    // (file, name) → the types of that name the file declares; files by path
     let mut declared: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+    let mut file_iri: HashMap<&str, &str> = HashMap::new();
     for (s, p) in &path {
-        if is_js(p) && is_type(s) {
+        if !is_js(p) {
+            continue;
+        }
+        if is_type(s) {
             if let Some(l) = label.get(s) {
                 declared.entry((*p, *l)).or_default().push(s);
             }
+        } else if types.get(s).is_some_and(|t| t.contains(format!("{CO_NS}File").as_str())) {
+            file_iri.insert(p, s);
         }
     }
     let mut out: Vec<Triple> = Vec::new();
@@ -222,11 +253,39 @@ pub fn member_triples(triples: &mut TripleSet) {
             .into_iter()
             .flatten()
             .any(|tp| label.get(tp) == Some(&base.as_str()));
-        if is_param || base.contains('.') {
+        if is_param {
             continue;
         }
-        if let Some([one]) = declared.get(&(*file, base.as_str())).map(|v| v.as_slice()) {
-            out.push(Triple::new(iri, OC.iri("typeRef"), Iri::new(*one)));
+        // the declaration: through the resolver, else the file's own of that name
+        let target = resolver
+            .type_named(file, &base)
+            .and_then(|(tf, name)| match declared.get(&(tf.as_str(), name.as_str())).map(|v| v.as_slice()) {
+                Some([one]) => Some(*one),
+                _ => None,
+            })
+            .or_else(|| match declared.get(&(*file, base.as_str())).map(|v| v.as_slice()) {
+                Some([one]) if !base.contains('.') => Some(*one),
+                _ => None,
+            });
+        if let Some(t) = target {
+            out.push(Triple::new(iri.clone(), OC.iri("typeRef"), Iri::new(t)));
+        }
+        // the import its first name is bound by
+        let first = base.split('.').next().unwrap_or(&base);
+        let bound: Vec<&str> = file_iri
+            .get(file)
+            .and_then(|f| imports_of.get(f))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|i| import_path.contains_key(i))
+            .filter(|i| match alias.get(i) {
+                Some(a) => *a == first,
+                None => imported.get(i) == Some(&first),
+            })
+            .collect();
+        if let [one] = bound.as_slice() {
+            out.push(Triple::new(iri, OC.iri("typeVia"), Iri::new(*one)));
         }
     }
     triples.extend(out);

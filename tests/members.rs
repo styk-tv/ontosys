@@ -474,3 +474,57 @@ fn javascript_class_fields_and_constructor_assignments_are_members() {
     assert_eq!(one(&js, s, &format!("{CODE}typeAnnotation")), "string");
     assert_eq!(one(&js, s, &format!("{CODE}documentation")), "The name of the thing. @type {string}");
 }
+
+/// The import nodes of `file` (by its suffix) as (importPath, importedName, alias).
+fn imports_of(nt: &str, file: &str) -> Vec<(String, String, String)> {
+    let mut out: Vec<(String, String, String)> = links(nt, &format!("/file/{file}"), &format!("{CODE}hasImport"))
+        .into_iter()
+        .map(|iri| {
+            let s = iri.rsplit_once("/file/").map(|(_, r)| r.to_string()).unwrap_or(iri);
+            let get = |p: &str| texts(nt, &s, p).into_iter().next().unwrap_or_default();
+            (get(&format!("{CODE}importPath")), get(&format!("{OC}importedName")), get(&format!("{CODE}importAlias")))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_imported_name_is_its_own_import_node() {
+    let ts = build("ts", &[("multi.ts", "import Def, { A, B as C } from \"./m\";\nimport * as ns from \"./n\";\n")]);
+    let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(imports_of(&ts, "spec.ts"), vec![t("./common", "Address", "Addr")]);
+    assert_eq!(
+        imports_of(&ts, "multi.ts"),
+        vec![t("./m", "A", ""), t("./m", "B", "C"), t("./m", "default", "Def"), t("./n", "", "ns")]
+    );
+    let js = build("js", &[]);
+    assert_eq!(imports_of(&js, "spec.js"), vec![t("./common", "Address", "Addr")]);
+    let py = build("py", &[]);
+    assert!(imports_of(&py, "spec.py").contains(&t(".common.Address", "Address", "Addr")));
+    let rs = build("rs", &[]);
+    assert!(imports_of(&rs, "src/spec.rs").contains(&t("crate::common::Address", "Address", "Addr")));
+}
+
+#[test]
+fn typescript_member_types_resolve_through_imports() {
+    let ts = build(
+        "ts",
+        &[
+            ("kinds.ts", "export type Kind = \"x\" | \"y\";\nexport enum Level { Low, High }\n"),
+            ("again.ts", "export { Kind as Sort } from \"./kinds\";\n"),
+            ("uses.ts", "import { Kind, Level } from \"./kinds\";\nimport { Sort } from \"./again\";\nexport interface Uses {\n  kind: Kind;\n  level?: Level;\n  sort: Sort;\n}\n"),
+        ],
+    );
+    // a type alias and an enum of another file, and an alias re-exported under another name
+    let u = |n: &str| format!("/uses.ts/trait/Uses/field/{n}");
+    assert_eq!(link(&ts, &u("kind"), &format!("{OC}typeRef")), "kinds.ts/type/Kind");
+    assert_eq!(link(&ts, &u("level"), &format!("{OC}typeRef")), "kinds.ts/enum/Level");
+    assert_eq!(link(&ts, &u("sort"), &format!("{OC}typeRef")), "kinds.ts/type/Kind");
+    let f = "/spec.ts/trait/Spec/field/address";
+    assert_eq!(one(&ts, f, &format!("{OC}isOptional")), "true");
+    assert_eq!(one(&ts, f, &format!("{OC}baseType")), "Addr");
+    assert_eq!(link(&ts, f, &format!("{OC}typeRef")), "common.ts/trait/Address");
+    let via = link(&ts, f, &format!("{OC}typeVia"));
+    assert!(via.starts_with("spec.ts/import/"), "{via}");
+}

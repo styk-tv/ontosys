@@ -294,7 +294,11 @@ impl<'a> PyFile<'a> {
     }
 
     fn use_node(&mut self, n: Node<'a>, path: String, alias: Option<String>, is_glob: bool) {
-        self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n)) }));
+        self.use_named(n, path, alias, is_glob, None);
+    }
+
+    fn use_named(&mut self, n: Node<'a>, path: String, alias: Option<String>, is_glob: bool, imported_name: Option<String>) {
+        self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n)), imported_name, key: None }));
     }
 
     /// `import a.b`, `import a.b as c`, `import a, b`: one `Use` per name.
@@ -333,9 +337,12 @@ impl<'a> PyFile<'a> {
                 "aliased_import" => {
                     let inner = name.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default();
                     let alias = name.child_by_field_name("alias").map(|x| self.text(x).to_string());
-                    self.use_node(n, dotted(&inner), alias, false);
+                    self.use_named(n, dotted(&inner), alias, false, Some(inner.clone()));
                 }
-                _ => self.use_node(n, dotted(self.text(name)), None, false),
+                _ => {
+                    let member = self.text(name).to_string();
+                    self.use_named(n, dotted(&member), None, false, Some(member.clone()));
+                }
             }
         }
     }
