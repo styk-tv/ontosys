@@ -620,3 +620,32 @@ fn jsdoc_typedefs_are_types_with_their_properties_as_members() {
     assert_eq!(one(&js, "/common.js/type/Address/field/street", &doc), "The street.");
     assert_eq!(one(&js, "/common.js/type/Address", &format!("{CODE}aliasedType")), "Object");
 }
+
+const DOC_GO: &str = r#"// Copyright the authors.
+// Licensed under the Apache License.
+
+// +groupName=acme.example.com
+
+// Package v1 is the API.
+package v1
+"#;
+
+#[test]
+fn a_go_package_clause_keeps_the_comment_groups_above_it() {
+    let go = build("go", &[("v1/doc.go", DOC_GO)]);
+    let m = "/v1/doc.go/module/v1";
+    assert_eq!(one(&go, m, &format!("{CODE}documentation")), "Package v1 is the API.");
+    assert_eq!((one(&go, m, &format!("{OC}docStartLine")), one(&go, m, &format!("{OC}docEndLine"))), ("6".into(), "6".into()));
+    let above = links(&go, m, &format!("{OC}precededBy"));
+    assert_eq!(above.len(), 2, "{above:?}");
+    let nearest = above.iter().find(|c| c.ends_with("/comment/1")).unwrap().rsplit_once("/file/").unwrap().1.to_string();
+    assert_eq!(one(&go, &nearest, &format!("{OC}text")), "+groupName=acme.example.com");
+    assert_eq!(one(&go, &nearest, &format!("{CODE}endLine")), "4");
+}
+
+#[test]
+fn a_go_interface_states_its_declared_type() {
+    let go = build("go", &[("v1/reader.go", "package v1\n\ntype Reader interface {\n\tRead(p []byte) (n int, err error)\n}\n")]);
+    let t = one(&go, "/v1/reader.go/trait/Reader", &format!("{CODE}aliasedType"));
+    assert_eq!(t.split_whitespace().collect::<String>(), "interface{Read(p[]byte)(nint,errerror)}");
+}

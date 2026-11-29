@@ -242,6 +242,9 @@ pub struct EnumVariant {
 /// Trait definition
 #[derive(Debug, Clone)]
 pub struct TraitNode {
+    /// The type text as declared, when the language writes one (Go:
+    /// `interface { … }`)
+    pub declared_type: Option<String>,
     pub name: String,
     pub visibility: Visibility,
     pub generics: Vec<GenericParam>,

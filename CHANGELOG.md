@@ -28,6 +28,11 @@
   it is written through too (`oc:typeVia`). Measured against the TypeScript
   compiler on opentelemetry-js: 673 links, all right, and every repository
   type it names is linked.
+- **Go package clauses and interfaces state what a reader of the API needs.**
+  A package clause keeps the comment groups above it (`oc:precededBy`), such
+  as a `+groupName=` block separated from the package doc by a blank line,
+  and states where its doc sits (`oc:docStartLine`, `oc:docEndLine`). A Go
+  interface states its declared type text (`code:aliasedType`).
 - **JSDoc `@typedef`s are types.** In a JavaScript file, a
   `@typedef {Object} Name` with its `@property` lines is a type alias with
   members: each property's type, `[optional]`, `[name=default]` (as

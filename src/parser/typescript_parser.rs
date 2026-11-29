@@ -539,6 +539,7 @@ impl<'a> TsFile<'a> {
             }
         }
         self.out.push(AstNode::Trait(TraitNode {
+            declared_type: None,
             name: self.text(name).to_string(),
             visibility: Self::vis(ctx.exported),
             generics: self.generics(n),

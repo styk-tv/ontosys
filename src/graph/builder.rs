@@ -498,6 +498,11 @@ impl GraphBuilder {
 
         let trait_iri = trt.iri.clone();
 
+        // the type text as declared (a Go interface's `interface { … }`)
+        if let Some(t) = &node.declared_type {
+            self.triples.add(Triple::new(trait_iri.clone(), CODE.iri("aliasedType"), Literal::string(t)));
+        }
+
         self.triples.extend(trt.to_triples());
 
         // Add containment

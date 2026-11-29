@@ -358,7 +358,8 @@ impl<'a> GoFile<'a> {
             is_inline: false,
             items: Vec::new(),
             doc_comment: self.doc(n),
-            location: self.loc(n),
+            // the groups above the clause: license headers, a `+groupName` block
+            location: self.with_comments(self.loc(n), n, None),
             is_generated,
         };
         self.push(AstNode::Module(node));
@@ -634,6 +635,7 @@ impl<'a> GoFile<'a> {
                 "interface_type" if !is_alias_form => {
                     let (supertraits, items) = self.interface(ty);
                     self.push(AstNode::Trait(TraitNode {
+                        declared_type: Some(compact(self.text(ty))),
                         visibility: exported(&name),
                         generics,
                         supertraits,

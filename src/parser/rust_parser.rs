@@ -484,6 +484,7 @@ impl<'a> RsFile<'a> {
             }
         }
         let node = TraitNode {
+            declared_type: None,
             name: self.text(name).to_string(),
             visibility: self.vis(n),
             generics: self.generics(n),
