@@ -11,6 +11,7 @@
 //! The result is deterministic: the same two graphs give the same bytes.
 
 use super::diff::{self, Analysis, Graph, CO_FUNCTION};
+use super::history;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -140,11 +141,33 @@ pub fn analyze(old_text: &str, new_text: &str, hops: usize, max: usize) -> (Anal
     (an, seeds)
 }
 
+/// The commits behind a changed function's lines, read from the old build's
+/// repository. `Err` says why there are none to show.
+fn history_of(old: &Path, an: &Analysis, seed: &Seed, max_commits: usize) -> Result<history::History, String> {
+    let old_iri = match seed.change {
+        "added" => return Err("added: it has no history".to_string()),
+        "moved" => an.moves.iter().find(|(_, to)| *to == seed.iri).map(|(from, _)| from.clone()).unwrap_or_else(|| seed.iri.clone()),
+        _ => seed.iri.clone(),
+    };
+    if !old.is_dir() {
+        return Err("the old build is a graph file, not a repository".to_string());
+    }
+    let file = file_of(&an.a, &old_iri);
+    let Some((start, end)) = an.a.lines.get(&old_iri).copied() else {
+        return Err("the old build states no lines for it".to_string());
+    };
+    if file.is_empty() {
+        return Err("the old build states no file for it".to_string());
+    }
+    history::of_span(old, &file, start, end, max_commits)
+}
+
 pub async fn run(
     old: &Path,
     new: &Path,
     hops: usize,
     max: usize,
+    history_commits: Option<usize>,
     out: Option<PathBuf>,
     json: Option<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -155,6 +178,8 @@ pub async fn run(
     let old_text = fs::read_to_string(&old_nt)?;
     let new_text = fs::read_to_string(&new_nt)?;
     let (an, seeds) = analyze(&old_text, &new_text, hops, max);
+    let histories: Vec<Option<Result<history::History, String>>> =
+        seeds.iter().map(|s| history_commits.map(|n| history_of(old, &an, s, n))).collect();
 
     let name = |s: &Seed| if s.change == "removed" { an.a.label(&s.iri) } else { an.b.label(&s.iri) };
     let graph = |s: &Seed| if s.change == "removed" { &an.a } else { &an.b };
@@ -172,7 +197,7 @@ pub async fn run(
     if !calls_stated {
         writeln!(r, "> Neither build states call edges (only C and Go do), so no caller is listed.\n")?;
     }
-    for s in &seeds {
+    for (s, h) in seeds.iter().zip(&histories) {
         let g = graph(s);
         writeln!(r, "## `{}` — {}{}\n", name(s), s.change, s.kind.map(|k| format!(" ({k})")).unwrap_or_default())?;
         let f = file_of(g, &s.iri);
@@ -198,6 +223,25 @@ pub async fn run(
             }
             writeln!(r)?;
         }
+        if let Some(Ok(h)) = h {
+            writeln!(r, "**History** (lines {}-{} of the old build, newest first)\n", h.start, h.end)?;
+            for c in &h.commits {
+                writeln!(
+                    r,
+                    "- {} `{}` {}{} — {} line{}",
+                    c.date,
+                    c.sha,
+                    c.subject,
+                    if c.refs.is_empty() { String::new() } else { format!(" ({})", c.refs.join(", ")) },
+                    c.lines,
+                    if c.lines == 1 { "" } else { "s" }
+                )?;
+            }
+            if h.commits_not_listed > 0 {
+                writeln!(r, "- … and {} more commits", h.commits_not_listed)?;
+            }
+            writeln!(r)?;
+        }
     }
     let out_path = out.unwrap_or_else(|| PathBuf::from("ontosys-impact-old-new.md"));
     fs::write(&out_path, &r)?;
@@ -213,11 +257,26 @@ pub async fn run(
                 "changed": c.changed,
             })
         };
+        let history_json = |h: &Option<Result<history::History, String>>| -> Option<serde_json::Value> {
+            Some(match h.as_ref()? {
+                Ok(h) => serde_json::json!({
+                    "span": { "start": h.start, "end": h.end },
+                    "commits": h.commits.iter().map(|c| serde_json::json!({
+                        "sha": c.sha, "date": c.date, "subject": c.subject, "body": c.body,
+                        "refs": c.refs, "lines": c.lines,
+                    })).collect::<Vec<_>>(),
+                    "commits_not_listed": h.commits_not_listed,
+                    "uncommitted_lines": h.uncommitted,
+                }),
+                Err(why) => serde_json::json!({ "unavailable": why }),
+            })
+        };
         let seeds_json: Vec<serde_json::Value> = seeds
             .iter()
-            .map(|s| {
+            .zip(&histories)
+            .map(|(s, h)| {
                 let g = graph(s);
-                serde_json::json!({
+                let mut v = serde_json::json!({
                     "iri": s.iri.trim_matches(|x| x == '<' || x == '>'),
                     "label": g.label(&s.iri),
                     "file": file_of(g, &s.iri),
@@ -227,7 +286,11 @@ pub async fn run(
                     "callers": s.callers.iter().map(|c| caller_json(g, c)).collect::<Vec<_>>(),
                     "possible_callers": s.possible_callers.iter().map(|c| caller_json(g, c)).collect::<Vec<_>>(),
                     "callers_not_listed": s.truncated,
-                })
+                });
+                if let Some(h) = history_json(h) {
+                    v["history"] = h;
+                }
+                v
             })
             .collect();
         let doc = serde_json::json!({

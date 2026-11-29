@@ -35,6 +35,11 @@
   functions that call it, nearest first (`--hops`, `--max`), each marked when
   the change touched it too, and the functions that may call it through a
   value of unwritten type. Stated for C and Go, whose graphs state call edges.
+  `--history` adds the commits behind each changed function's lines (git
+  blame in the old repository: date, subject, body without trailers or
+  addresses, `#123` references, line count; no author is read).
+- `diff`: a function whose IRI moved only because its line did (two of one
+  name in a file) is a shift, not a move and not a change.
 - A `vendor/` directory holding `modules.txt` is skipped.
 - tree-sitter-go 0.25 does not know Go 1.26's `new(value)`; such a file is
   read a second time with the call renamed (see Known Limitations).

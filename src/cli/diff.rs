@@ -101,6 +101,8 @@ pub struct Graph {
     /// Symbol → the functions it may be (`oc:candidates`).
     pub candidates: BTreeMap<String, BTreeSet<String>>,
     pub visibility: BTreeMap<String, String>,
+    /// Declaration → (first line, last line when the parser knows it).
+    pub lines: BTreeMap<String, (usize, Option<usize>)>,
     pub triples: usize,
 }
 
@@ -207,6 +209,16 @@ impl Graph {
                         }
                         "https://ontosys.io/ns/code#candidates" => {
                             g.candidates.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                        }
+                        "cx:startLine" | "http://example.org/code/startLine" => {
+                            if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
+                                g.lines.entry(l.s.to_string()).or_insert((n, None)).0 = n;
+                            }
+                        }
+                        "cx:endLine" | "http://example.org/code/endLine" => {
+                            if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
+                                g.lines.entry(l.s.to_string()).or_insert((n, None)).1 = Some(n);
+                            }
                         }
                         "http://example.org/code/visibility" => {
                             g.visibility.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
@@ -315,6 +327,9 @@ pub struct Analysis {
     pub changed: BTreeMap<&'static str, Vec<String>>,
     /// Functions that moved file with the same name and body hash: (old, new)
     pub moves: Vec<(String, String)>,
+    /// Functions that kept their file, name and body hash but not their IRI
+    /// (two of one name in a file are told apart by their line): not changes.
+    pub shifted: Vec<(String, String)>,
 }
 
 /// Compare two canonical N-Triples texts: a streaming merge of sorted lines.
@@ -370,6 +385,7 @@ pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
         }
     }
     let mut moves: Vec<(String, String)> = Vec::new();
+    let mut shifted: Vec<(String, String)> = Vec::new();
     for class in ["cx:Function", CO_FUNCTION] {
         let (Some(ra), Some(ab)) = (removed.get(class), added.get(class)) else { continue };
         let mut by_key: BTreeMap<(String, String), Vec<&String>> = BTreeMap::new();
@@ -389,10 +405,17 @@ pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
         let moved_to: BTreeSet<&String> = found.iter().map(|m| &m.1).collect();
         removed.get_mut(class).unwrap().retain(|s| !moved_from.contains(s));
         added.get_mut(class).unwrap().retain(|s| !moved_to.contains(s));
-        moves.extend(found);
+        for (from, to) in found {
+            let file = |g: &Graph, s: &String| g.defined_in.get(s).map(|f| g.label(f));
+            if file(&a, &from) == file(&b, &to) {
+                shifted.push((from, to));
+            } else {
+                moves.push((from, to));
+            }
+        }
     }
 
-    Analysis { a, b, diffs, added, removed, changed, moves }
+    Analysis { a, b, diffs, added, removed, changed, moves, shifted }
 }
 
 pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<PathBuf>) -> anyhow::Result<()> {
@@ -402,7 +425,7 @@ pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<Path
     info(&format!("New: {}", new_nt.display()));
     let old_text = fs::read_to_string(&old_nt)?;
     let new_text = fs::read_to_string(&new_nt)?;
-    let Analysis { a, b, diffs, added, removed, changed, moves } = analyze(&old_text, &new_text);
+    let Analysis { a, b, diffs, added, removed, changed, moves, shifted } = analyze(&old_text, &new_text);
 
     // ---- report -------------------------------------------------------------
     let mut r = String::new();
@@ -481,7 +504,7 @@ pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<Path
         // A function that moved unchanged is one fact (below), not an add and a
         // remove of it and of its parameters.
         let mut moved: BTreeSet<&String> = BTreeSet::new();
-        for (from, to) in &moves {
+        for (from, to) in moves.iter().chain(&shifted) {
             moved.insert(from);
             moved.insert(to);
         }

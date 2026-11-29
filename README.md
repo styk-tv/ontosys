@@ -366,6 +366,16 @@ is one of the methods it may be (see *Calls* under Go): possible, never
 asserted, and not followed further. A removed function is listed with the
 callers it had in the old build.
 
+`--history` adds, for each function that existed before, the commits behind
+its lines in the old build (up to `--history-commits`, default 5): read from
+`git blame` over the function's lines when asked, not stored in a graph (a
+graph is the same for the same commit; history is not, a shallow clone has less
+of it). Each commit has its date, subject, body (trailers removed, addresses
+redacted), the `#123` references it names, and how many of the lines are its.
+Nobody is named: no author, committer or address is read. A parser that does not
+know where a declaration ends (Rust, Python, TypeScript, JavaScript) gives the
+commit of its first line only.
+
 Call edges are stated for C and Go; for the other languages the report says so
 and lists no callers. The result is deterministic: two builds give the same
 bytes. A caller in a test file is listed like any other, with its file.

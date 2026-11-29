@@ -161,6 +161,15 @@ enum Commands {
         #[arg(long, default_value_t = 200)]
         max: usize,
 
+        /// Add the commits behind each changed function's lines in the old
+        /// build (git blame; subjects and bodies only, nobody named)
+        #[arg(long)]
+        history: bool,
+
+        /// Most commits listed per function with --history
+        #[arg(long, default_value_t = 5)]
+        history_commits: usize,
+
         /// Markdown report path (default: ontosys-impact-<old>-<new>.md)
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -244,8 +253,8 @@ async fn main() -> anyhow::Result<()> {
         Commands::Diff { old, new, out, json } => {
             cli::diff::run(&old, &new, out, json).await
         }
-        Commands::Impact { old, new, hops, max, out, json } => {
-            cli::impact::run(&old, &new, hops, max, out, json).await
+        Commands::Impact { old, new, hops, max, history, history_commits, out, json } => {
+            cli::impact::run(&old, &new, hops, max, history.then_some(history_commits), out, json).await
         }
         Commands::Survey { roots, depth, report, rebuild, ledger } => {
             cli::survey::run(roots, depth, report, rebuild, ledger).await
