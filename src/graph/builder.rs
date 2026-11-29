@@ -277,7 +277,9 @@ impl GraphBuilder {
     }
 
     fn process_use(&mut self, node: &UseNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let import = Import::new(parent_iri, &node.path);
+        let mut import = Import::new(parent_iri, &node.path);
+        // a path imported twice in one file (two aliases, two cfg branches) is two imports
+        import.iri = self.claim(import.iri.clone(), node.location.as_ref());
         let import_iri = import.iri.clone();
 
         self.triples.extend(import.to_triples());

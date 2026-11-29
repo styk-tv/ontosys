@@ -367,6 +367,8 @@ pub async fn run(
     };
     complexity::model::model_add_scanned_all(&mut model, attached, &unattached_names, &go_modules, &py_files, &js_files, &rs_files);
     complexity::go_calls::call_triples(project_id, &model, &mut triples);
+    // Go: what each struct field's type names, and each file's go.mod
+    crate::graph::go_members::member_triples(project_id, &go_modules, &mut triples);
     triples.canonicalize();
 
     build_pb.finish_with_message("Graph built");

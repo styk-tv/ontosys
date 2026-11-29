@@ -85,6 +85,39 @@ code:isTest a owl:DatatypeProperty ;
     rdfs:comment "The file is a test by its language's naming (Go: _test.go)." ;
     rdfs:range xsd:boolean .
 
+code:typeShape a owl:DatatypeProperty ;
+    rdfs:label "type shape" ;
+    rdfs:comment "The wrappers a member's declared type carries, outer to inner, space-separated: pointer, list (slice or array), map (keyed: the base is the value). Absent when there are none, or when the type is not a name inside such wrappers." ;
+    rdfs:range xsd:string .
+
+code:baseType a owl:DatatypeProperty ;
+    rdfs:label "base type" ;
+    rdfs:comment "The type name inside a member's wrappers, as written, without type arguments: Address, common.Thing, int32." ;
+    rdfs:range xsd:string .
+
+code:typeRef a owl:ObjectProperty ;
+    rdfs:label "type ref" ;
+    rdfs:comment "The declaration in the scanned tree the member's base type names, when exactly one answers to it (none when the source does not settle it: two declarations under build constraints, a type parameter)." .
+
+code:typeVia a owl:ObjectProperty ;
+    rdfs:label "type via" ;
+    rdfs:comment "The import the member's base type is written through: the import its qualifier names, or the dot import that brings the name into scope." ;
+    rdfs:range code:Import .
+
+code:GoModule a owl:Class ;
+    rdfs:label "Go module" ;
+    rdfs:comment "A go.mod file: the module path it declares for its directory and those below, nested modules apart." .
+
+code:modulePath a owl:DatatypeProperty ;
+    rdfs:label "module path" ;
+    rdfs:comment "The path a go.mod's module statement declares." ;
+    rdfs:range xsd:string .
+
+code:inModule a owl:ObjectProperty ;
+    rdfs:label "in module" ;
+    rdfs:comment "The go.mod that governs a Go file: the nearest one at or above its directory." ;
+    rdfs:range code:GoModule .
+
 code:isGenerated a owl:DatatypeProperty ;
     rdfs:label "is generated" ;
     rdfs:comment "The file's header says it is generated: a line `// Code generated … DO NOT EDIT.` before its first non-comment text (https://go.dev/s/generatedcode)." ;

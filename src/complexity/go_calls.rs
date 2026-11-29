@@ -48,6 +48,11 @@ impl GoModules {
         })
     }
 
+    /// The modules, as `(directory, module path)`.
+    pub fn modules(&self) -> &[(String, String)] {
+        &self.0
+    }
+
     /// The repository directory an import path names, when some module of
     /// the repository owns the path.
     pub fn dir_of(&self, import_path: &str) -> Option<String> {
@@ -97,7 +102,7 @@ impl GoFn {
 
 /// An external package's name, as an import binds it when the file does not
 /// name it: the last path element, without a version suffix.
-fn default_binding(path: &str) -> String {
+pub(crate) fn default_binding(path: &str) -> String {
     let mut parts = path.rsplit('/');
     let mut last = parts.next().unwrap_or(path);
     let is_major = |s: &str| s.len() > 1 && s.starts_with('v') && s[1..].bytes().all(|b| b.is_ascii_digit());

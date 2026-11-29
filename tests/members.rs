@@ -246,3 +246,104 @@ fn comment_groups_above_a_go_doc_are_kept_with_their_lines() {
     assert_eq!(one(&go, &c, &format!("{OC}text")), "+kubebuilder:validation:Optional");
     assert_eq!(one(&go, &c, &format!("{CODE}endLine")), "8");
 }
+
+/// The one object IRI of `subject predicate <…>`, as the part after `/file/`.
+fn link(nt: &str, subject: &str, predicate: &str) -> String {
+    let v = links(nt, subject, predicate);
+    assert_eq!(v.len(), 1, "{subject} {predicate}: {v:?}");
+    v[0].rsplit_once("/file/").map(|(_, f)| f.to_string()).unwrap_or_else(|| v[0].clone())
+}
+
+#[test]
+fn go_fields_state_their_shape_base_type_and_where_it_is_declared() {
+    let go = build("go", &[]);
+    let (shape, base, rf, via) = (format!("{OC}typeShape"), format!("{OC}baseType"), format!("{OC}typeRef"), format!("{OC}typeVia"));
+    let f = |n: &str| format!("/v1/spec.go/struct/Spec/field/{n}");
+    assert_eq!(one(&go, &f("Name"), &base), "string");
+    assert!(texts(&go, &f("Name"), &shape).is_empty() && links(&go, &f("Name"), &rf).is_empty());
+    assert_eq!((one(&go, &f("Replicas"), &shape), one(&go, &f("Replicas"), &base)), ("pointer".into(), "int32".into()));
+    assert_eq!((one(&go, &f("Tags"), &shape), one(&go, &f("Tags"), &base)), ("list".into(), "string".into()));
+    // same file
+    assert_eq!(one(&go, &f("Mode"), &base), "Mode");
+    assert_eq!(link(&go, &f("Mode"), &rf), "v1/spec.go/type/Mode");
+    // same package, another file
+    assert_eq!(one(&go, &f("Address"), &shape), "pointer");
+    assert_eq!(link(&go, &f("Address"), &rf), "v1/common.go/struct/Address");
+    assert!(links(&go, &f("Address"), &via).is_empty());
+    // a package outside the tree: the import it is written through, no declaration
+    assert_eq!(one(&go, &f("Other"), &base), "common.Thing");
+    assert_eq!(link(&go, &f("Other"), &via), "v1/spec.go/import/example.com/x/common");
+    assert!(links(&go, &f("Other"), &rf).is_empty());
+}
+
+const NESTED_MOD: &str = "module example.com/x/api/v2\n\ngo 1.22\n";
+const PORTS_GO: &str = "package v2\n\n// Port is a port.\ntype Port struct{}\n\ntype Ports map[string][]*Port\n";
+const USES_GO: &str = r#"package v1
+
+import (
+	"strings"
+	corev2 "example.com/x/api/v2/core/v2"
+	"example.com/x/api/v2/core/v2"
+	. "example.com/x/api/v2/core/v2"
+)
+
+type T struct{}
+
+// Box holds one item.
+type Box[T any] struct {
+	Item T
+}
+
+type Uses struct {
+	ByAlias  corev2.Port
+	ByName   []*v2.Port
+	ByDot    map[string]Port
+	Embedded
+	Map      v2.Ports
+	Plat     Plat
+	Text     strings.Builder
+}
+
+type Embedded struct{}
+"#;
+
+#[test]
+fn go_field_types_resolve_through_imports_and_nested_modules() {
+    let go = build(
+        "go",
+        &[
+            ("api/go.mod", NESTED_MOD),
+            ("api/core/v2/ports.go", PORTS_GO),
+            ("v1/uses.go", USES_GO),
+            ("v1/plat_linux.go", "//go:build linux\n\npackage v1\n\ntype Plat struct{ fd int }\n"),
+            ("v1/plat_windows.go", "//go:build windows\n\npackage v1\n\ntype Plat struct{ h uintptr }\n"),
+        ],
+    );
+    let (shape, base, rf, via) = (format!("{OC}typeShape"), format!("{OC}baseType"), format!("{OC}typeRef"), format!("{OC}typeVia"));
+    let f = |n: &str| format!("/v1/uses.go/struct/Uses/field/{n}");
+    let port = "api/core/v2/ports.go/struct/Port";
+    assert_eq!(link(&go, &f("ByAlias"), &rf), port);
+    assert_eq!(link(&go, &f("ByAlias"), &via), "v1/uses.go/import/example.com/x/api/v2/core/v2");
+    assert_eq!((one(&go, &f("ByName"), &shape), one(&go, &f("ByName"), &base)), ("list pointer".into(), "v2.Port".into()));
+    assert_eq!(link(&go, &f("ByName"), &rf), port, "the package's own name");
+    assert_eq!((one(&go, &f("ByDot"), &shape), one(&go, &f("ByDot"), &base)), ("map".into(), "Port".into()));
+    assert_eq!(link(&go, &f("ByDot"), &rf), port, "a dot import");
+    assert_eq!(link(&go, &f("Embedded"), &rf), "v1/uses.go/struct/Embedded");
+    assert_eq!(link(&go, &f("Map"), &rf), "api/core/v2/ports.go/type/Ports");
+    // the import the qualifier names, not just any import of the file
+    assert_eq!(link(&go, &f("Text"), &via), "v1/uses.go/import/strings");
+    assert!(links(&go, &f("Text"), &rf).is_empty(), "strings is not in the tree");
+    // one declaration per build constraint: which one is the build's choice
+    assert!(links(&go, &f("Plat"), &rf).is_empty(), "two files declare Plat");
+    // a type parameter is not the package's type of the same name
+    let item = "/v1/uses.go/struct/Box/field/Item";
+    assert_eq!(one(&go, item, &base), "T");
+    assert!(links(&go, item, &rf).is_empty(), "T is Box's type parameter");
+
+    // each Go file names the go.mod that governs it
+    let module = format!("{OC}inModule");
+    assert_eq!(link(&go, "/file/v1/uses.go", &module), "go.mod");
+    assert_eq!(link(&go, "/file/api/core/v2/ports.go", &module), "api/go.mod");
+    assert_eq!(one(&go, "/file/api/go.mod", &format!("{OC}modulePath")), "example.com/x/api/v2");
+    assert_eq!(one(&go, "/file/go.mod", &format!("{OC}modulePath")), "example.com/x");
+}

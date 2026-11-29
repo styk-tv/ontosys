@@ -61,6 +61,7 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("http://example.org/code/Import", "Imports"),
     ("http://codeontology.org/ontology/Module", "Modules"),
     ("http://codeontology.org/ontology/File", "Files"),
+    ("https://ontosys.io/ns/code#GoModule", "Go modules"),
 ];
 
 /// Sections shown as counts only (bookkeeping, not meaning).
