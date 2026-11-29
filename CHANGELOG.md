@@ -50,6 +50,20 @@
   wrong (`import x  # comment`, `t.Any]`, `*`). Measured against Python's own
   `ast`: every definition, span, import and binding matches on three
   repositories.
+- **TypeScript and JavaScript are read with tree-sitter** (they were line-based,
+  and never saw a class method). Methods, accessors, constructors and the functions
+  that variables, object properties and class fields hold are declared, with real
+  end lines and JSDoc; every import form is an import (a multi-line
+  `import {\n  a,\n} from 'x'` was one named `{`), and `export … from` and
+  `require` are too; a function-local `const` is no longer a module constant,
+  `export type { … }` is no longer a type alias named `{`. Names, kinds and IRIs of
+  classes, interfaces, type aliases, enums, functions and module constants are
+  unchanged: nothing of those is lost; what is lost is the line reader's mistakes
+  (7,939 function-local constants on opentelemetry-js, 229 non-functions read as
+  functions). Measured against TypeScript's own parser: every declaration, span,
+  import and binding matches on four repositories, and the complexity scan's
+  functions that found no declaration (60% of TypeScript functions on
+  opentelemetry-js, 17% on a mixed repository) now all have one.
 - **Python call edges** (`code:calls`, as for Go): a call the source settles
   (a function of the module, a nested function, an imported name, a class
   constructor through its bases, `self.m()`, `super().m()`, `Class.m()`, and

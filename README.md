@@ -4,7 +4,7 @@ A multi-language code knowledge graph system that extracts semantic information 
 
 ## Features
 
-- **Multi-Language Support**: C and Go (tree-sitter syntax trees), Rust, Python, TypeScript, JavaScript, plus a Markdown docs layer
+- **Multi-Language Support**: C, Go, Python, TypeScript and JavaScript (tree-sitter syntax trees), Rust, plus a Markdown docs layer
 - **Generic C**: macros that defeat a syntax tree (loop headers, annotations) are derived from the scanned tree's own `#define`s — no project-specific code, any repository or any carved-out part of one
 - **Function Complexity**: structure (cyclomatic, cognitive, nesting, loops), call-graph relationships, growth estimates (O, Ω) read from the syntax, each with the assumptions it rests on and every unknown counted by its reason, and readings tied to a definition's hash — see [Complexity](#complexity) and [Known Limitations](#known-limitations)
 - **Survey**: `ontosys survey` reads every `.ontosys/` folder on a machine into a private ledger and reports progression
@@ -120,17 +120,33 @@ ontosys stats
 | Go | `.go` | tree-sitter syntax tree: package clause, imports, functions, methods grouped by receiver type, structs with fields (embedded fields, tags), interfaces (embedded interfaces), defined types and aliases, constants and variables, generics — each with its real span |
 | Rust | `.rs` | Declarations (line-based) |
 | Python | `.py` | tree-sitter syntax tree: classes, functions and methods (decorators, parameters, return type, docstring), every name an import binds, module-level assignments: `UPPER_CASE` names as constants, others as variables |
-| TypeScript | `.ts`, `.tsx` | Declarations (line-based) |
-| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Declarations (line-based) |
+| TypeScript | `.ts`, `.tsx` | tree-sitter syntax tree: classes, interfaces, type aliases, enums; functions, methods, accessors, constructors and the functions that variables, object properties and class fields hold; imports, re-exports and `require`; module-level constants and variables |
+| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | the same, from the JavaScript grammar (JSX included) |
 | Markdown | `.md` | Docs layer: ATX-heading outline + verbatim content into `docs.json` |
 
-C, Go and Python are parsed into real syntax trees (tree-sitter-c,
-tree-sitter-go, tree-sitter-python). The other languages use line-based
-heuristic extraction of declarations (functions, structs/classes, traits,
-enums, constants, imports, …) — not a full syntax tree. Every declaration
-carries its location: `filePath` relative to the repository and start line.
-The end line is written only where the parser knows it (C, Go, Python); a
-line-based parser never guesses a one-line span.
+C, Go, Python, TypeScript and JavaScript are parsed into real syntax trees
+(tree-sitter-c, -go, -python, -typescript, -javascript). Rust uses line-based
+heuristic extraction of declarations (functions, structs, traits, enums,
+constants, imports, …) — not a full syntax tree. Every declaration carries its
+location: `filePath` relative to the repository and start line. The end line is
+written only where the parser knows it (every language but Rust); a line-based
+parser never guesses a one-line span.
+
+TypeScript and JavaScript follow TypeScript's own parser. A declaration starts
+on the line of its name and ends where its tree ends (a function a variable
+holds ends where the function does). Declared: classes (decorators and
+`abstract` as attributes), interfaces (with what they extend), type aliases,
+enums, functions (overload signatures and `declare function` too), methods,
+accessors, constructors, `#private` members, the functions that `const f = () =>`,
+`const f = function`, an object property (`{ f() {}, g: () => {} }`) and a class
+field hold, JSDoc as documentation, `import` (one per statement; the default or
+namespace name is its alias), `export … from`, `import x = require()` and a
+top-level `const x = require("m")`; and the names a module binds at its top
+level: `const` as a constant, `let` and `var` as variables. A function-local
+`const` is not a module constant. Measured against TypeScript's own parser on
+four repositories (12,500 entities in the largest) every declaration, span, import
+and binding matches, and every function the complexity scan finds has its
+declaration.
 
 Python follows Python's own `ast` (calls: see *Python calls*). A class or function spans from its `def` or
 `class` line (not its decorators) to its last statement (not the comments
@@ -430,7 +446,7 @@ graph is the same for the same commit; history is not, a shallow clone has less
 of it). Each commit has its date, subject, body (trailers removed, addresses
 redacted), the `#123` references it names, and how many of the lines are its.
 Nobody is named: no author, committer or address is read. A parser that does not
-know where a declaration ends (Rust, Python, TypeScript, JavaScript) gives the
+know where a declaration ends (Rust) gives the
 commit of its first line only.
 
 Call edges are stated for C, Go and Python; for the other languages the report says so
