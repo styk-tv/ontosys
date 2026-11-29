@@ -16,7 +16,7 @@ ontosys init
   Found 37 files to process
   ✓ Parsed: 37 files
 ℹ Project: requests
-  Generated 27745 RDF triples
+  Generated 27873 RDF triples
 …
 ✓ Build complete!
 ```
@@ -88,13 +88,21 @@ ontosys diff ../requests-2.33.0 ../requests-2.33.1 --out diff.md
 
 ```
 | Functions | 0 | 0 | 5 |
+| Constants | 0 | 0 | 4 |
+| Variables | 0 | 0 | 2 |
 …
 - **changed** `_parse_content_type_header` — *implementation* (`utils.py`)
   - oc:cognitive: `6` → `4`
   - code changed
   - oc:maxNesting: `3` → `2`
   - oc:statementCount: `15` → `12`
+…
+- `_VALID_HEADER_NAME_RE_STR` (`src/requests/_internal_utils.py`)
+  - oc:initializer: `re.compile(r"^[^:\s][^:\r\n]*$")` → `re.compile(r"^[^:\s][^:\r\n]*\Z")`
 ```
+
+The release rewrote a parser, and it tightened header validation: `$` became
+`\Z`, so a header ending in a newline no longer passes.
 
 `impact` lists each changed function with the functions that call it, up to
 three calls away:

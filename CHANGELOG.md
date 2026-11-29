@@ -1,7 +1,44 @@
 # Changelog
 
-## 0.11 — in progress
+## 0.11 — record types read whole, identities that survive edits
 
+- **Every named type keeps its doc comment as written**, marker lines
+  included. Type aliases had lost theirs in every language: a Go
+  `type Mode string` above `+kubebuilder:validation:Enum=a;b` had no
+  documentation.
+- **Members carry their place** (`code:filePath`, `code:startLine`,
+  `code:endLine`), and **values keep their initializer as written**
+  (`oc:initializer`, up to 4096 bytes, `oc:initializerTruncated` beyond).
+  The Python, TypeScript and Rust parsers no longer clip or flatten values.
+  `diff` now sees a changed value: requests 2.33.1's header-validation fix
+  (`$` → `\Z`) shows as four changed constants.
+- **Go fields state what their type names.**
+  - Each field gets the wrappers its declared type carries, outer to inner
+    (`oc:typeShape`: pointer, list, map), and the name inside (`oc:baseType`).
+  - When the scanned tree declares that name, the field links to the
+    declaration (`oc:typeRef`), and to the import it is written through
+    (`oc:typeVia`).
+  - Names resolve by Go's rules: the field's package, its imports, dot
+    imports, and the `go.mod` owning an import path, nested modules included.
+    A struct's type parameter is never a package type.
+  - Every Go file links to its `go.mod` (`oc:inModule`, `oc:modulePath`).
+  - Measured against `go/types` on six repositories: of 5,420 fields naming a
+    type the repository declares, every one links to that declaration and none
+    is missed. The shapes of 14,530 fields agree.
+- **Go declarations keep what controller-gen reads.**
+  - Each declaration keeps the comment groups above its doc (`oc:precededBy`
+    → `oc:Comment`, with their lines), such as the `+genclient` and
+    `+kubebuilder:resource` block above a CRD type.
+  - Each declaration states where its doc sits (`oc:docStartLine`,
+    `oc:docEndLine`).
+  - A spec in a `type ( … )` or `const ( … )` group without its own doc takes
+    the group's.
+  - A dot import keeps its alias `.`.
+  - Files say whether they are tests (`oc:isTest`) or generated
+    (`oc:isGenerated`).
+- **One import node per import.** A path imported twice in one file (two
+  aliases, two `cfg` branches, two TypeScript statements) was one node with
+  merged facts. It is now one node per import.
 - **No line in any identity.** Two definitions of one name in one file were
   told apart by their start line (`send~L634`), so any edit above them changed
   their IRI, their parameters' IRIs and the IRIs of the outside symbols that

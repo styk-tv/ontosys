@@ -774,6 +774,8 @@ Go, Rust, Python, TypeScript and JavaScript:
 | Constant, variable | `code:Constant`, `code:Variable` |
 | Rust `macro_rules!` | `code:Macro` |
 | A call's target that is not one repository function | `oc:ExternalSymbol` |
+| A comment group above a declaration's doc | `oc:Comment` |
+| A Go module (`go.mod`) | `oc:GoModule` |
 
 C has its own classes in `cx:`: `cx:Function`, `cx:Struct`, `cx:Union`,
 `cx:Field`, `cx:Macro`, `cx:SourceFile`, `cx:ExternalSymbol`, and so on, linked
@@ -794,6 +796,16 @@ by `cx:` predicates (`cx:hasField`, `cx:calls`, …).
 | `code:forType`, `code:implements` | Implementation | the type's name, the trait's name (literals) |
 | `rdfs:subClassOf` | Trait | the name of an interface it embeds (Go; a literal) |
 | `cx:calls` | C function | C function (the older, path-based C edges) |
+| `oc:typeRef` | Field (Go) | the declaration its base type names |
+| `oc:typeVia` | Field (Go) | the import its base type is written through |
+| `oc:precededBy` | a declaration or field | each comment group above its doc, nearest first |
+| `oc:inModule` | File (Go) | the `go.mod` that governs it |
+
+Values: `oc:initializer` (a constant's, variable's or member's text after `=`,
+up to 4096 bytes; `oc:initializerTruncated` beyond that), `oc:typeShape` and
+`oc:baseType` (a Go field's wrappers and the name inside), `oc:docStartLine`
+and `oc:docEndLine` (where a Go doc comment sits), `oc:isTest` and
+`oc:isGenerated` (on Go files), `oc:modulePath` (on a `go.mod`).
 
 A named entity has an `rdfs:label`, and an entity with a place in a file has
 `code:filePath`, `code:startLine` and, where the parser knows it,

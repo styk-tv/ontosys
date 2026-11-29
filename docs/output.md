@@ -25,13 +25,13 @@ bytes, so its SHA-256 identifies the graph.
 
 ## What is in the graph
 
-For requests v2.34.2 (37 files, 27,745 triples):
+For requests v2.34.2 (37 files, 27,873 triples):
 
 | Entity | How many | What it is |
 |---|---:|---|
 | Function | 706 | every function and method, with its file, lines, docstring, parameters and return type |
 | Parameter | 1,314 | each parameter with its type annotation, in order |
-| Import | 585 | each name an import binds, with its path and alias |
+| Import | 590 | each name an import binds, with its path and alias |
 | Struct | 95 | classes (structs in Go and Rust, classes in Python and TypeScript) |
 | Variable, Constant | 73, 33 | module-level names |
 | TypeParameter | 66 | generic type parameters |
@@ -65,6 +65,32 @@ call points at an `ExternalSymbol` that lists the possible targets as
 1,142 land on a symbol: builtins, the standard library, other packages, and
 calls that can't be settled. Each language resolves calls by its own rules;
 see [Reference](reference.md#supported-languages).
+
+### Fields and the types they name
+
+A struct's or class's members are `co:Field` nodes, each with its declared type
+as written (`code:typeAnnotation`), its doc comment, its tags or attributes
+(`code:hasAttribute`) and its place in the file. Constants and variables keep
+the text they are initialized with (`oc:initializer`). Every named type keeps
+its doc comment as written, marker lines included.
+
+For Go, each field also states:
+
+| Fact | `Replicas *int32` | `Address *Address` | `Other *common.Thing` |
+|---|---|---|---|
+| `oc:typeShape` | `pointer` | `pointer` | `pointer` |
+| `oc:baseType` | `int32` | `Address` | `common.Thing` |
+| `oc:typeRef` | (a basic type) | the `Address` struct, in its own file | (outside the repository) |
+| `oc:typeVia` | | | the `common` import |
+
+Names resolve by Go's rules: the field's package, its imports, dot imports, and
+the `go.mod` that owns an import path. Every Go file links to its `go.mod`
+(`oc:inModule`). Declarations keep the comment groups above their doc
+(`oc:precededBy`), where controller-gen markers such as `+genclient` sit, and
+state their doc's lines (`oc:docStartLine`, `oc:docEndLine`). Checked against
+`go/types` on six repositories: 5,420 fields name a type the repository
+declares, and each links to that declaration. Python, TypeScript, JavaScript
+and Rust fields follow in later releases.
 
 ### Complexity and growth
 
