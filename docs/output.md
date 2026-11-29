@@ -1,0 +1,124 @@
+# Output: what you get
+
+## The folder
+
+```
+.ontosys/
+├── config.json         # languages and options (see Reference)
+├── cost-catalog.ttl    # optional: costs of your own functions, for growth estimates
+├── claims/
+│   └── complexity.ttl  # optional: your readings of functions' growth
+└── data/
+    ├── graph.nt        # the graph: canonical N-Triples, sorted, one fact per line
+    ├── graph.ttl       # the same graph as Turtle
+    ├── complexity.nt   # call graph measures, growth estimates, loops, findings
+    ├── code.ttl        # the vocabulary: every term, with SHACL shapes
+    ├── graph.json      # what the explorer draws
+    ├── docs.json       # comments and Markdown documents
+    ├── prepass.json    # C only: the macros the parser rewrote to read the code
+    ├── inputs.sha256   # a checksum of every file the build read
+    └── build-meta.json # which ontosys built it, from which commit, counts, timings
+```
+
+`graph.nt` is the file to keep and compare. The same source gives the same
+bytes, so its SHA-256 identifies the graph.
+
+## What is in the graph
+
+For requests v2.34.2 (37 files, 27,745 triples):
+
+| Entity | How many | What it is |
+|---|---:|---|
+| Function | 706 | every function and method, with its file, lines, docstring, parameters and return type |
+| Parameter | 1,314 | each parameter with its type annotation, in order |
+| Import | 585 | each name an import binds, with its path and alias |
+| Struct | 95 | classes (structs in Go and Rust, classes in Python and TypeScript) |
+| Variable, Constant | 73, 33 | module-level names |
+| TypeParameter | 66 | generic type parameters |
+| File | 36 | each source file, with its language |
+| ExternalSymbol | 272 | something called that isn't a single function of the repository |
+
+Go, Rust and TypeScript add their own kinds: traits and interfaces, enums,
+impl blocks, fields, type aliases and modules.
+
+### One function, as the graph states it
+
+`_parse_content_type_header` in `src/requests/utils.py`:
+
+| Fact | Value |
+|---|---|
+| file, lines | `src/requests/utils.py`, 547–566 |
+| documentation | "Returns content type and parameters from given header. …" |
+| calls | `*.find`, `*.lower`, `*.split`, `*.strip` (methods on values of unstated type) |
+| called by | `get_encoding_from_headers`, `test__parse_content_type_header` |
+| cyclomatic / cognitive | 4 / 4 |
+| statements, loops, deepest nesting | 12, 1, 2 |
+| definitionSha256 | `21e55128…`, a hash of the definition's text (moving it to another line doesn't change it) |
+
+### Calls
+
+A call edge (`oc:calls`) points at exactly one function, or it isn't drawn.
+When the source doesn't settle which function a call reaches, ontosys doesn't
+guess. The caller points at an `ExternalSymbol` instead, which lists the
+possible targets as `oc:candidates`. Examples are a method on a value whose
+type isn't written, or two definitions that a build flag chooses between. In
+requests, 822 calls land on a repository function and 1,142 on a symbol:
+builtins, the standard library, other packages, and calls that can't be
+settled.
+
+Each language is resolved by its own rules: imports, scopes, declared types,
+`self`/`this`, and C's translation units and linkage. The
+[Reference](reference.md#supported-languages) has the details per language.
+
+### Complexity and growth
+
+Every function gets structural measures: cyclomatic and cognitive complexity,
+nesting, loops, and statements. Its place in the call graph is measured too:
+fan-in, fan-out and call cycles.
+
+`complexity.nt` also holds a growth estimate per function: an upper bound such
+as O(n) or O(n²), and a lower bound. Each bound states the assumptions it rests
+on. When there is no upper bound, the estimate lists every reason instead, such
+as a call it can't cost or a loop whose bound depends on data. In requests, 131
+of 706 functions have an upper bound. The estimates are read from the syntax,
+not proved. See [Reference](reference.md#complexity).
+
+## Two namespaces
+
+ontosys writes two vocabularies, and its own output (diff reports, queries)
+abbreviates them like this:
+
+| Prefix | Namespace | Holds |
+|---|---|---|
+| `oc:` | `https://ontosys.io/ns/code#` | calls, candidates, complexity, growth estimates; declared in `code.ttl` |
+| `code:` | `http://example.org/code/` | structure: `filePath`, `startLine`, `documentation`, `hasImport`, … |
+| `co:` | `http://codeontology.org/ontology/` | `Function`, `Parameter`, `File`, `hasMethod`, `hasParameter` |
+| `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` | `label`: every entity's name |
+| `cx:` | `https://ontosys.io/ns/c#` | C constructs (macros, includes, the older C call edges) |
+
+The [Reference](reference.md) uses `code:` for the first namespace, as
+`code.ttl` itself does. When you write a query, declare the prefixes as in the
+examples in [Usage](usage.md#3-ask-it-questions).
+
+## How accurate is it
+
+Each language's declarations and call edges were checked against that
+language's own tooling, run on real open-source repositories:
+
+| Language | Checked against | Call edges checked | Disagreements | Calls found |
+|---|---|---:|---:|---|
+| Go | `go/types` | 64,579 | 0 | 93–98% |
+| Rust | rust-analyzer | 19,218 | 1¹ | 73–96% |
+| Python | jedi | 5,731 | 0 | 71–93% |
+| TypeScript, JavaScript | the TypeScript compiler | 2,316 | 0 | 95.7–100% |
+| C | clang | 14,206 | 0 | 99.5–100% |
+
+¹ The one edge is in a file rust-analyzer treats as disabled by `cfg`; the
+edge follows the file's own `use`.
+
+"Calls found" is the share of calls into the repository that became an edge.
+Nearly every other one is listed among the candidates of the symbol the caller
+points at. Declarations were checked the same way, against each language's own
+parser (`syn`, TypeScript's parser, Python's `ast`, `go/parser`). The
+[Reference](reference.md) says what was measured where, and what isn't
+followed yet.

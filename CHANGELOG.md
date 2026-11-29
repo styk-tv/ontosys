@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.11 — in progress
+
+- **Documentation**: a short README for newcomers, and `docs/` with
+  install, usage (every command run on a real project, with its output and
+  screenshots of the explorer), output (what the graph holds, and how accurate
+  it is), reference (the former README's detail) and development. The
+  Ontology Mappings and Namespace Prefixes sections now match the graphs
+  ontosys writes.
+- **`serve --port` has no short form.** `-p` was both `--port` and the global
+  `--path`: a debug build panicked on `ontosys serve`, and in a release build
+  `serve -p` meant the port. `-p` is now `--path` in every command. A test
+  checks the whole command-line definition.
+- `build --help` lists every language (`c`, `go` were missing).
+
 ## 0.10 — every language read with tree-sitter, and its calls
 
 - **Go** (`.go`) is read with tree-sitter: package clause, imports, functions,
