@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10 — Go
+## 0.10 — every language read with tree-sitter, and its calls
 
 - **Go** (`.go`) is read with tree-sitter: package clause, imports, functions,
   methods (grouped per file and receiver type), structs with fields, embedded
