@@ -252,6 +252,51 @@ could judge, every one is the definition `jedi` names (precision 1.0000 on each
 repository); 71% to 93% of the definitions `jedi` finds in the repository are
 edges, and nearly every other one is a candidate.
 
+### JavaScript and TypeScript calls
+
+A JavaScript or TypeScript call is an edge of the graph (`code:calls`), by the
+same rule: what the source says it names and nothing it does not. The source
+settles
+
+- a name the function or a function around it declares, or its module
+  defines, or an import brings from a module of the repository: `import { a as
+  b }`, `import d`, `import * as ns`, `export … from` and `export *` followed
+  through any depth, `require('./m')` and `const { a } = require('./m')`
+  (inside a function too), `module.exports = fn` and `exports.f = g`, a
+  relative path with or without its extension, `index` files, and `.js` naming
+  the `.ts` source; a bare import names a package of the repository through
+  its `package.json` (its `name`, and its entry: `source`, `module`, `main`,
+  `types`, `exports`, a built path mapped to its source);
+- `new Foo()` (the constructor, found through `extends`), `super(…)`,
+  `this.m()`, `super.m()`, `Class.m()`, and `obj.m()` where the type of `obj` is
+  written: a parameter, variable or property annotation, `new Foo()`, `as Foo`,
+  the call of a function annotated `: Foo`, an `await` of one annotated
+  `Promise<Foo>`, `this.p` as the class gives it (a declaration, a
+  constructor parameter property, `this.p = new Foo()`), a name bound to
+  `this` (`const self = this`), a module-level value. A property that is only
+  ever a name of a function (`public getSpan = getSpan;`) is that function.
+  A declared type wins over what is assigned; a name bound twice to different
+  types has none.
+
+A name the function binds itself (a parameter, a variable, a `for` target)
+hides the module's: calling it is a call through a value. `this` inside a
+`function` expression is not the method's. A type parameter (`T`) is no class.
+A package the repository does not hold is external, named by the module
+(`fs.readFile`, `lodash.map`); so is a global (`console.log`, `Object.keys`).
+A method on a value whose type the source does not state lists every
+repository method of that name as candidates and links to none, even to one;
+a method of an interface lists the methods of that name on the classes that
+`implements` it (or extend such a class), and links to none.
+
+Measured against the TypeScript compiler (`getResolvedSignature` on every call
+site, workspace packages mapped to their sources) on three repositories, 2,316
+edges: every edge is a function the compiler names (precision 1.0000 on each).
+Between 95.7% (the largest) and 100% of the functions the compiler finds in the
+repository are edges; nearly every other one is a candidate, or a call
+to a function declared inside another function (a `const f = () => …` inside a
+function has a declaration but no facts of its own, so a call to it stays a call
+through a value), or written `obj['name'](…)`.
+
 A `vendor/` directory is skipped when it holds `modules.txt` (the directory
 `go mod vendor` writes); a directory that is only named `vendor` is read.
 `testdata/` directories are read.
@@ -449,7 +494,7 @@ Nobody is named: no author, committer or address is read. A parser that does not
 know where a declaration ends (Rust) gives the
 commit of its first line only.
 
-Call edges are stated for C, Go and Python; for the other languages the report says so
+Call edges are stated for C, Go, Python, JavaScript and TypeScript; for Rust the report says so
 and lists no callers. The result is deterministic: two builds give the same
 bytes. A caller in a test file is listed like any other, with its file.
 
@@ -559,10 +604,11 @@ reachability outside the store.
     (`strcat`, `strncat`); string `+=` in a loop is a finding, not a bound.
   - *Iterators.* A `for` over an iterator is linear in its size, which may be
     infinite (`itertools.count()`); `next()` is O(1).
-  - *Name resolution.* Rust and JS/TS calls resolve by a unique name within
-    the language, so a same-named function elsewhere may be bound; C picks the
-    nearest directory (see above). Go and Python resolve by their own scoping
-    rules and what the source writes (see *Go* and *Python calls*). A name
+  - *Name resolution.* Rust calls resolve by a unique name within the
+    language, so a same-named function elsewhere may be bound; C picks the
+    nearest directory (see above). Go, Python, JavaScript and TypeScript resolve
+    by their own scoping rules and what the source writes (see *Go*, *Python
+    calls* and *JavaScript and TypeScript calls*). A name
     defined by a function the scan could not attach is uncosted.
   - *Python.* A method on a value whose type the source does not state (a loop
     variable, an untyped parameter, the result of an unannotated function) is
@@ -571,6 +617,16 @@ reachability outside the store.
     that replace a function, and `from x import *` of a module outside the
     repository are not followed. A call to a function a decorator wraps is a call
     to the function as written.
+  - *JavaScript and TypeScript.* Calls resolve from what the source writes and
+    nothing it does not (see *JavaScript and TypeScript calls*). A method on a
+    value whose type the source does not state (an untyped parameter, a callback
+    argument, a generic `T extends X`, a union of classes, the result of an
+    unannotated function) is not linked: it names every repository method of
+    that name as candidates. A call on an interface is never linked. `obj['m']()`,
+    `fn.call(…)`/`apply`/`bind`, prototype assignment (`F.prototype.m = function`),
+    a mixin base (`extends mixin(Base)`), `tsconfig` path aliases and the `exports`
+    conditions of a package are not followed. A function declared by a `const`
+    inside another function is a declaration without facts of its own.
   - *Go.* Calls resolve from what the source writes and nothing it does not
     (see *Calls* under Go). A method on a value whose type the source does not
     state (the result of a method of an interface, a package-level variable, a

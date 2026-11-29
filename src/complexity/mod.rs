@@ -13,6 +13,8 @@ pub mod estimate;
 pub mod findings;
 pub mod go_calls;
 pub mod join;
+pub mod js_calls;
+pub mod js_scan;
 pub mod loops;
 pub mod model;
 pub mod output;

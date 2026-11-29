@@ -73,6 +73,18 @@
   against `jedi`: of 5,731 judged edges on four repositories none is wrong.
   A method on a value of unwritten type used to be linked when the method's
   name was unique in the repository; it is now a candidate.
+- **JavaScript and TypeScript call edges** (`code:calls`, as for Go and Python):
+  a call the source settles (a function of the module, a nested function, an
+  imported name through `import`, `require` and any chain of re-exports, a
+  package of the repository through its `package.json`, a constructor through
+  `extends`, `this.m()`, `super.m()`, `Class.m()`, and `obj.m()` where the source
+  writes the type of `obj`) is an edge; a call it does not settle points at an
+  external symbol listing the candidates, and a call on an interface lists its
+  implementers and links to none. Measured against the TypeScript compiler on
+  three repositories: all 2,316 edges are functions the compiler names; 95.7% of
+  the compiler's edges on the largest are ours. A method on a value of unwritten
+  type used to be linked when the method's name was unique in the repository; it
+  is now a candidate.
 - **`ontosys claims`**: the claims doc comments make (complexity, recursion,
   deprecation; for Go, `returns an error` and `panics`), each checked against
   the graph: confirmed, contradicted (only when the facts prove the opposite),
@@ -82,7 +94,7 @@
 - **`ontosys impact OLD NEW`**: for every function two builds differ in, the
   functions that call it, nearest first (`--hops`, `--max`), each marked when
   the change touched it too, and the functions that may call it through a
-  value of unwritten type. Stated for C, Go and Python, whose graphs state call edges.
+  value of unwritten type. Stated for C, Go, Python, JavaScript and TypeScript, whose graphs state call edges.
   `--history` adds the commits behind each changed function's lines (git
   blame in the old repository: date, subject, body without trailers or
   addresses, `#123` references, line count; no author is read).

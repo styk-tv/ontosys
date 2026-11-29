@@ -194,8 +194,31 @@ pub async fn run(
             })
             .collect(),
     );
+    // JavaScript and TypeScript: a bare import names a package the repository
+    // holds through its package.json, so those are inputs too.
+    let package_json_paths: Vec<std::path::PathBuf> = if files.iter().any(|f| {
+        f.extension().and_then(|x| x.to_str()).is_some_and(|x| matches!(x, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts"))
+    }) {
+        walk_files(&git_root).into_iter().filter(|p| p.file_name().is_some_and(|n| n == "package.json")).collect()
+    } else {
+        Vec::new()
+    };
+    let js_packages: Vec<complexity::js_calls::JsPackage> = {
+        let mut v: Vec<complexity::js_calls::JsPackage> = package_json_paths
+            .iter()
+            .filter_map(|p| {
+                let rel = p.strip_prefix(&git_root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+                complexity::js_calls::JsPackage::from_json(&dir, &fs::read_to_string(p).ok()?)
+            })
+            .collect();
+        // Two packages of one name are no name to import by.
+        let names: Vec<String> = v.iter().map(|p| p.name.clone()).collect();
+        v.retain(|p| names.iter().filter(|n| **n == p.name).count() == 1);
+        v
+    };
     let read_inputs: Vec<std::path::PathBuf> =
-        files.iter().chain(&c_paths).chain(&md_files).chain(&go_mod_paths).cloned().collect();
+        files.iter().chain(&c_paths).chain(&md_files).chain(&go_mod_paths).chain(&package_json_paths).cloned().collect();
     let inputs_manifest_text = inputs_manifest(&git_root, &read_inputs)?;
     let read_extensions: std::collections::HashSet<&str> =
         target_languages.iter().flat_map(|l| l.extensions()).copied().collect();
@@ -259,15 +282,18 @@ pub async fn run(
     let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
     let mut go_scopes = Vec::new();
     let mut py_scopes = Vec::new();
+    let mut js_scopes = Vec::new();
     for (rel, out, grammar) in scanned {
         *scan_errors.entry(grammar).or_default() += out.errors;
         go_scopes.extend(out.scope.map(|s| (rel.clone(), s)));
         py_scopes.extend(out.py_scope.map(|s| (rel.clone(), s)));
+        js_scopes.extend(out.js_scope.map(|s| (rel.clone(), s)));
         per_file.insert(rel, out.facts);
     }
     // What every Go file declares, a file of types included.
     let go_modules = go_modules.with_scopes(go_scopes);
     let py_files = complexity::py_calls::PyFiles(py_scopes);
+    let js_files = complexity::js_calls::JsFiles { scopes: js_scopes, packages: js_packages };
     let (attached, mut tier_a_stats) = complexity::join::attach(&triples, &per_file);
     // Names the scan defined but could not attach: a call to one is not
     // costed by a catalog entry of the same name.
@@ -308,7 +334,7 @@ pub async fn run(
         }
         None => complexity::model::Model::default(),
     };
-    complexity::model::model_add_scanned_py(&mut model, attached, &unattached_names, &go_modules, &py_files);
+    complexity::model::model_add_scanned_all(&mut model, attached, &unattached_names, &go_modules, &py_files, &js_files);
     complexity::go_calls::call_triples(project_id, &model, &mut triples);
     triples.canonicalize();
 

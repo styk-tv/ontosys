@@ -230,6 +230,20 @@ pub fn model_add_scanned_py(
     modules: &super::go_calls::GoModules,
     py_files: &super::py_calls::PyFiles,
 ) {
+    model_add_scanned_all(m, attached, unattached, modules, py_files, &super::js_calls::JsFiles::default());
+}
+
+/// As [`model_add_scanned_py`]; JavaScript and TypeScript calls resolve by the
+/// module system and what the source writes (see [`super::js_calls`]), which
+/// need every file's scope and the repository's packages.
+pub fn model_add_scanned_all(
+    m: &mut Model,
+    attached: Vec<(Iri, FunctionFacts)>,
+    unattached: &std::collections::BTreeSet<(Grammar, String)>,
+    modules: &super::go_calls::GoModules,
+    py_files: &super::py_calls::PyFiles,
+    js_files: &super::js_calls::JsFiles,
+) {
     let unattached: std::collections::HashSet<(u8, &str)> = unattached
         .iter()
         .map(|(g, n)| (family(*g), n.as_str()))
@@ -239,9 +253,11 @@ pub fn model_add_scanned_py(
     type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>, Vec<String>);
     let mut go_at: HashMap<usize, GoAt> = HashMap::new();
     let mut py_at: HashMap<usize, super::py_scan::PyFnInfo> = HashMap::new();
+    let mut js_at: HashMap<usize, super::js_scan::JsFnInfo> = HashMap::new();
     for (iri, f) in attached {
         let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone(), f.results.clone()));
         let py = f.py.clone();
+        let js = f.js.clone();
         let def = DefRec {
             tier_a: f.tier_a,
             loops: f.loops,
@@ -256,6 +272,9 @@ pub fn model_add_scanned_py(
         }
         if let (Grammar::Python, Some(py)) = (f.grammar, py) {
             py_at.entry(at).or_insert(py);
+        }
+        if let (Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx, Some(js)) = (f.grammar, js) {
+            js_at.entry(at).or_insert(js);
         }
     }
     let go_fns: Vec<super::go_calls::GoFn> = {
@@ -282,6 +301,16 @@ pub fn model_add_scanned_py(
         v.sort_by_key(|g| g.idx);
         v
     };
+    let js_fns: Vec<super::js_calls::JsFn> = {
+        let mut v: Vec<_> = js_at
+            .into_iter()
+            .map(|(idx, info)| super::js_calls::JsFn { idx, file: m.fns[idx].file.clone(), name: m.fns[idx].name.clone(), info })
+            .collect();
+        v.sort_by_key(|g| g.idx);
+        v
+    };
+    let js_resolver = super::js_calls::JsResolver::new(&js_fns, js_files);
+    let js_by_idx: HashMap<usize, &super::js_calls::JsFn> = js_fns.iter().map(|g| (g.idx, g)).collect();
     let py_resolver = super::py_calls::PyResolver::new(&py_fns, py_files);
     let py_by_idx: HashMap<usize, &super::py_calls::PyFn> = py_fns.iter().map(|g| (g.idx, g)).collect();
     let go_resolver = super::go_calls::Resolver::new(&go_fns, modules);
@@ -299,6 +328,7 @@ pub fn model_add_scanned_py(
         .map(|(k, f)| {
             let go_caller = go_by_idx.get(&(first + k)).copied();
             let py_caller = py_by_idx.get(&(first + k)).copied();
+            let js_caller = js_by_idx.get(&(first + k)).copied();
             f.defs
                 .iter()
                 .map(|d| {
@@ -308,6 +338,17 @@ pub fn model_add_scanned_py(
                         .map(|c| match c.kind {
                             _ if py_caller.is_some() => {
                                 let t = py_resolver.resolve(py_caller.unwrap(), c);
+                                match t {
+                                    Target::External(_)
+                                        if unattached.contains(&(family(f.grammar), c.callee.as_str())) =>
+                                    {
+                                        Target::Unattached(c.callee.clone())
+                                    }
+                                    t => t,
+                                }
+                            }
+                            _ if js_caller.is_some() => {
+                                let t = js_resolver.resolve(js_caller.unwrap(), c);
                                 match t {
                                     Target::External(_)
                                         if unattached.contains(&(family(f.grammar), c.callee.as_str())) =>
@@ -408,20 +449,21 @@ mod tests {
 
     #[test]
     fn scanned_model_resolves_by_unique_name_per_family() {
-        // JavaScript still resolves a call by the one function of that name.
-        let a = "function a(xs) {\n  b();\n  c();\n  xs.append(1);\n  return a(xs);\n}\n";
-        let b = "function b() { return 1; }\nfunction c() { return 2; }\n";
-        let b2 = "function c() { return 3; }\n";
+        // Rust still resolves a call by the one function of that name (Go, Python,
+        // JavaScript and TypeScript have resolvers of their own).
+        let a = "fn a(xs: &mut Vec<i32>) -> i32 {\n    b();\n    c();\n    xs.append(1);\n    a(xs)\n}\n";
+        let b = "fn b() -> i32 { 1 }\nfn c() -> i32 { 2 }\n";
+        let b2 = "fn c() -> i32 { 3 }\n";
         let mut attached = Vec::new();
-        for (file, src) in [("a.js", a), ("b.js", b), ("b2.js", b2)] {
-            for f in scan_file(file, src.as_bytes(), Grammar::JavaScript).0 {
+        for (file, src) in [("a.rs", a), ("b.rs", b), ("b2.rs", b2)] {
+            for f in scan_file(file, src.as_bytes(), Grammar::Rust).0 {
                 attached.push((Iri::new(format!("urn:t:{file}/{}", f.name)), f));
             }
         }
         let mut m = Model::default();
         model_add_scanned(&mut m, attached);
-        let a = m.index_of("urn:t:a.js/a").unwrap();
-        let b = m.index_of("urn:t:b.js/b").unwrap();
+        let a = m.index_of("urn:t:a.rs/a").unwrap();
+        let b = m.index_of("urn:t:b.rs/b").unwrap();
         let d = &m.fns[a].defs[0];
         let by: HashMap<&str, &Target> = d
             .tier_a
