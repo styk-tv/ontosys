@@ -91,8 +91,14 @@
   under `#if` while another definition could be linked), else the one definition
   with external linkage; two or more are candidates (`cx:calls` keeps its
   nearest-directory guess). `impact` and `claims` read `code:calls` on a C graph
-  that states them. Measured against clang on Lua and Redis: of 14,206 edges
-  within a translation unit none is wrong.
+  that states them, and so does the complexity model: fan-in, fan-out, cycles and
+  growth estimates of C now rest on `code:calls`'s answer (a call `cx:calls`
+  guesses is ambiguous; a macro is the call only where the file sees it, object-like
+  aliases included; a call in a macro body is read from the macro's file). On Lua
+  16 more functions have exact bounds; on Redis 122 more and 65 fewer, and 8 bounds
+  move from O(1) to O(n) that a macro of an unincluded header had stood for.
+  Measured against clang on Lua and Redis: of 14,206 edges within a translation
+  unit none is wrong.
 - **Rust call edges** (`code:calls`, as for Go): a call the source settles (a
   function of the module or nested in the caller, a name `use` brings through the
   module tree, globs, re-exports and workspace crates, `Type::f()` and `Self::f()`

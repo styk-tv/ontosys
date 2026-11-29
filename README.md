@@ -192,7 +192,14 @@ Two or more are what the build picks between (two programs, two `#ifdef` builds)
 the call points at a `code:ExternalSymbol` listing them as `code:candidates`, and
 links to none. A call through a parameter (a callback) is no edge; a function-like
 macro is a definition like a function; a name nothing defines is external.
-`impact` and `claims` read a C graph through `code:calls` when it states them.
+A macro is the call where the file sees it: defined in the file, or in a
+header it includes (through other headers, and through `#include NAME` where the
+file defines `NAME` as a path); a header also sees the macros of the files that
+include it. Function-like macros and object-like aliases (`#define hi_s_free
+hi_free`) alike. `impact` and `claims` read a C graph through `code:calls` when it
+states them, and the complexity model (fan-in, fan-out, cycles, growth estimates)
+reads the same answer, calls inside macro bodies included (read from the
+macro's file).
 
 Measured against clang (its AST of every translation unit: each call's
 declaration, and whether its definition is in the unit) on two repositories, Lua
@@ -202,7 +209,12 @@ linkage, which clang leaves to the linker. 99.5% (Redis) and 100% (Lua) of the
 certain edges are `code:calls` edges; the rest are candidates (a header function
 under `#if`) or functions a macro defines. Of the calls where `cx:calls` guesses
 among several definitions, clang confirms 76, refutes 12 (a `.c` file included
-by another) and cannot judge 12, on Redis.
+by another) and cannot judge 12, on Redis. Moving the estimates to this answer
+gave 16 more exact bounds on Lua (none lost), and on Redis 122 more and 65 fewer
+(calls now ambiguous, or into macros behind jemalloc's `configure`-generated
+preamble), with 8 bounds corrected from O(1) to O(n) (a macro of a header the
+file does not include, `#define snprintf c99_snprintf`, had stood for
+`snprintf`).
 
 ### Go
 
@@ -666,7 +678,9 @@ reachability outside the store.
   does not guess (see *C calls*): two definitions are candidates. Neither reads
   the build: which `#if` branch is compiled, which objects link together, or that
   a function-like macro in an include shadows a function of the same name. The
-  complexity estimates read `cx:calls`'s answer.
+  complexity estimates read `code:calls`'s answer: a call `cx:calls` guesses is
+  ambiguous there, and a macro behind a header the build generates
+  (`configure`-made preambles) is unknown, not guessed.
 - **Macro-generated and `#ifdef`-split definitions** are not seen (≈0.08% of
   function definitions on PostgreSQL 19, measured against an independent
   count).

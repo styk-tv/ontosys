@@ -55,6 +55,9 @@ pub struct FnRec {
 pub struct Model {
     pub fns: Vec<FnRec>,
     by_iri: HashMap<String, usize>,
+    /// C: the resolution the model's C targets come from, for calls the
+    /// estimates find inside macro bodies.
+    pub c_calls: Option<std::sync::Arc<crate::lang_c::rdf::CCalls>>,
 }
 
 impl Model {
@@ -88,27 +91,14 @@ impl Model {
     }
 }
 
-/// The C functions of a build, with their calls resolved like `cx:calls`.
+/// The C functions of a build, with their calls resolved as `code:calls`
+/// states them: certain, or the candidates (see [`crate::lang_c::rdf::CCalls`]).
 pub fn model_from_c(
     project: &str,
     files: &[crate::lang_c::CFile],
     ix: &crate::lang_c::rdf::CIndex,
 ) -> Model {
     use crate::lang_c::rdf::fn_iri;
-    use crate::ontology::instance_iri;
-    let mut macros: HashMap<&str, Vec<Iri>> = HashMap::new();
-    for f in files {
-        for mac in &f.macros {
-            macros
-                .entry(mac.name.as_str())
-                .or_default()
-                .push(instance_iri(
-                    project,
-                    "macro",
-                    &format!("{}/{}", f.path, mac.name),
-                ));
-        }
-    }
     let mut m = Model::default();
     let mut params: Vec<Vec<Vec<String>>> = Vec::new();
     for f in files {
@@ -134,49 +124,50 @@ pub fn model_from_c(
             params[i].push(func.params.iter().map(|p| p.name.clone()).collect());
         }
     }
+    let calls = crate::lang_c::rdf::CCalls::new(project, files, ix);
     for i in 0..m.fns.len() {
         let file = m.fns[i].file.clone();
         for d in 0..m.fns[i].defs.len() {
             let own_params = &params[i][d];
-            let targets = m.fns[i].defs[d]
+            let targets: Vec<Target> = m.fns[i].defs[d]
                 .tier_a
                 .calls
                 .iter()
                 .map(|c| match c.kind {
                     // A call through one of the function's own parameters is a callback.
                     CallKind::Direct if own_params.contains(&c.callee) => Target::Indirect,
-                    CallKind::Direct => match ix
-                        .resolve_fn(&c.callee, &file)
-                        .and_then(|d| m.index_of(d.iri.as_str()))
-                    {
-                        Some(j) => Target::Repo(j),
-                        None => {
-                            // Several visible definitions and no rule to pick one.
-                            let visible: Vec<usize> = ix
-                                .functions
-                                .get(&c.callee)
-                                .into_iter()
-                                .flatten()
-                                .filter(|d| !d.is_static || d.path == file)
-                                .filter_map(|d| m.index_of(d.iri.as_str()))
-                                .collect();
-                            if !visible.is_empty() {
-                                Target::Ambiguous(visible)
-                            } else {
-                                match macros.get(c.callee.as_str()) {
-                                    Some(v) => Target::Macro(v.clone()),
-                                    None => Target::External(c.callee.clone()),
-                                }
-                            }
-                        }
-                    },
+                    CallKind::Direct => c_target(&m, calls.resolve(&c.callee, &file), &c.callee),
                     _ => Target::Indirect,
                 })
                 .collect();
             m.fns[i].defs[d].targets = targets;
         }
     }
+    m.c_calls = Some(std::sync::Arc::new(calls));
     m
+}
+
+/// A C call's target in the model.
+pub fn c_target(m: &Model, call: crate::lang_c::rdf::CCall, callee: &str) -> Target {
+    use crate::lang_c::rdf::CCall;
+    match call {
+        CCall::Fn(iri) => match m.index_of(iri.as_str()) {
+            Some(j) => Target::Repo(j),
+            None => Target::External(callee.to_string()),
+        },
+        CCall::Fns(v) => {
+            let idx: Vec<usize> = v.iter().filter_map(|i| m.index_of(i.as_str())).collect();
+            if idx.is_empty() {
+                Target::External(callee.to_string())
+            } else {
+                let mut idx = idx;
+                idx.sort_unstable();
+                Target::Ambiguous(idx)
+            }
+        }
+        CCall::Macro(v) => Target::Macro(v),
+        CCall::Outside => Target::External(callee.to_string()),
+    }
 }
 
 fn family(g: Grammar) -> u8 {
@@ -432,15 +423,36 @@ mod tests {
     use super::*;
     use crate::complexity::scan::scan_file;
 
+    /// The C model reads calls as `code:calls` does: certain or candidates,
+    /// never the nearest of two definitions (`cx:calls`'s guess).
     #[test]
-    fn c_model_merges_ifdef_alternatives_and_resolves_like_cx_calls() {
+    fn c_model_resolves_like_code_calls() {
+        use crate::lang_c::{extract, new_parser, rdf as crdf};
+        let files = vec![
+            extract(&mut new_parser(), "a/x.c", "int run(void) { return twice() + once(); }\n", None),
+            extract(&mut new_parser(), "a/z.c", "int twice(void) { return 1; }\nint once(void) { return 1; }\n", None),
+            extract(&mut new_parser(), "b/z.c", "int twice(void) { return 2; }\n", None),
+        ];
+        let ix = crdf::index("p", &files);
+        let m = model_from_c("p", &files, &ix);
+        let run = m.index_of(crdf::fn_iri("p", "a/x.c", "run").as_str()).unwrap();
+        let near = m.index_of(crdf::fn_iri("p", "a/z.c", "twice").as_str()).unwrap();
+        let far = m.index_of(crdf::fn_iri("p", "b/z.c", "twice").as_str()).unwrap();
+        let once = m.index_of(crdf::fn_iri("p", "a/z.c", "once").as_str()).unwrap();
+        let mut both = vec![near, far];
+        both.sort();
+        assert_eq!(m.fns[run].defs[0].targets, vec![Target::Ambiguous(both), Target::Repo(once)]);
+    }
+
+    #[test]
+    fn c_model_merges_ifdef_alternatives() {
         use crate::lang_c::{extract, new_parser, rdf as crdf};
         let files = vec![
             extract(&mut new_parser(), "m.h", "#define M(x) (x)\n", None),
             extract(
                 &mut new_parser(),
                 "a.c",
-                "#ifdef A\nint f(int x) { return g(M(x)) + printf(\"\"); }\n#else\nint f(int x) { return 0; }\n#endif\nint g(int y) { void (*fp)(void) = 0; (*fp)(); return y; }\nint apply(int (*cmp)(int), int x) { return cmp(x); }\n",
+                "#include \"m.h\"\n#ifdef A\nint f(int x) { return g(M(x)) + printf(\"\"); }\n#else\nint f(int x) { return 0; }\n#endif\nint g(int y) { void (*fp)(void) = 0; (*fp)(); return y; }\nint apply(int (*cmp)(int), int x) { return cmp(x); }\n",
                 None,
             ),
         ];

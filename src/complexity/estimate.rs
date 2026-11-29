@@ -58,6 +58,8 @@ pub struct Estimate {
 #[derive(Debug, Clone)]
 pub struct MacroBody {
     pub iri: Iri,
+    /// The file that defines it: a call in its body is read from there.
+    pub file: String,
     pub name: String,
     pub params: Vec<String>,
     pub text: String,
@@ -85,6 +87,7 @@ pub fn macro_bodies(project: &str, files: &[crate::lang_c::CFile]) -> Vec<MacroB
                     "macro",
                     &format!("{}/{}", f.path, m.name),
                 ),
+                file: f.path.clone(),
                 name: m.name.clone(),
                 params,
                 text: m.value.clone(),
@@ -100,6 +103,7 @@ struct ParsedMacro {
     loops: Vec<LoopFact>,
     params: Vec<String>,
     name: String,
+    file: String,
 }
 
 fn parse_macro(mb: &MacroBody) -> Option<ParsedMacro> {
@@ -130,6 +134,7 @@ fn parse_macro(mb: &MacroBody) -> Option<ParsedMacro> {
         loops,
         params: mb.params.clone(),
         name: mb.name.clone(),
+        file: mb.file.clone(),
     })
 }
 
@@ -221,6 +226,10 @@ impl<'a> Env<'a> {
             .map(|c| {
                 if c.kind != CallKind::Direct || pm.params.contains(&c.callee) {
                     return Target::Indirect;
+                }
+                // read as the C model reads a call (code:calls), from the macro's file
+                if let Some(calls) = &self.m.c_calls {
+                    return super::model::c_target(self.m, calls.resolve(&c.callee, &pm.file), &c.callee);
                 }
                 if let Some(v) = self.macros_by_name.get(&c.callee) {
                     return Target::Macro(v.iter().map(|i| Iri::new(i.as_str())).collect());
@@ -1353,6 +1362,23 @@ mod tests {
             .zip(est)
             .map(|(f, e)| (f.name.clone(), e))
             .collect()
+    }
+
+    /// A call in a macro body is read from the macro's file, as code:calls reads
+    /// a call: a static function of another file is not the one it runs.
+    #[test]
+    fn a_call_in_a_macro_body_is_resolved_from_the_macros_file() {
+        use crate::lang_c::{extract, new_parser, rdf as crdf};
+        let files = vec![
+            extract(&mut new_parser(), "m.h", "#define WALK(v, n) walk(v, n)\n", None),
+            extract(&mut new_parser(), "a.c", "#include \"m.h\"\nint f(int *v, int n) { return WALK(v, n); }\n", None),
+            extract(&mut new_parser(), "other.c", "static int walk(int *v, int n) { int s = 0; for (int i = 0; i < n; i++) s += v[i]; return s; }\n", None),
+        ];
+        let ix = crdf::index("p", &files);
+        let m = model_from_c("p", &files, &ix);
+        let (_, cycles) = tier_b(&m);
+        let est = by_name(&m, estimate_all(&m, &cycles, &shipped(), &macro_bodies("p", &files)));
+        assert_eq!(est["f"].upper, None, "other.c's static walk is not what m.h's macro calls: {:?}", est["f"]);
     }
 
     fn c_estimates(src: &str) -> BTreeMap<String, Estimate> {

@@ -376,8 +376,8 @@ enum Named<'a> {
 /// header's `static inline`, or a function with external linkage. One is
 /// certain; several (two programs, two `#ifdef` builds) are what the build
 /// picks between, which the source does not say.
-fn named<'a>(ix: &'a CIndex, name: &str, from_path: &str, unit: &Unit) -> Named<'a> {
-    let Some(defs) = ix.functions.get(name) else { return Named::Outside };
+fn named<'a>(functions: &'a BTreeMap<String, Vec<Def>>, name: &str, from_path: &str, unit: &Unit) -> Named<'a> {
+    let Some(defs) = functions.get(name) else { return Named::Outside };
     let several = |v: Vec<&'a Iri>| -> Option<Named<'a>> {
         match v.len() {
             0 => None,
@@ -415,7 +415,7 @@ fn named<'a>(ix: &'a CIndex, name: &str, from_path: &str, unit: &Unit) -> Named<
 
 /// What a file's translation unit holds besides itself: the `.c` files and the
 /// headers it includes, transitively.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Unit {
     sources: BTreeSet<String>,
     headers: BTreeSet<String>,
@@ -427,10 +427,18 @@ fn units(files: &[CFile], ix: &CIndex) -> BTreeMap<String, Unit> {
         .iter()
         .map(|f| {
             let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+            // `#include NAME` where the file defines `NAME` as a quoted path
+            let through_macro = |i: &str| -> Option<String> {
+                let m = f.macros.iter().find(|m| m.name == i && m.params.is_none())?;
+                let v = m.value.trim();
+                (v.len() > 2 && (v.starts_with('"') && v.ends_with('"') || v.starts_with('<') && v.ends_with('>'))).then(|| v[1..v.len() - 1].to_string())
+            };
             let v: Vec<String> = f
                 .includes
                 .iter()
+                .map(|i| through_macro(i).unwrap_or_else(|| i.clone()))
                 .filter_map(|i| {
+                    let i = &i;
                     if i.ends_with(".c") {
                         let p = if dir.is_empty() { i.clone() } else { format!("{dir}/{i}") };
                         ix.files.contains_key(&p).then_some(p)
@@ -463,6 +471,68 @@ fn units(files: &[CFile], ix: &CIndex) -> BTreeMap<String, Unit> {
     out
 }
 
+/// What a C call names, as `code:calls` states it and the complexity model reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CCall {
+    /// The one definition: certain.
+    Fn(Iri),
+    /// The definitions the build picks between.
+    Fns(Vec<Iri>),
+    /// A macro the file sees (its own, or one of a header it includes): its definitions.
+    Macro(Vec<Iri>),
+    Outside,
+}
+
+/// C call resolution over a build: every function definition, each file's
+/// translation unit, every macro.
+#[derive(Debug, Default)]
+pub struct CCalls {
+    functions: BTreeMap<String, Vec<Def>>,
+    units: BTreeMap<String, Unit>,
+    macros: BTreeMap<String, Vec<(String, Iri)>>,
+}
+
+impl CCalls {
+    pub fn new(project: &str, files: &[CFile], ix: &CIndex) -> CCalls {
+        let mut macros: BTreeMap<String, Vec<(String, Iri)>> = BTreeMap::new();
+        for f in files {
+            for m in &f.macros {
+                macros.entry(m.name.clone()).or_default().push((f.path.clone(), instance_iri(project, "macro", &format!("{}/{}", f.path, m.name))));
+            }
+        }
+        CCalls { functions: ix.functions.clone(), units: units(files, ix), macros }
+    }
+
+    /// What a call of `name` written in `from_path` runs (see [`named`]); with no
+    /// function of that name, a macro the file sees: its own, else one of a header
+    /// it includes (a function-like macro, or an object-like alias such as
+    /// `#define hi_s_free hi_free`). A `.c` file does not see a macro of a header it
+    /// does not include; a header sees the macros of the files that include it, so
+    /// for a header every definition of the name counts.
+    pub fn resolve(&self, name: &str, from_path: &str) -> CCall {
+        let none = Unit::default();
+        let unit = self.units.get(from_path).unwrap_or(&none);
+        match named(&self.functions, name, from_path, unit) {
+            Named::One(i) => return CCall::Fn(i.clone()),
+            Named::Several(v) => return CCall::Fns(v.into_iter().cloned().collect()),
+            Named::Outside => {}
+        }
+        let Some(ms) = self.macros.get(name) else { return CCall::Outside };
+        if let Some((_, i)) = ms.iter().find(|(p, _)| p == from_path) {
+            return CCall::Macro(vec![i.clone()]);
+        }
+        let seen: Vec<Iri> = ms.iter().filter(|(p, _)| unit.headers.contains(p)).map(|(_, i)| i.clone()).collect();
+        if !seen.is_empty() {
+            return CCall::Macro(seen);
+        }
+        // a header sees what the files that include it have defined before it
+        if from_path.ends_with(".h") {
+            return CCall::Macro(ms.iter().map(|(_, i)| i.clone()).collect());
+        }
+        CCall::Outside
+    }
+}
+
 /// `code:calls` for C, beside `cx:calls`: a call links to a definition only
 /// when it is certain (see [`named`]); otherwise it points at a
 /// `code:ExternalSymbol`, which lists the definitions it may be as
@@ -470,22 +540,14 @@ fn units(files: &[CFile], ix: &CIndex) -> BTreeMap<String, Unit> {
 /// function-like macro is a definition like a function.
 pub fn oc_call_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleSet) {
     use crate::complexity::engine::CallKind;
-    let mut macros: BTreeMap<&str, Vec<(&str, Iri)>> = BTreeMap::new();
-    for f in files {
-        for m in f.macros.iter().filter(|m| m.params.is_some()) {
-            macros.entry(m.name.as_str()).or_default().push((f.path.as_str(), instance_iri(project, "macro", &format!("{}/{}", f.path, m.name))));
-        }
-    }
+    let calls = CCalls::new(project, files, ix);
     let symbol = |key: &str, label: &str, out: &mut TripleSet| -> Iri {
         let sym = instance_iri(project, "xsym", key);
         out.add(Triple::type_of(sym.clone(), OC.iri("ExternalSymbol")));
         out.add(Triple::label(sym.clone(), label));
         sym
     };
-    let units = units(files, ix);
-    let none = Unit::default();
     for f in files {
-        let unit = units.get(&f.path).unwrap_or(&none);
         for func in &f.functions {
             let caller = fn_iri(project, &f.path, &func.name);
             let params: Vec<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
@@ -494,35 +556,32 @@ pub fn oc_call_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut Tr
                     continue;
                 }
                 let name = c.callee.as_str();
-                let mut found = named(ix, name, &f.path, unit);
-                // no function of that name: a function-like macro
-                let mac_iris: Vec<Iri>;
-                if found == Named::Outside {
-                    if let Some(ms) = macros.get(name) {
-                        mac_iris = match ms.iter().find(|(p, _)| *p == f.path) {
-                            Some((_, i)) => vec![i.clone()],
-                            None => ms.iter().map(|(_, i)| i.clone()).collect(),
-                        };
-                        found = if mac_iris.len() == 1 { Named::One(&mac_iris[0]) } else { Named::Several(mac_iris.iter().collect()) };
+                let cands = match calls.resolve(name, &f.path) {
+                    CCall::Fn(i) => {
+                        out.add(Triple::new(caller.clone(), OC.iri("calls"), i));
+                        continue;
                     }
-                }
-                let to = match found {
-                    Named::One(i) => i.clone(),
-                    Named::Outside => symbol(name, name, out),
-                    Named::Several(cands) => {
-                        use sha2::{Digest, Sha256};
-                        let mut keys: Vec<&str> = cands.iter().map(|i| i.as_str()).collect();
-                        keys.sort_unstable();
-                        let digest = Sha256::digest(keys.join("\n").as_bytes());
-                        let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-                        let sym = symbol(&format!("{name}~{tag}"), name, out);
-                        for k in &cands {
-                            out.add(Triple::new(sym.clone(), OC.iri("candidates"), (*k).clone()));
-                        }
-                        sym
+                    CCall::Macro(v) if v.len() == 1 => {
+                        out.add(Triple::new(caller.clone(), OC.iri("calls"), v[0].clone()));
+                        continue;
                     }
+                    CCall::Outside => {
+                        let sym = symbol(name, name, out);
+                        out.add(Triple::new(caller.clone(), OC.iri("calls"), sym));
+                        continue;
+                    }
+                    CCall::Fns(v) | CCall::Macro(v) => v,
                 };
-                out.add(Triple::new(caller.clone(), OC.iri("calls"), to));
+                use sha2::{Digest, Sha256};
+                let mut keys: Vec<&str> = cands.iter().map(|i| i.as_str()).collect();
+                keys.sort_unstable();
+                let digest = Sha256::digest(keys.join("\n").as_bytes());
+                let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+                let sym = symbol(&format!("{name}~{tag}"), name, out);
+                for k in &cands {
+                    out.add(Triple::new(sym.clone(), OC.iri("candidates"), k.clone()));
+                }
+                out.add(Triple::new(caller.clone(), OC.iri("calls"), sym));
             }
         }
     }
@@ -600,7 +659,7 @@ mod tests {
     fn c_calls_state_code_calls_only_where_the_definition_is_certain() {
         let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
         let files = vec![
-            x("a/x.c", "static int helper(void) { return 1; }\nint run(int (*cb)(void)) {\n  helper();\n  shared();\n  twice();\n  cb();\n  MAX(1, 2);\n  printf(\"x\");\n  return 0;\n}\n"),
+            x("a/x.c", "#include \"m.h\"\nstatic int helper(void) { return 1; }\nint run(int (*cb)(void)) {\n  helper();\n  shared();\n  twice();\n  cb();\n  MAX(1, 2);\n  printf(\"x\");\n  return 0;\n}\n"),
             x("a/y.c", "int shared(void) { return 0; }\n"),
             x("a/z.c", "int twice(void) { return 1; }\n"),
             x("b/z.c", "int twice(void) { return 2; }\n"),
@@ -695,5 +754,54 @@ mod tests {
         assert!(calls(&fn_iri("p", "fp.h", "guarded")), "the unit's static inline wins: {nt}");
         assert!(!calls(&fn_iri("p", "fp.h", "init")) && !calls(&fn_iri("p", "fp.c", "init")), "init is a choice: {nt}");
         assert_eq!(nt.lines().filter(|l| l.contains("code#candidates") && l.contains("/init")).count(), 2);
+    }
+
+    /// A macro is what a call names where the file sees it (the file, a header it
+    /// includes), object-like aliases too (`#define hi_s_free hi_free`); a macro of
+    /// a header the file does not include is not (`#define snprintf c99_snprintf`).
+    #[test]
+    fn a_macro_is_the_call_where_the_file_includes_it() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("sds.c", "#include \"alloc.h\"\nvoid run(void *p) { hi_s_free(p); snprintf(0, 0, \"x\"); }\n"),
+            x("alloc.h", "#define hi_s_free hi_free\n"),
+            x("win32.h", "#define snprintf c99_snprintf\n"),
+        ];
+        let ix = index("p", &files);
+        let calls = CCalls::new("p", &files, &ix);
+        assert_eq!(calls.resolve("hi_s_free", "sds.c"), CCall::Macro(vec![instance_iri("p", "macro", "alloc.h/hi_s_free")]));
+        assert_eq!(calls.resolve("snprintf", "sds.c"), CCall::Outside, "win32.h is not included");
+    }
+
+    /// `#define HDR_MALLOC_INCLUDE "hdr_redis_malloc.h"` then `#include HDR_MALLOC_INCLUDE`:
+    /// the include is the header the macro names.
+    #[test]
+    fn an_include_through_a_macro_is_the_header_it_names() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("h/hist.c", "#define HDR_MALLOC_INCLUDE \"hdr_malloc.h\"\n#include HDR_MALLOC_INCLUDE\nvoid close(void *p) { hdr_free(p); }\n"),
+            x("h/hdr_malloc.h", "#define hdr_free zfree\n"),
+        ];
+        let ix = index("p", &files);
+        let calls = CCalls::new("p", &files, &ix);
+        assert_eq!(calls.resolve("hdr_free", "h/hist.c"), CCall::Macro(vec![instance_iri("p", "macro", "h/hdr_malloc.h/hdr_free")]));
+    }
+
+    /// A header sees the macros of the files that include it: a function in a
+    /// header that uses `ZU(x)` from a header it does not include itself still
+    /// calls it; a `.c` file sees only what it includes.
+    #[test]
+    fn a_header_sees_the_macros_its_includers_see() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("inc/macros.h", "#define ZU(z) ((size_t)z)\n"),
+            x("inc/hash.h", "static inline size_t h(size_t x) { return ZU(x); }\n"),
+            x("src/a.c", "#include \"inc/macros.h\"\n#include \"inc/hash.h\"\n"),
+            x("src/b.c", "size_t f(void) { return ZU(1); }\n"),
+        ];
+        let ix = index("p", &files);
+        let calls = CCalls::new("p", &files, &ix);
+        assert_eq!(calls.resolve("ZU", "inc/hash.h"), CCall::Macro(vec![instance_iri("p", "macro", "inc/macros.h/ZU")]));
+        assert_eq!(calls.resolve("ZU", "src/b.c"), CCall::Outside, "b.c includes nothing that defines it");
     }
 }
