@@ -378,6 +378,9 @@ is one of the methods it may be (see *Calls* under Go): possible, never
 asserted, and not followed further. A removed function is listed with the
 callers it had in the old build.
 
+`--meaning` adds, for each changed function, which claims of its doc comment
+the change breaks or fixes and which documents name it (see *Claims*).
+
 `--history` adds, for each function that existed before, the commits behind
 its lines in the old build (up to `--history-commits`, default 5): read from
 `git blame` over the function's lines when asked, not stored in a graph (a
@@ -391,6 +394,43 @@ commit of its first line only.
 Call edges are stated for C and Go; for the other languages the report says so
 and lists no callers. The result is deterministic: two builds give the same
 bytes. A caller in a test file is listed like any other, with its file.
+
+## Claims
+
+```bash
+ontosys claims [--all] [--out claims.md] [--json claims.json]
+```
+
+What doc comments say about their function, read against what the graph
+states. A comment's claim is read from fixed phrases, and only from a sentence
+that is about the function itself (it begins with the function's name, `It` or
+`This function`; or, for complexity and recursion, is the first sentence and
+begins with a verb) with nothing before the phrase that hands the subject on
+(`tests that`, `which`, `;`). A test function's comment is not read.
+
+| Claim | Read from | Checked against |
+|---|---|---|
+| complexity | `O(1)`, `O(log n)`, `O(n)`, `O(n log n)`, `O(n^2)`, `O(n^3)`, `constant time`, `linear time`, `quadratic`, ... | the growth class: **contradicted** when the function provably does more on every path, **confirmed** when its upper bound is within the claim, else unknown with the bounds |
+| recursion | `recursively`, `calls itself` | a self-call or a call cycle; otherwise unknown (recursion through a function value is not followed) |
+| deprecated | a line beginning `Deprecated:` or `@deprecated` | not true or false: *info*, with how many functions still call it |
+| returns an error (Go) | `<name> returns an error` | the result type: confirmed when it holds `error`; contradicted only when every result is a basic type (`int`, `bool`, `string`, ...) or there is none; a named type is unknown |
+| panics, never panics (Go) | `panics`, `never panics`, `does not panic` | a direct call to `panic` |
+
+A claim is **contradicted** only when the facts prove the opposite and
+**confirmed** only when they prove it. On the corpus the checker was built on
+(six Apache-2.0 Go repositories, 198 claims) its first version contradicted 18
+claims, every one a sentence about something else (a function a function
+returns, what a test tests, "returns an error string"); the rules above are what
+removed them, and none of the 198 is contradicted now.
+
+`ontosys impact OLD NEW --meaning` reads the same claims before and after a
+change and says which the change **breaks** (now contradicted), **fixes**, or
+leaves holding, and adds the documents that name each changed function:
+`ref` (an issue number its history cites, as `#123`), `symbol` (its name in code
+formatting: a bare name only when no other function has it, a qualified one
+when the qualifier is its type, directory or file) and `path` (its file), each
+with the document's heading and line. Documents are the Markdown files of the
+build (`docs.json`).
 
 ## Loading into an RDF Store
 

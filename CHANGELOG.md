@@ -37,6 +37,12 @@
   ontosys owns print with prefixes (`co:`, `code:`, `oc:`): a C report shows
   `code changed` for `oc:definitionSha256` and `oc:statementCount` for the
   full IRI it used to print. Nothing else in a C report moves.
+- **`ontosys claims`**: the claims doc comments make (complexity, recursion,
+  deprecation; for Go, `returns an error` and `panics`), each checked against
+  the graph: confirmed, contradicted (only when the facts prove the opposite),
+  or unknown with the reason. **`impact --meaning`** says which claims a change
+  breaks or fixes and which documents name each changed function (by issue
+  number, code-formatted name or path).
 - **`ontosys impact OLD NEW`**: for every function two builds differ in, the
   functions that call it, nearest first (`--hops`, `--max`), each marked when
   the change touched it too, and the functions that may call it through a

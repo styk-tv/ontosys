@@ -170,6 +170,11 @@ enum Commands {
         #[arg(long, default_value_t = 5)]
         history_commits: usize,
 
+        /// Add, for each changed function, which claims its doc comment makes
+        /// the change breaks or fixes, and the documents that name it
+        #[arg(long)]
+        meaning: bool,
+
         /// Markdown report path (default: ontosys-impact-<old>-<new>.md)
         #[arg(short, long)]
         out: Option<PathBuf>,
@@ -177,6 +182,21 @@ enum Commands {
         /// Also write the result as JSON
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+
+    /// What doc comments say, checked against what the graph states
+    Claims {
+        /// Markdown report path (default: ontosys-claims.md)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Also write every claim and its verdict as JSON
+        #[arg(long)]
+        json: Option<PathBuf>,
+
+        /// List the confirmed, unknown and informational claims too
+        #[arg(long)]
+        all: bool,
     },
 
     /// Read every .ontosys/ under the roots into a private ledger, read-only;
@@ -253,9 +273,10 @@ async fn main() -> anyhow::Result<()> {
         Commands::Diff { old, new, out, json } => {
             cli::diff::run(&old, &new, out, json).await
         }
-        Commands::Impact { old, new, hops, max, history, history_commits, out, json } => {
-            cli::impact::run(&old, &new, hops, max, history.then_some(history_commits), out, json).await
+        Commands::Impact { old, new, hops, max, history, history_commits, meaning, out, json } => {
+            cli::impact::run(&old, &new, hops, max, history.then_some(history_commits), meaning, out, json).await
         }
+        Commands::Claims { out, json, all } => cli::meaning::run_claims(&repo_path, json, out, all).await,
         Commands::Survey { roots, depth, report, rebuild, ledger } => {
             cli::survey::run(roots, depth, report, rebuild, ledger).await
         }

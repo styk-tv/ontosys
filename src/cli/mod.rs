@@ -12,6 +12,7 @@ pub mod watch;
 pub mod clean;
 pub mod diff;
 pub mod history;
+pub mod meaning;
 pub mod impact;
 pub mod survey;
 pub mod store;

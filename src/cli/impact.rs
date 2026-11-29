@@ -12,6 +12,7 @@
 
 use super::diff::{self, Analysis, Graph, CO_FUNCTION};
 use super::history;
+use super::meaning::{self, Loaded, Verdict};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -162,12 +163,94 @@ fn history_of(old: &Path, an: &Analysis, seed: &Seed, max_commits: usize) -> Res
     history::of_span(old, &file, start, end, max_commits)
 }
 
+/// What a change does to what a function's doc comment says, and what the
+/// documents say about it.
+#[derive(Debug, Clone)]
+pub struct SeedMeaning {
+    pub claims: Vec<ClaimChange>,
+    pub decisions: Vec<meaning::Mention>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimChange {
+    pub kind: &'static str,
+    pub said: String,
+    pub sentence: String,
+    pub before: Option<Verdict>,
+    pub after: Option<Verdict>,
+    /// `broken` (now contradicted), `fixed`, `holds` (confirmed), `new`,
+    /// `gone` or `unchanged`.
+    pub status: &'static str,
+    pub evidence: String,
+}
+
+fn seed_meaning(
+    an: &Analysis,
+    seed: &Seed,
+    old: (&Loaded, &meaning::DocIndex),
+    new: (&Loaded, &meaning::DocIndex),
+    refs: &[String],
+) -> SeedMeaning {
+    let old_iri = match seed.change {
+        "added" => None,
+        "moved" => an.moves.iter().find(|(_, to)| *to == seed.iri).map(|(from, _)| from.clone()),
+        _ => Some(seed.iri.clone()),
+    };
+    let new_iri = (seed.change != "removed").then(|| seed.iri.clone());
+    let before = old_iri.as_ref().and_then(|i| old.0.entities.get(i)).map(meaning::check_entity).unwrap_or_default();
+    let after = new_iri.as_ref().and_then(|i| new.0.entities.get(i)).map(meaning::check_entity).unwrap_or_default();
+    let key = |c: &meaning::Checked| (c.claim.kind, c.claim.bound);
+    let mut claims: Vec<ClaimChange> = Vec::new();
+    for a in &after {
+        let b = before.iter().find(|b| key(b) == key(a));
+        let status = match (b.map(|b| b.verdict), a.verdict) {
+            (None, _) => "new",
+            (Some(bv), Verdict::Contradicted) if bv != Verdict::Contradicted => "broken",
+            (Some(Verdict::Contradicted), av) if av != Verdict::Contradicted => "fixed",
+            (_, Verdict::Confirmed) => "holds",
+            _ => "unchanged",
+        };
+        claims.push(ClaimChange {
+            kind: a.claim.kind,
+            said: a.claim.said.clone(),
+            sentence: a.claim.sentence.clone(),
+            before: b.map(|b| b.verdict),
+            after: Some(a.verdict),
+            status,
+            evidence: a.evidence.clone(),
+        });
+    }
+    for b in before.iter().filter(|b| !after.iter().any(|a| key(a) == key(b))) {
+        claims.push(ClaimChange {
+            kind: b.claim.kind,
+            said: b.claim.said.clone(),
+            sentence: b.claim.sentence.clone(),
+            before: Some(b.verdict),
+            after: None,
+            status: "gone",
+            evidence: b.evidence.clone(),
+        });
+    }
+    // Documents are read from the build the function is in: the new one, or the old for a removed function.
+    let (loaded, docs, iri) = match &new_iri {
+        Some(i) => (new.0, new.1, i),
+        None => (old.0, old.1, old_iri.as_ref().unwrap_or(&seed.iri)),
+    };
+    let decisions = loaded
+        .entities
+        .get(iri)
+        .map(|e| meaning::mentions(docs, &e.target(), loaded.label_count(&e.label), refs, 10))
+        .unwrap_or_default();
+    SeedMeaning { claims, decisions }
+}
+
 pub async fn run(
     old: &Path,
     new: &Path,
     hops: usize,
     max: usize,
     history_commits: Option<usize>,
+    meaning: bool,
     out: Option<PathBuf>,
     json: Option<PathBuf>,
 ) -> anyhow::Result<()> {
@@ -178,8 +261,40 @@ pub async fn run(
     let old_text = fs::read_to_string(&old_nt)?;
     let new_text = fs::read_to_string(&new_nt)?;
     let (an, seeds) = analyze(&old_text, &new_text, hops, max);
+    // The references a function's history cites are how a document is tied to
+    // it, so `--meaning` reads history even when it does not print it.
+    let read_commits = history_commits.or(meaning.then_some(5));
+    let all_histories: Vec<Option<Result<history::History, String>>> =
+        seeds.iter().map(|s| read_commits.map(|n| history_of(old, &an, s, n))).collect();
     let histories: Vec<Option<Result<history::History, String>>> =
-        seeds.iter().map(|s| history_commits.map(|n| history_of(old, &an, s, n))).collect();
+        all_histories.iter().map(|h| h.clone().filter(|_| history_commits.is_some())).collect();
+    let meanings: Vec<Option<SeedMeaning>> = if meaning {
+        let (old_build, old_docs) = meaning::read_build(&old_nt)?;
+        let (new_build, new_docs) = meaning::read_build(&new_nt)?;
+        seeds
+            .iter()
+            .zip(&all_histories)
+            .map(|(s, h)| {
+                let refs: Vec<String> = match h {
+                    Some(Ok(h)) => {
+                        let mut r: Vec<String> = Vec::new();
+                        for c in &h.commits {
+                            for x in &c.refs {
+                                if !r.contains(x) {
+                                    r.push(x.clone());
+                                }
+                            }
+                        }
+                        r
+                    }
+                    _ => Vec::new(),
+                };
+                Some(seed_meaning(&an, s, (&old_build, &old_docs), (&new_build, &new_docs), &refs))
+            })
+            .collect()
+    } else {
+        seeds.iter().map(|_| None).collect()
+    };
 
     let name = |s: &Seed| if s.change == "removed" { an.a.label(&s.iri) } else { an.b.label(&s.iri) };
     let graph = |s: &Seed| if s.change == "removed" { &an.a } else { &an.b };
@@ -197,7 +312,7 @@ pub async fn run(
     if !calls_stated {
         writeln!(r, "> Neither build states call edges (only C and Go do), so no caller is listed.\n")?;
     }
-    for (s, h) in seeds.iter().zip(&histories) {
+    for ((s, h), m) in seeds.iter().zip(&histories).zip(&meanings) {
         let g = graph(s);
         writeln!(r, "## `{}` — {}{}\n", name(s), s.change, s.kind.map(|k| format!(" ({k})")).unwrap_or_default())?;
         let f = file_of(g, &s.iri);
@@ -222,6 +337,31 @@ pub async fn run(
                 )?;
             }
             writeln!(r)?;
+        }
+        if let Some(m) = m {
+            if !m.claims.is_empty() {
+                writeln!(r, "**Doc claims**\n")?;
+                for c in &m.claims {
+                    writeln!(
+                        r,
+                        "- {} — *{}*: \"{}\" — {} → {} ({})",
+                        c.status.to_uppercase(),
+                        c.kind,
+                        c.sentence,
+                        c.before.map_or("—", |v| v.name()),
+                        c.after.map_or("—", |v| v.name()),
+                        c.evidence
+                    )?;
+                }
+                writeln!(r)?;
+            }
+            if !m.decisions.is_empty() {
+                writeln!(r, "**Documents that name it**\n")?;
+                for d in &m.decisions {
+                    writeln!(r, "- `{}`:{} ({}){} — {}", d.doc, d.line, d.via, d.heading.as_ref().map(|h| format!(" under \"{h}\"")).unwrap_or_default(), d.text)?;
+                }
+                writeln!(r)?;
+            }
         }
         if let Some(Ok(h)) = h {
             writeln!(r, "**History** (lines {}-{} of the old build, newest first)\n", h.start, h.end)?;
@@ -274,7 +414,8 @@ pub async fn run(
         let seeds_json: Vec<serde_json::Value> = seeds
             .iter()
             .zip(&histories)
-            .map(|(s, h)| {
+            .zip(&meanings)
+            .map(|((s, h), m)| {
                 let g = graph(s);
                 let mut v = serde_json::json!({
                     "iri": s.iri.trim_matches(|x| x == '<' || x == '>'),
@@ -289,6 +430,18 @@ pub async fn run(
                 });
                 if let Some(h) = history_json(h) {
                     v["history"] = h;
+                }
+                if let Some(m) = m {
+                    v["meaning"] = serde_json::json!({
+                        "claims": m.claims.iter().map(|c| serde_json::json!({
+                            "kind": c.kind, "said": c.said, "sentence": c.sentence,
+                            "before": c.before.map(|x| x.name()), "after": c.after.map(|x| x.name()),
+                            "status": c.status, "evidence": c.evidence,
+                        })).collect::<Vec<_>>(),
+                        "decisions": m.decisions.iter().map(|d| serde_json::json!({
+                            "doc": d.doc, "line": d.line, "heading": d.heading, "via": d.via, "text": d.text,
+                        })).collect::<Vec<_>>(),
+                    });
                 }
                 v
             })
