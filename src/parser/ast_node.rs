@@ -29,6 +29,9 @@ pub struct SourceLocation {
     /// first. Filled where a parser reads them (Go: controller-gen takes
     /// markers from such a group).
     pub preceding: Vec<CommentGroup>,
+    /// The first and last line of the declaration's doc comment (of its
+    /// group's, when it inherits that), where a parser reads them (Go).
+    pub doc_lines: Option<(usize, usize)>,
 }
 
 impl SourceLocation {
@@ -40,6 +43,7 @@ impl SourceLocation {
             end_line: Some(end_line),
             end_column,
             preceding: Vec::new(),
+            doc_lines: None,
         }
     }
 
@@ -52,6 +56,7 @@ impl SourceLocation {
             end_line: None,
             end_column,
             preceding: Vec::new(),
+            doc_lines: None,
         }
     }
 }

@@ -150,7 +150,10 @@ pub fn short(s: &str) -> String {
 
 fn is_positional(p: &str) -> bool {
     // a comment group above a declaration is a comment, not a change of it
-    if p == "<https://ontosys.io/ns/code#precededBy>" {
+    if matches!(
+        p,
+        "<https://ontosys.io/ns/code#precededBy>" | "<https://ontosys.io/ns/code#docStartLine>" | "<https://ontosys.io/ns/code#docEndLine>"
+    ) {
         return true;
     }
     let c = compact(p);

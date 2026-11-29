@@ -75,6 +75,16 @@ code:precededBy a owl:ObjectProperty ;
     rdfs:comment "A comment group above the declaration's doc comment; numbered nearest first." ;
     rdfs:range code:Comment .
 
+code:docStartLine a owl:DatatypeProperty ;
+    rdfs:label "doc start line" ;
+    rdfs:comment "The first line of the declaration's doc comment (of its group's, when it inherits that). With a comment group's endLine it says whether the group ends one blank line above the doc, as controller-gen requires of a marker block." ;
+    rdfs:range xsd:integer .
+
+code:docEndLine a owl:DatatypeProperty ;
+    rdfs:label "doc end line" ;
+    rdfs:comment "The last line of the declaration's doc comment (of its group's, when it inherits that)." ;
+    rdfs:range xsd:integer .
+
 code:text a owl:DatatypeProperty ;
     rdfs:label "text" ;
     rdfs:comment "A comment group's lines without their comment markers, as doc comments are kept." ;

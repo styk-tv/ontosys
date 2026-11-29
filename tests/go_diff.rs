@@ -8,6 +8,7 @@ use std::process::Command;
 
 const OLD: &str = r#"package main
 
+// Server serves.
 type Server struct {
 	Name string
 }
@@ -53,6 +54,7 @@ const NEW: &str = r#"package main
 // and another
 // and a third
 
+// Server serves.
 type Server struct {
 	Name string
 }

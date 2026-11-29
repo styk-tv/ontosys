@@ -202,6 +202,16 @@ impl<'a> GoFile<'a> {
     /// `(doc lines, directive lines)`. A comment that trails code on its own
     /// line belongs to that code, not to `n`.
     fn comment_block(&self, n: Node<'a>) -> (Vec<String>, Vec<String>) {
+        let blocks = self.doc_nodes(n);
+        let (mut doc, mut directives) = (Vec::new(), Vec::new());
+        for c in blocks {
+            self.comment_lines(c, &mut doc, &mut directives);
+        }
+        (doc, directives)
+    }
+
+    /// The comments directly above `n` (no blank line between), top first.
+    fn doc_nodes(&self, n: Node<'a>) -> Vec<Node<'a>> {
         let mut blocks: Vec<Node> = Vec::new();
         let mut want_row = n.start_position().row;
         let mut prev = n.prev_sibling();
@@ -217,11 +227,14 @@ impl<'a> GoFile<'a> {
             prev = c.prev_sibling();
         }
         blocks.reverse();
-        let (mut doc, mut directives) = (Vec::new(), Vec::new());
-        for c in blocks {
-            self.comment_lines(c, &mut doc, &mut directives);
-        }
-        (doc, directives)
+        blocks
+    }
+
+    /// The first and last line of `n`'s doc comment, when it has one.
+    fn doc_span(&self, n: Node<'a>) -> Option<(usize, usize)> {
+        self.doc(n)?;
+        let b = self.doc_nodes(n);
+        Some((b.first()?.start_position().row + 1, b.last()?.end_position().row + 1))
     }
 
     /// The lines of one comment without its markers: `//go:` and `//line`
@@ -291,10 +304,12 @@ impl<'a> GoFile<'a> {
             .collect()
     }
 
-    /// `loc` with the comment groups above `doc_node` attached.
-    fn with_preceding(&self, loc: Option<SourceLocation>, doc_node: Node<'a>) -> Option<SourceLocation> {
+    /// `loc` with the comment groups above `doc_node` and the lines of its doc
+    /// comment attached (of `group`'s, when `doc_node` has none of its own).
+    fn with_comments(&self, loc: Option<SourceLocation>, doc_node: Node<'a>, group: Option<Node<'a>>) -> Option<SourceLocation> {
         loc.map(|mut l| {
             l.preceding = self.preceding_groups(doc_node);
+            l.doc_lines = self.doc_span(doc_node).or_else(|| group.and_then(|g| self.doc_span(g)));
             l
         })
     }
@@ -600,7 +615,7 @@ impl<'a> GoFile<'a> {
             // a spec of a group without a doc of its own takes the group's.
             let (doc_node, span_node) = if grouped { (spec, spec) } else { (decl, decl) };
             let doc_comment = self.doc(doc_node).or_else(|| if grouped { self.doc(decl) } else { None });
-            let location = self.with_preceding(self.loc(span_node), doc_node);
+            let location = self.with_comments(self.loc(span_node), doc_node, grouped.then_some(decl));
             let is_alias_form = spec.kind() == "type_alias";
             match ty.kind() {
                 "struct_type" if !is_alias_form => {
@@ -689,7 +704,7 @@ impl<'a> GoFile<'a> {
                     is_embedded: true,
                     doc_comment,
                     attributes,
-                    location: self.with_preceding(self.span(decl, decl), decl),
+                    location: self.with_comments(self.span(decl, decl), decl, None),
                 });
                 continue;
             }
@@ -701,7 +716,7 @@ impl<'a> GoFile<'a> {
                     is_embedded: false,
                     doc_comment: doc_comment.clone(),
                     attributes: attributes.clone(),
-                    location: self.with_preceding(self.span(at, decl), decl),
+                    location: self.with_comments(self.span(at, decl), decl, None),
                 });
             }
         }
@@ -784,7 +799,7 @@ impl<'a> GoFile<'a> {
             let (doc_node, span_node) = if grouped { (spec, spec) } else { (decl, decl) };
             // a spec of a group without a doc of its own takes the group's
             let doc_comment = self.doc(doc_node).or_else(|| if grouped { self.doc(decl) } else { None });
-            let location = self.with_preceding(self.loc(span_node), doc_node);
+            let location = self.with_comments(self.loc(span_node), doc_node, grouped.then_some(decl));
             let type_annotation = spec
                 .child_by_field_name("type")
                 .map(|t| compact(self.text(t)));

@@ -245,6 +245,15 @@ fn comment_groups_above_a_go_doc_are_kept_with_their_lines() {
     let c = above[0].rsplit_once("/file/").unwrap().1.to_string();
     assert_eq!(one(&go, &c, &format!("{OC}text")), "+kubebuilder:validation:Optional");
     assert_eq!(one(&go, &c, &format!("{CODE}endLine")), "8");
+
+    // where the doc comment itself sits: a group counts for controller-gen when
+    // it ends one blank line above it
+    let (ds, de) = (format!("{OC}docStartLine"), format!("{OC}docEndLine"));
+    assert_eq!((one(&go, thing, &ds), one(&go, thing, &de)), ("6".into(), "6".into()));
+    assert_eq!((one(&go, size, &ds), one(&go, size, &de)), ("10".into(), "10".into()));
+    let groups = build("go", &[("v1/groups.go", GROUPS_GO)]);
+    assert_eq!(one(&groups, "/v1/groups.go/type/Ready", &ds), "5");
+    assert_eq!(one(&groups, "/v1/groups.go/type/Failed", &ds), "3", "the group's doc, inherited");
 }
 
 /// The one object IRI of `subject predicate <…>`, as the part after `/file/`.

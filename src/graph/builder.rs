@@ -1180,6 +1180,12 @@ impl GraphBuilder {
             Literal::string(loc.file.to_string_lossy()),
         ));
 
+        // Where the doc comment itself sits
+        if let Some((first, last)) = loc.doc_lines {
+            self.triples.add(Triple::new(subject.clone(), OC.iri("docStartLine"), Literal::integer(first as i64)));
+            self.triples.add(Triple::new(subject.clone(), OC.iri("docEndLine"), Literal::integer(last as i64)));
+        }
+
         // The comment groups above the declaration's doc, nearest first: each
         // its own node, so its lines say how far it sits from the declaration.
         for (i, g) in loc.preceding.iter().enumerate() {
