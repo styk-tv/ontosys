@@ -308,7 +308,7 @@ impl<'a> PyFile<'a> {
         };
         // `NAME: T` with no value declares and binds nothing.
         let Some(value) = value else { return };
-        let text: String = self.text(value).chars().take(200).collect();
+        let text: String = self.text(value).to_string();
         let single = targets.len() == 1;
         for t in targets {
             if t.kind() != "identifier" {

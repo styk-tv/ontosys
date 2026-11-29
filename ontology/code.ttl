@@ -54,6 +54,18 @@ code:definitionSha256 a owl:DatatypeProperty ;
     rdfs:comment "sha256 (lowercase hex) of the definition's bytes exactly as in the file: from its first attached decorator or attribute (else its first byte) to its last byte; leading doc comments excluded; no normalisation. Absent when the file is not valid UTF-8." ;
     rdfs:range xsd:string .
 
+# ---- Values and members (graph.nt) ------------------------------------------------
+
+code:initializer a owl:DatatypeProperty ;
+    rdfs:label "initializer" ;
+    rdfs:comment "The text a constant, variable or member is initialized with, exactly as written after its `=` (line breaks kept), up to 4096 bytes." ;
+    rdfs:range xsd:string .
+
+code:initializerTruncated a owl:DatatypeProperty ;
+    rdfs:label "initializer truncated" ;
+    rdfs:comment "True when the initializer was longer than 4096 bytes and only its first 4096 bytes (to a character boundary) are kept." ;
+    rdfs:range xsd:boolean .
+
 # ---- Calls (graph.nt) -----------------------------------------------------------
 
 code:calls a owl:ObjectProperty ;

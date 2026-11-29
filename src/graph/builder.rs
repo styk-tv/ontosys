@@ -36,6 +36,9 @@ pub struct GraphBuilder {
     counting: Option<std::collections::HashMap<String, usize>>,
 }
 
+/// The most of an initializer's text the graph keeps.
+const INITIALIZER_MAX: usize = 4096;
+
 /// A definition that can hold others: its name and where it starts and ends
 /// (line, column).
 struct Holder {
@@ -844,6 +847,10 @@ impl GraphBuilder {
             self.add_attribute(&field_iri, attr);
         }
 
+        if let Some(loc) = &field.location {
+            self.add_location_triples(&field_iri, loc);
+        }
+
         Ok(())
     }
 
@@ -892,11 +899,29 @@ impl GraphBuilder {
             ));
         }
 
+        if let Some(value) = &node.value {
+            self.add_initializer(&const_iri, value);
+        }
+
         if let Some(loc) = &node.location {
             self.add_location_triples(&const_iri, loc);
         }
 
         Ok(())
+    }
+
+    /// The text a value is initialized with, as written. Past
+    /// `INITIALIZER_MAX` bytes it is cut (at a character boundary) and marked
+    /// `initializerTruncated`, so a large table cannot swell the graph.
+    fn add_initializer(&mut self, iri: &Iri, value: &str) {
+        let mut end = value.len().min(INITIALIZER_MAX);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.triples.add(Triple::new(iri.clone(), OC.iri("initializer"), Literal::string(&value[..end])));
+        if end < value.len() {
+            self.triples.add(Triple::new(iri.clone(), OC.iri("initializerTruncated"), Literal::boolean(true)));
+        }
     }
 
     fn process_static(&mut self, node: &StaticNode, parent_iri: &Iri) -> Result<(), PipelineError> {
@@ -955,6 +980,11 @@ impl GraphBuilder {
             CODE.iri("aliasedType"),
             Literal::string(&node.aliased_type),
         ));
+
+        // Its doc comment as written, marker lines included
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(alias_iri.clone(), metadata::documentation(), Literal::string(doc)));
+        }
 
         if let Some(loc) = &node.location {
             self.add_location_triples(&alias_iri, loc);

@@ -307,6 +307,8 @@ pub struct FieldNode {
     pub is_embedded: bool,
     pub doc_comment: Option<String>,
     pub attributes: Vec<String>,
+    /// From the member's name (its type, for an embedded field) to its end
+    pub location: Option<SourceLocation>,
 }
 
 /// Generic parameter

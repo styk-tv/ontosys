@@ -58,9 +58,6 @@ struct RsFile<'a> {
     col0: usize,
 }
 
-fn clip(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
 
 impl<'a> RsFile<'a> {
     fn text(&self, n: Node) -> &'a str {
@@ -365,13 +362,15 @@ impl<'a> RsFile<'a> {
             "field_declaration_list" => {
                 for f in body.named_children(&mut c).filter(|k| k.kind() == "field_declaration") {
                     let (doc, attrs) = self.preamble(f);
+                    let name = f.child_by_field_name("name");
                     out.push(FieldNode {
-                        name: f.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
+                        name: name.map(|x| self.text(x).to_string()).unwrap_or_default(),
                         type_annotation: f.child_by_field_name("type").map(|x| self.one_line(x)),
                         visibility: self.vis(f),
                         is_embedded: false,
                         doc_comment: doc,
                         attributes: attrs,
+                        location: Some(self.loc(name.unwrap_or(f), f)),
                     });
                 }
             }
@@ -392,6 +391,7 @@ impl<'a> RsFile<'a> {
                                 is_embedded: false,
                                 doc_comment: None,
                                 attributes: std::mem::take(&mut attrs),
+                                location: Some(self.loc(k, k)),
                             });
                         }
                     }
@@ -565,7 +565,7 @@ impl<'a> RsFile<'a> {
             name: self.text(name).to_string(),
             visibility: self.vis(n),
             type_annotation: n.child_by_field_name("type").map(|t| self.one_line(t)),
-            value: n.child_by_field_name("value").map(|v| clip(&self.one_line(v), 200)),
+            value: n.child_by_field_name("value").map(|v| self.text(v).to_string()),
             is_variable: false,
             doc_comment: doc,
             location: Some(self.loc(name, n)),

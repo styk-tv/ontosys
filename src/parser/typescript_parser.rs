@@ -463,7 +463,7 @@ impl<'a> TsFile<'a> {
                             name: self.text(name).to_string(),
                             visibility: Self::vis(ctx.exported),
                             type_annotation: d.child_by_field_name("type").map(|t| self.type_text(t)),
-                            value: value.map(|v| clip(&self.one_line(v), 200)),
+                            value: value.map(|v| self.text(v).to_string()),
                             is_variable: !is_const,
                             doc_comment: self.doc(d),
                             location: Some(self.loc(name, d)),

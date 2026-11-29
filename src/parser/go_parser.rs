@@ -159,6 +159,12 @@ impl<'a> GoFile<'a> {
         ))
     }
 
+    /// From the start of `from` to the end of `to`.
+    fn span(&self, from: Node, to: Node) -> Option<SourceLocation> {
+        let (s, e) = (from.start_position(), to.end_position());
+        Some(SourceLocation::new(self.path, s.row + 1, s.column, e.row + 1, e.column))
+    }
+
     fn finish(self) -> Vec<AstNode> {
         let mut impls: Vec<Option<ImplNode>> = self.impls.into_iter().map(Some).collect();
         self.out
@@ -588,9 +594,9 @@ impl<'a> GoFile<'a> {
                 .collect();
             let doc_comment = self.doc(decl);
             let mut nc = decl.walk();
-            let names: Vec<&str> = decl
+            let names: Vec<(&str, Node)> = decl
                 .children_by_field_name("name", &mut nc)
-                .map(|x| self.text(x))
+                .map(|x| (self.text(x), x))
                 .collect();
             if names.is_empty() {
                 // An embedded field is named by its type. The grammar keeps the
@@ -608,10 +614,11 @@ impl<'a> GoFile<'a> {
                     is_embedded: true,
                     doc_comment,
                     attributes,
+                    location: self.span(decl, decl),
                 });
                 continue;
             }
-            for name in names.into_iter().filter(|n| *n != "_") {
+            for (name, at) in names.into_iter().filter(|(n, _)| *n != "_") {
                 out.push(FieldNode {
                     visibility: exported(name),
                     name: name.to_string(),
@@ -619,6 +626,7 @@ impl<'a> GoFile<'a> {
                     is_embedded: false,
                     doc_comment: doc_comment.clone(),
                     attributes: attributes.clone(),
+                    location: self.span(at, decl),
                 });
             }
         }
