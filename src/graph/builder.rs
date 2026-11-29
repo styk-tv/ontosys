@@ -858,6 +858,10 @@ impl GraphBuilder {
             self.add_attribute(&field_iri, attr);
         }
 
+        if let Some(value) = &field.initializer {
+            self.add_initializer(&field_iri, value);
+        }
+
         if let Some(loc) = &field.location {
             self.add_location_triples(&field_iri, loc);
         }

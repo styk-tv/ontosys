@@ -333,6 +333,8 @@ pub struct FieldNode {
     pub attributes: Vec<String>,
     /// From the member's name (its type, for an embedded field) to its end
     pub location: Option<SourceLocation>,
+    /// The text after its `=`, as written (a Python class attribute's value)
+    pub initializer: Option<String>,
 }
 
 /// Generic parameter

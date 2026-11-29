@@ -147,11 +147,12 @@ impl<'a> PyFile<'a> {
             }
         }
         let body = n.child_by_field_name("body");
+        let fields = body.map(|b| self.class_attributes(b)).unwrap_or_default();
         self.out.push(AstNode::Struct(StructNode {
             name,
             visibility: Visibility::Public,
             generics,
-            fields: vec![],
+            fields,
             is_tuple: false,
             is_unit: false,
             doc_comment: body.and_then(|b| self.docstring(b)),
@@ -161,6 +162,59 @@ impl<'a> PyFile<'a> {
         if let Some(b) = body {
             self.walk(b);
         }
+    }
+
+    /// The names a class body binds by assignment: `name: T = value`,
+    /// `name: T`, `name = value` (a dataclass's or model's fields, an enum's
+    /// members, class variables). A string right after one is its doc, as
+    /// Sphinx and PEP 257 read attribute docstrings. Tuple, attribute and
+    /// subscript targets bind no member of the class.
+    fn class_attributes(&self, body: Node<'a>) -> Vec<FieldNode> {
+        let mut out = Vec::new();
+        let mut c = body.walk();
+        let stmts: Vec<Node> = body.named_children(&mut c).collect();
+        for (i, stmt) in stmts.iter().enumerate() {
+            if stmt.kind() != "expression_statement" {
+                continue;
+            }
+            let mut k = stmt.walk();
+            let Some(assign) = stmt.named_children(&mut k).next().filter(|a| a.kind() == "assignment") else { continue };
+            let Some(left) = assign.child_by_field_name("left").filter(|l| l.kind() == "identifier") else { continue };
+            let name = self.text(left).to_string();
+            let doc = stmts.get(i + 1).and_then(|next| {
+                if next.kind() != "expression_statement" {
+                    return None;
+                }
+                let mut nk = next.walk();
+                let s = next.named_children(&mut nk).next().filter(|s| s.kind() == "string")?;
+                let mut raw = String::new();
+                let mut sc = s.walk();
+                for part in s.named_children(&mut sc).filter(|p| p.kind() == "string_content") {
+                    raw.push_str(self.text(part));
+                }
+                Some(clean_doc(&raw)).filter(|d| !d.is_empty())
+            });
+            let visibility = if name.starts_with("__") && !name.ends_with("__") {
+                Visibility::Private
+            } else if name.starts_with('_') && !name.ends_with("__") {
+                Visibility::Crate
+            } else {
+                Visibility::Public
+            };
+            let s = left.start_position();
+            let e = stmt.end_position();
+            out.push(FieldNode {
+                name,
+                type_annotation: assign.child_by_field_name("type").map(|t| self.text(t).to_string()),
+                visibility,
+                is_embedded: false,
+                doc_comment: doc,
+                attributes: Vec::new(),
+                location: Some(SourceLocation::new(self.path, s.row + 1, s.column, e.row + 1, e.column)),
+                initializer: assign.child_by_field_name("right").map(|r| self.text(r).to_string()),
+            });
+        }
+        out
     }
 
     fn function(&mut self, n: Node<'a>, decorators: &[String]) {

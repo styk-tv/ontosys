@@ -356,3 +356,28 @@ fn go_field_types_resolve_through_imports_and_nested_modules() {
     assert_eq!(one(&go, "/file/api/go.mod", &format!("{OC}modulePath")), "example.com/x/api/v2");
     assert_eq!(one(&go, "/file/go.mod", &format!("{OC}modulePath")), "example.com/x");
 }
+
+#[test]
+fn python_class_attributes_are_members_with_shape_and_type_links() {
+    let py = build("py", &[]);
+    let (shape, base, rf, via, init) =
+        (format!("{OC}typeShape"), format!("{OC}baseType"), format!("{OC}typeRef"), format!("{OC}typeVia"), format!("{OC}initializer"));
+    let ann = format!("{CODE}typeAnnotation");
+    let f = |n: &str| format!("/spec.py/struct/Spec/field/{n}");
+    assert_eq!(one(&py, &f("name"), &ann), "str");
+    assert_eq!(one(&py, &f("name"), &base), "str");
+    assert_eq!(one(&py, &f("name"), &init), "Field(..., min_length=1, description=\"The name of the thing.\")");
+    assert_eq!(one(&py, &f("name"), &format!("{CODE}startLine")), "8");
+    assert_eq!((one(&py, &f("replicas"), &shape), one(&py, &f("replicas"), &base)), ("optional".into(), "int".into()));
+    assert_eq!((one(&py, &f("tags"), &shape), one(&py, &f("tags"), &base)), ("list".into(), "str".into()));
+    assert_eq!(one(&py, &f("tags"), &init), "[]");
+    // an inline Literal names no type
+    assert_eq!(one(&py, &f("mode"), &ann), "Literal[\"a\", \"b\"]");
+    assert!(texts(&py, &f("mode"), &base).is_empty() && texts(&py, &f("mode"), &shape).is_empty());
+    // through the import alias to the class in the other file
+    assert_eq!((one(&py, &f("address"), &shape), one(&py, &f("address"), &base)), ("optional".into(), "Addr".into()));
+    assert_eq!(link(&py, &f("address"), &via), "spec.py/import/.common.Address");
+    assert_eq!(link(&py, &f("address"), &rf), "common.py/struct/Address");
+    // the other file's class has its member too
+    assert_eq!(one(&py, "/common.py/struct/Address/field/street", &ann), "str");
+}

@@ -329,6 +329,25 @@ impl<'a> PyResolver<'a> {
         }
     }
 
+    // ---- for readers of type annotations ----------------------------------------
+
+    /// The class a dotted name written in `file` is, as `(file, qualified
+    /// name)`, when exactly one class answers to it: its own classes, its
+    /// imports (aliases and re-exports followed), submodules.
+    pub fn class_named(&self, file: &str, path: &str) -> Option<(String, String)> {
+        self.class_of_path(file, path, 0)
+    }
+
+    /// What the module-level import binding `local` in `file` imports:
+    /// `(module, member)` as written (`.common`, `Some("Address")`).
+    pub fn import_binding(&self, file: &str, local: &str) -> Option<(String, Option<String>)> {
+        let scope = self.files.get(file)?;
+        let mut hits = scope.imports.iter().filter(|i| i.owner.is_none() && !i.star && i.local == local);
+        let first = hits.next()?;
+        // bound twice (two branches): the source does not say which
+        hits.next().is_none().then(|| (first.module.clone(), first.member.clone()))
+    }
+
     // ---- classes ---------------------------------------------------------------
 
     fn class(&self, file: &str, qual: &str) -> Option<&PyClass> {

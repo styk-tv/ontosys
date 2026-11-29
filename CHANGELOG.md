@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.12 — in progress
+
+- **Python class attributes are members.** A class body's `name: T = value`,
+  `name: T` and `name = value` become fields (`co:Field`). Each field has its
+  annotation as written, its value as written (`oc:initializer`, e.g. a
+  pydantic `Field(...)`), the string after it as its doc, and its place.
+  Annotations state their wrappers and the class inside (`oc:typeShape`:
+  `optional` for `Optional[T]` and `T | None`, `list`, `map`; `oc:baseType`).
+  A class of the repository is linked (`oc:typeRef`) through imports, aliases
+  and re-exports, and through the import it is written with (`oc:typeVia`).
+  Measured against jedi on requests, flask, click and opentelemetry-python:
+  - 331 links, none wrong;
+  - every class jedi finds in a `.py` file is linked;
+  - 59 links are forward references in the same module, which jedi cannot
+    resolve and the source confirms;
+  - 9 classes declared only in protobuf `.pyi` stubs are not linked, since
+    ontosys reads `.py`.
+
 ## 0.11 — record types read whole, identities that survive edits
 
 - **Every named type keeps its doc comment as written**, marker lines

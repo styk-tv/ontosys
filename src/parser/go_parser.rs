@@ -705,6 +705,7 @@ impl<'a> GoFile<'a> {
                     doc_comment,
                     attributes,
                     location: self.with_comments(self.span(decl, decl), decl, None),
+                    initializer: None,
                 });
                 continue;
             }
@@ -717,6 +718,7 @@ impl<'a> GoFile<'a> {
                     doc_comment: doc_comment.clone(),
                     attributes: attributes.clone(),
                     location: self.with_comments(self.span(at, decl), decl, None),
+                    initializer: None,
                 });
             }
         }

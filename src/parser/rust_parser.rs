@@ -371,6 +371,7 @@ impl<'a> RsFile<'a> {
                         doc_comment: doc,
                         attributes: attrs,
                         location: Some(self.loc(name.unwrap_or(f), f)),
+                        initializer: None,
                     });
                 }
             }
@@ -392,6 +393,7 @@ impl<'a> RsFile<'a> {
                                 doc_comment: None,
                                 attributes: std::mem::take(&mut attrs),
                                 location: Some(self.loc(k, k)),
+                                initializer: None,
                             });
                         }
                     }

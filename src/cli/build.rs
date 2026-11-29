@@ -369,6 +369,8 @@ pub async fn run(
     complexity::go_calls::call_triples(project_id, &model, &mut triples);
     // Go: what each struct field's type names, and each file's go.mod
     crate::graph::go_members::member_triples(project_id, &go_modules, &mut triples);
+    // Python: what each class attribute's annotation names
+    crate::graph::py_members::member_triples(&py_files, &mut triples);
     triples.canonicalize();
 
     build_pb.finish_with_message("Graph built");
