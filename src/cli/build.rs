@@ -245,22 +245,26 @@ pub async fn run(
     let tier_a_started = std::time::Instant::now();
     // Tier A for the line-parsed languages: a tree-sitter scan of each file,
     // attached to its declarations by the line of each function's name.
-    let scanned: Vec<(String, (Vec<complexity::scan::FunctionFacts>, usize), complexity::Grammar)> = files
+    let scanned: Vec<(String, complexity::scan::ScanOut, complexity::Grammar)> = files
         .par_iter()
         .filter_map(|path| {
             let rel = path.strip_prefix(&git_root).unwrap_or(path).to_string_lossy().replace('\\', "/");
             let grammar = complexity::Grammar::for_path(&rel).filter(|g| *g != complexity::Grammar::C)?;
             let bytes = fs::read(path).ok()?;
-            let scan = complexity::scan::scan_file(&rel, &bytes, grammar);
+            let scan = complexity::scan::scan_file_full(&rel, &bytes, grammar);
             Some((rel, scan, grammar))
         })
         .collect();
     let mut per_file = std::collections::BTreeMap::new();
     let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
-    for (rel, (facts, errors), grammar) in scanned {
-        *scan_errors.entry(grammar).or_default() += errors;
-        per_file.insert(rel, facts);
+    let mut go_scopes = Vec::new();
+    for (rel, out, grammar) in scanned {
+        *scan_errors.entry(grammar).or_default() += out.errors;
+        go_scopes.extend(out.scope.map(|s| (rel.clone(), s)));
+        per_file.insert(rel, out.facts);
     }
+    // What every Go file declares, a file of types included.
+    let go_modules = go_modules.with_scopes(go_scopes);
     let (attached, mut tier_a_stats) = complexity::join::attach(&triples, &per_file);
     // Names the scan defined but could not attach: a call to one is not
     // costed by a catalog entry of the same name.

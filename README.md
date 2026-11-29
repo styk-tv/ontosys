@@ -164,20 +164,32 @@ its files, or of a package it dot-imports), `pkg.F()` (the function `F` of the
 package that import path names, where a module of the repository owns the
 path: `go.mod` files are read, the longest module path wins, and a package is
 bound by its clause name, not by the last element of its path) and `recv.M()`
-where `recv` is the method's own receiver (a method `M` of the same type, in
-any file of the package). A name the function binds itself hides the package's
-from the end of its declaration to the end of its block.
+where the source writes the type of `recv`. It writes it as a parameter or
+result type, a `var x T`, a composite literal (`&T{}`, `T{}`), `new(T)`, a type
+assertion, a field of a struct type (through embedded fields), the declared
+result of a function or method the call names (`x := NewT()`, `x, err :=
+s.Open()`, `NewT().M()`), the element of a slice, array, map or channel it
+ranges over or indexes, or a named type of any of those. The method is then
+`M` of that type, or promoted from a type it embeds; a field of function type
+is a call through a value; a type declared outside the repository (`os.File`,
+`error`) is an external symbol named for it. A name the function binds itself
+hides the package's from the end of its declaration to the end of its block,
+and an inner binding has its own type.
 
 A call the source does not settle points at a `code:ExternalSymbol`: a name
-nothing in the repository declares (`fmt.Println`, `len`), or a method on a
-value of unwritten type (`*.Close`). The latter lists every repository method of
-that name as `code:candidates`. A candidate is possible, never asserted; no
-caller is linked to it. Fan-in, fan-out, call cycles and the growth estimates
+nothing in the repository declares (`fmt.Println`, `len`), a method of a type
+declared outside it (`os.File.Close`), a method on a value whose type the
+source does not state (`*.Close`) or a call on an interface. A method on a value
+of unwritten type lists every repository method of that name as
+`code:candidates`; a call on an interface lists the methods of that name on the
+repository types that have every method the interface lists. A candidate is
+possible, never asserted; no caller is linked to it, not even when it is the
+only one. Fan-in, fan-out, call cycles and the growth estimates
 read the same answer.
 
 Measured against `go/types` (the true static callee of every call) on six
-Apache-2.0 repositories, 41,690 edges: every edge is the callee `go/types`
-names (precision 1.0000 on each repository). Between 51% and 81% of the true
+Apache-2.0 repositories, 64,579 edges: every edge is the callee `go/types`
+names (precision 1.0000 on each repository). Between 93% and 98% of the true
 static calls to repository functions are edges. Every other one is listed as a
 candidate of the symbol the caller points at, except five calls made from a
 file the repository's own `.gitignore` excludes.
@@ -455,15 +467,17 @@ reachability outside the store.
     rules (see *Go* below). A name defined by a function the scan could not
     attach is uncosted.
   - *Go.* Calls resolve from what the source writes and nothing it does not
-    (see *Calls* under Go). A method on a value whose type the call does not
-    write (`h.Close()` with `h` a parameter or a field) is not linked: it
-    names every repository method of that name as candidates, so a function
-    that is only reached that way shows no caller. A call to a function that
-    a `:=`, `var` or parameter of the same name hides is a call through a
-    value. `T[int](x)` with one argument is a conversion to a generic type
-    unless `T` is a repository function. Conversions to predeclared types are
-    not calls. Embedded-type promotion, interface satisfaction and calls
-    through function values are not followed.
+    (see *Calls* under Go). A method on a value whose type the source does not
+    state (the result of a method of an interface, a package-level variable, a
+    value from a generic type parameter, a call through `any`) is not linked:
+    it names every repository method of that name as candidates, so a function
+    reached only that way shows no caller. A call on an interface is never
+    linked, even with one implementation. A call to a function that a `:=`,
+    `var` or parameter of the same name hides is a call through a value.
+    `T[int](x)` with one argument is a conversion to a generic type unless `T`
+    is a repository function. Conversions to predeclared types are not calls.
+    Build constraints are not read: a function defined once per platform in
+    one package is ambiguous. Calls through function values are not followed.
   - *The grammar's age.* tree-sitter-go 0.25 does not know Go 1.26's `new(value)`.
     A file with errors is read a second time with `new` renamed to a
     same-length name, and the tree with fewer errors is kept; offsets and every

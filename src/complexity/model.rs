@@ -223,10 +223,10 @@ pub fn model_add_scanned_in(
         .collect();
     let first = m.fns.len();
     // Where each Go function stands, for resolving its calls by Go's rules.
-    type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>);
+    type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>, Vec<String>);
     let mut go_at: HashMap<usize, GoAt> = HashMap::new();
     for (iri, f) in attached {
-        let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone()));
+        let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone(), f.results.clone()));
         let def = DefRec {
             tier_a: f.tier_a,
             loops: f.loops,
@@ -243,13 +243,14 @@ pub fn model_add_scanned_in(
     let go_fns: Vec<super::go_calls::GoFn> = {
         let mut v: Vec<_> = go_at
             .into_iter()
-            .map(|(idx, (scope, owner, locals))| super::go_calls::GoFn {
+            .map(|(idx, (scope, owner, locals, results))| super::go_calls::GoFn {
                 idx,
                 file: m.fns[idx].file.clone(),
                 name: m.fns[idx].name.clone(),
                 scope,
                 owner,
                 locals,
+                results,
             })
             .collect();
         v.sort_by_key(|g| g.idx);

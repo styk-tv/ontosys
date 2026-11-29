@@ -18,7 +18,13 @@
   in the repository, a method on the method's own receiver) is an edge to that
   function; a call it does not settle points at a `code:ExternalSymbol`, which
   lists the repository methods it may be as `code:candidates` and links to none.
-  `go.mod` files are read and are inputs of the build. New terms
+  The source writes the type of a method's receiver as a parameter, `var`,
+  literal, `new`, assertion, struct field (embedded fields too), the declared
+  result of a function or method, or the element of what a `range` or an
+  index reads: that settles the method, a promoted one, a field that holds a
+  function, a type outside the repository, or the implementers of an
+  interface (candidates, never linked). `go.mod` files are read and are
+  inputs of the build. New terms
   `code:calls`, `code:ExternalSymbol`, `code:candidates` in `ontology/code.ttl`.
   Rust, Python, JS/TS and C state no `code:calls` yet.
 - **`ontosys diff` for every language.** An entity of any class has its own

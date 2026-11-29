@@ -12,7 +12,7 @@ pub struct GoProfile;
 pub static GO: GoProfile = GoProfile;
 
 /// A call to one of these is a conversion, not a call: `int64(x)`.
-const PREDECLARED_TYPES: &[&str] = &[
+pub(crate) const PREDECLARED_TYPES: &[&str] = &[
     "any",
     "bool",
     "byte",

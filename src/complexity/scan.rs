@@ -19,12 +19,41 @@ pub struct Import {
     pub dot: bool,
 }
 
-/// What a file says about the names its functions use: its package and its
-/// imports. One value per file, shared by that file's functions.
+/// A field of a Go struct. An embedded field is named by its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDecl {
+    pub name: String,
+    /// The type as written, `*` included.
+    pub ty: String,
+    pub embedded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    Struct(Vec<FieldDecl>),
+    /// The methods an interface lists and the interfaces it embeds, as written.
+    Interface { methods: Vec<String>, embeds: Vec<String> },
+    /// `type A = B`.
+    Alias(String),
+    /// `type A B`: the underlying type, as written.
+    Defined(String),
+}
+
+/// A type a Go file declares at its top level.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeDecl {
+    pub name: String,
+    pub kind: TypeKind,
+}
+
+/// What a file says about the names its functions use: its package, its
+/// imports and the types it declares. One value per file, shared by that
+/// file's functions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileScope {
     pub package: String,
     pub imports: Vec<Import>,
+    pub types: Vec<TypeDecl>,
 }
 
 /// The type a method belongs to and the name it gives its receiver.
@@ -36,6 +65,19 @@ pub struct Owner {
     pub type_name: String,
 }
 
+/// What the source says a bound name holds.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Binding {
+    /// Nothing the source states: a range variable, a call to a method.
+    Unknown,
+    /// A declared type, as written (`*Client`, `http.Client`).
+    Type(String),
+    /// The `index`th result of calling `callee` (`NewClient`, `pkg.Open`).
+    Call { callee: String, index: usize },
+    /// The `index`th variable of `for ... := range expr`.
+    Range { expr: String, index: usize },
+}
+
 /// A name a Go function binds, and the bytes it holds over: from the end of
 /// its declaration to the end of the block it is declared in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -43,6 +85,7 @@ pub struct Local {
     pub name: String,
     pub from: usize,
     pub until: usize,
+    pub binding: Binding,
 }
 
 /// One named function with a body, as the scan saw it.
@@ -71,18 +114,36 @@ pub struct FunctionFacts {
     /// variables, range and type-switch variables) with the bytes it holds
     /// over, sorted. A call to a bound name is a call through a value.
     pub locals: Vec<Local>,
+    /// Go: the types of the function's results, as written, one per value.
+    pub results: Vec<String>,
 }
 
 /// Facts for every named function with a body, in document order, and the
 /// file's error nodes. The file is parsed from its bytes, so every hash is
 /// over the bytes as they are.
 pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<FunctionFacts>, usize) {
+    let out = scan_file_full(rel_path, bytes, grammar);
+    (out.facts, out.errors)
+}
+
+/// What a scan found in one file.
+pub struct ScanOut {
+    pub facts: Vec<FunctionFacts>,
+    pub errors: usize,
+    /// Go: the file's package, imports and types, also when it has no
+    /// function (a file of types is where a field's type is declared).
+    pub scope: Option<std::sync::Arc<FileScope>>,
+}
+
+/// As [`scan_file`], with the file's scope.
+pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut {
+    let none = |errors| ScanOut { facts: Vec::new(), errors, scope: None };
     let (Some(lang), Some(profile)) = (grammar.language(), grammar.profile()) else {
-        return (Vec::new(), 0);
+        return none(0);
     };
     let mut parser = Parser::new();
     if parser.set_language(&lang).is_err() {
-        return (Vec::new(), 1);
+        return none(1);
     }
     let tree = if grammar == Grammar::Go {
         crate::parser::parse_go_tree(&mut parser, bytes)
@@ -90,7 +151,7 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
         parser.parse(bytes, None)
     };
     let Some(tree) = tree else {
-        return (Vec::new(), 1);
+        return none(1);
     };
     let root = tree.root_node();
     let errors = if root.has_error() {
@@ -125,6 +186,7 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
                 scope: go_scope.clone(),
                 owner: go_owner(def, bytes),
                 locals: if grammar == Grammar::Go { go_locals(def, bytes) } else { Vec::new() },
+                results: if grammar == Grammar::Go { go_results(def, bytes) } else { Vec::new() },
             });
         }
         let enters_function =
@@ -135,7 +197,7 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
             stack.push((k, inside_fn || enters_function));
         }
     }
-    (out, errors)
+    ScanOut { facts: out, errors, scope: go_scope }
 }
 
 /// The name of a Go method's receiver variable (`""` when it has none or it
@@ -217,46 +279,68 @@ fn go_locals(def: Node, src: &[u8]) -> Vec<Local> {
     let mut names: Vec<Local> = Vec::new();
     let mut stack = vec![def];
     while let Some(n) = stack.pop() {
-        let mut add = |list: Node, from: usize, until: usize| {
-            let mut ids = Vec::new();
+        // The identifiers of a name list, in order (a blank one keeps its place).
+        fn idents(list: Node) -> Vec<Node> {
             if list.kind() == "identifier" {
-                ids.push(list);
+                return vec![list];
             }
             let mut c = list.walk();
-            ids.extend(list.named_children(&mut c).filter(|x| x.kind() == "identifier"));
-            for id in ids {
-                names.push(Local { name: text(id, src).to_string(), from, until });
+            let v: Vec<Node> = list.named_children(&mut c).filter(|x| x.kind() == "identifier").collect();
+            v
+        }
+        let mut add = |ids: &[Node], from: usize, until: usize, bindings: Vec<Binding>| {
+            for (id, binding) in ids.iter().zip(bindings) {
+                names.push(Local { name: text(*id, src).to_string(), from, until, binding });
             }
         };
         match n.kind() {
             "short_var_declaration" => {
                 if let Some(left) = n.child_by_field_name("left") {
-                    add(left, n.end_byte(), scope_end(n));
+                    let ids = idents(left);
+                    let b = go_bindings(ids.len(), n.child_by_field_name("right"), src);
+                    add(&ids, n.end_byte(), scope_end(n), b);
                 }
             }
             // The variables of `for k, v := range xs` live in the statement.
             "range_clause" => {
                 if let Some(left) = n.child_by_field_name("left") {
-                    add(left, n.end_byte(), scope_end(n));
+                    let ids = idents(left);
+                    let expr = n.child_by_field_name("right").map(|r| compact_text(r, src));
+                    let b = (0..ids.len())
+                        .map(|index| match &expr {
+                            Some(expr) => Binding::Range { expr: expr.clone(), index },
+                            None => Binding::Unknown,
+                        })
+                        .collect();
+                    add(&ids, n.end_byte(), scope_end(n), b);
                 }
             }
             "var_spec" | "const_spec" => {
                 let mut c = n.walk();
                 let ids: Vec<Node> = n.children_by_field_name("name", &mut c).collect();
-                for id in ids {
-                    add(id, n.end_byte(), scope_end(n));
-                }
+                let b = match n.child_by_field_name("type") {
+                    Some(t) => vec![Binding::Type(compact_text(t, src)); ids.len()],
+                    None if n.kind() == "var_spec" => go_bindings(ids.len(), n.child_by_field_name("value"), src),
+                    None => vec![Binding::Unknown; ids.len()],
+                };
+                add(&ids, n.end_byte(), scope_end(n), b);
             }
             "parameter_declaration" | "variadic_parameter_declaration" => {
                 let mut c = n.walk();
                 let ids: Vec<Node> = n.children_by_field_name("name", &mut c).collect();
-                for id in ids {
-                    add(id, n.start_byte(), scope_end(n));
-                }
+                let ty = n.child_by_field_name("type").map(|t| compact_text(t, src));
+                let b = match (ty, n.kind()) {
+                    (Some(t), "variadic_parameter_declaration") => vec![Binding::Type(format!("[]{t}")); ids.len()],
+                    (Some(t), _) => vec![Binding::Type(t); ids.len()],
+                    (None, _) => vec![Binding::Unknown; ids.len()],
+                };
+                add(&ids, n.start_byte(), scope_end(n), b);
             }
             "type_switch_statement" => {
                 if let Some(alias) = n.child_by_field_name("alias") {
-                    add(alias, alias.end_byte(), n.end_byte());
+                    let ids = idents(alias);
+                    let b = vec![Binding::Unknown; ids.len()];
+                    add(&ids, alias.end_byte(), n.end_byte(), b);
                 }
             }
             _ => {}
@@ -267,6 +351,180 @@ fn go_locals(def: Node, src: &[u8]) -> Vec<Local> {
     names.retain(|l| l.name != "_");
     names.sort();
     names
+}
+
+/// The types of a Go function's results, as written, one per value.
+fn go_results(def: Node, src: &[u8]) -> Vec<String> {
+    let Some(result) = def.child_by_field_name("result") else {
+        return Vec::new();
+    };
+    if result.kind() != "parameter_list" {
+        return vec![compact_text(result, src)];
+    }
+    let mut out = Vec::new();
+    let mut c = result.walk();
+    for decl in result.named_children(&mut c).filter(|d| matches!(d.kind(), "parameter_declaration" | "variadic_parameter_declaration")) {
+        let Some(ty) = decl.child_by_field_name("type") else { continue };
+        let mut k = decl.walk();
+        let names = decl.children_by_field_name("name", &mut k).count().max(1);
+        for _ in 0..names {
+            out.push(compact_text(ty, src));
+        }
+    }
+    out
+}
+
+/// A node's text on one line.
+fn compact_text(n: Node, src: &[u8]) -> String {
+    text(n, src).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The types a Go file declares at its top level.
+fn go_types(decl: Node, src: &[u8], out: &mut Vec<TypeDecl>) {
+    let mut c = decl.walk();
+    for spec in decl.children(&mut c).filter(|c| matches!(c.kind(), "type_spec" | "type_alias")) {
+        let (Some(name), Some(ty)) = (spec.child_by_field_name("name"), spec.child_by_field_name("type")) else {
+            continue;
+        };
+        let kind = match ty.kind() {
+            _ if spec.kind() == "type_alias" => TypeKind::Alias(compact_text(ty, src)),
+            "struct_type" => TypeKind::Struct(go_fields(ty, src)),
+            "interface_type" => go_interface(ty, src),
+            _ => TypeKind::Defined(compact_text(ty, src)),
+        };
+        out.push(TypeDecl { name: text(name, src).to_string(), kind });
+    }
+}
+
+fn go_fields(struct_type: Node, src: &[u8]) -> Vec<FieldDecl> {
+    let mut out = Vec::new();
+    let mut c = struct_type.walk();
+    let Some(list) = struct_type.children(&mut c).find(|c| c.kind() == "field_declaration_list") else {
+        return out;
+    };
+    let mut k = list.walk();
+    for decl in list.children(&mut k).filter(|d| d.kind() == "field_declaration") {
+        let Some(ty) = decl.child_by_field_name("type") else { continue };
+        let ty_text = compact_text(ty, src);
+        let mut nc = decl.walk();
+        let names: Vec<&str> = decl.children_by_field_name("name", &mut nc).map(|x| text(x, src)).collect();
+        if names.is_empty() {
+            // An embedded field is named by its type; the grammar keeps the
+            // `*` of an embedded pointer outside the type node.
+            let ty_text = if decl.children(&mut nc).any(|c| c.kind() == "*") { format!("*{ty_text}") } else { ty_text };
+            let base = ty_text.trim_start_matches('*');
+            let base = base.split('[').next().unwrap_or(base);
+            let name = base.rsplit('.').next().unwrap_or(base).to_string();
+            out.push(FieldDecl { name, ty: ty_text, embedded: true });
+        } else {
+            for name in names.into_iter().filter(|n| *n != "_") {
+                out.push(FieldDecl { name: name.to_string(), ty: ty_text.clone(), embedded: false });
+            }
+        }
+    }
+    out
+}
+
+fn go_interface(interface_type: Node, src: &[u8]) -> TypeKind {
+    let (mut methods, mut embeds) = (Vec::new(), Vec::new());
+    let mut c = interface_type.walk();
+    for elem in interface_type.named_children(&mut c) {
+        match elem.kind() {
+            "method_elem" => {
+                if let Some(n) = elem.child_by_field_name("name") {
+                    methods.push(text(n, src).to_string());
+                }
+            }
+            "type_elem" => {
+                let mut k = elem.walk();
+                let mut kids = elem.named_children(&mut k);
+                if let (Some(only), None) = (kids.next(), kids.next()) {
+                    if matches!(only.kind(), "type_identifier" | "qualified_type" | "generic_type") {
+                        embeds.push(compact_text(only, src));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    TypeKind::Interface { methods, embeds }
+}
+
+/// What the source says a value bound from `e` holds, taking the
+/// `index`th of its values.
+fn go_binding(e: Node, index: usize, src: &[u8]) -> Binding {
+    match e.kind() {
+        "parenthesized_expression" => {
+            let mut c = e.walk();
+            let inner = e.named_children(&mut c).next();
+            inner.map_or(Binding::Unknown, |i| go_binding(i, index, src))
+        }
+        "unary_expression" if index == 0 => {
+            let is_address = e.child_by_field_name("operator").is_some_and(|o| text(o, src) == "&");
+            match e.child_by_field_name("operand") {
+                Some(op) if is_address && op.kind() == "composite_literal" => op
+                    .child_by_field_name("type")
+                    .map_or(Binding::Unknown, |t| Binding::Type(format!("*{}", compact_text(t, src)))),
+                _ => Binding::Unknown,
+            }
+        }
+        "composite_literal" if index == 0 => e
+            .child_by_field_name("type")
+            .map_or(Binding::Unknown, |t| Binding::Type(compact_text(t, src))),
+        "type_assertion_expression" if index == 0 => e
+            .child_by_field_name("type")
+            .map_or(Binding::Unknown, |t| Binding::Type(compact_text(t, src))),
+        "call_expression" => {
+            let Some(mut f) = e.child_by_field_name("function") else { return Binding::Unknown };
+            if f.kind() == "index_expression" {
+                match f.child_by_field_name("operand") {
+                    Some(o) => f = o,
+                    None => return Binding::Unknown,
+                }
+            }
+            match f.kind() {
+                "identifier" if text(f, src) == "new" => {
+                    let arg = e.child_by_field_name("arguments").and_then(|a| {
+                        let mut c = a.walk();
+                        let first = a.named_children(&mut c).next();
+                        first
+                    });
+                    match arg {
+                        Some(t) if index == 0 => Binding::Type(format!("*{}", compact_text(t, src))),
+                        _ => Binding::Unknown,
+                    }
+                }
+                "identifier" | "selector_expression" => Binding::Call { callee: compact_text(f, src), index },
+                _ => Binding::Unknown,
+            }
+        }
+        _ => Binding::Unknown,
+    }
+}
+
+/// The bindings of the names on the left of `left := right` (or `var left = right`).
+fn go_bindings(count: usize, right: Option<Node>, src: &[u8]) -> Vec<Binding> {
+    let exprs: Vec<Node> = right
+        .map(|r| {
+            if r.kind() == "expression_list" {
+                let mut c = r.walk();
+                r.named_children(&mut c).collect()
+            } else {
+                vec![r]
+            }
+        })
+        .unwrap_or_default();
+    (0..count)
+        .map(|i| {
+            if exprs.len() == count {
+                go_binding(exprs[i], 0, src)
+            } else if exprs.len() == 1 {
+                go_binding(exprs[0], i, src)
+            } else {
+                Binding::Unknown
+            }
+        })
+        .collect()
 }
 
 /// A Go file's package and what it imports.
@@ -284,6 +542,7 @@ fn go_scope(root: Node, src: &[u8]) -> FileScope {
                     scope.package = text(n, src).to_string();
                 }
             }
+            "type_declaration" => go_types(top, src, &mut scope.types),
             "import_declaration" => {
                 let mut specs = Vec::new();
                 let mut k = top.walk();
