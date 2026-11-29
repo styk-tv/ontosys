@@ -454,7 +454,16 @@ ontosys diff path/to/old-checkout path/to/new-checkout --out report.md --json re
 Both arguments may be repositories (their `.ontosys/data/graph.nt` is used) or
 `.nt` files. Because instance IRIs are built from the project name and
 repository paths / natural keys only, the same entity has the same IRI in both
-builds, and the comparison is a streaming merge of two sorted files.
+builds, and the comparison is a streaming merge of two sorted files. A line
+number is never part of an IRI. When several definitions in one file share a
+name, each is named by what holds it: `send~HTTPAdapter`, `cli~test_basic`,
+`new~inherent-for-Point`. A name used only once keeps its plain IRI. One that
+is still shared (a property's getter and setter, or a redefinition) gets an
+ordinal in order of appearance: `x~C~2`. Inserting such a duplicate earlier
+in the file renumbers the later ones. A call to an outside symbol is compared
+by the name it calls. When the list of functions that symbol may be changes
+(a new method of that name appears anywhere), its callers are not reported as
+changed; the new method is, and `impact` lists them as its possible callers.
 Differences are grouped by entity and reported by kind — types, macros,
 globals, files, then functions per directory — with each changed function
 classified as a *contract*, *role*, *dependencies*, *implementation* or

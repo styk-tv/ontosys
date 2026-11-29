@@ -143,8 +143,8 @@ fn a_go_diff_lists_entities_by_class_and_ignores_where_they_sit() {
             "{quiet} only moved down the file: {entities:#?}"
         );
     }
-    // Two functions of one name in one file are told apart by their line, and
-    // a shifted line is not a move.
+    // Two functions of one name in one file are told apart by order, never by
+    // line, so a shifted line changes no identity and is not a move.
     assert!(!entities.iter().any(|e| e["label"] == "init"), "init only shifted: {entities:#?}");
     assert!(!doc["moves"].as_array().unwrap().iter().any(|m| m["label"] == "init"));
     // Every entity is in a class of its own.

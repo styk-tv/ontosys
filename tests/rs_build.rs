@@ -107,8 +107,13 @@ fn rust_calls_are_edges_through_use_crates_self_and_fields() {
     // the trait-object call names the impl as a candidate and links to none
     assert!(!run.iter().any(|e| e.contains("/fn/write")), "a dyn call is no link: {run:?}");
     let candidates = "<https://ontosys.io/ns/code#candidates> ";
-    // (the impl's `write` shares its file with the trait's signature, so its IRI carries its line)
-    assert!(nt.lines().any(|l| l.contains(candidates) && l.contains(&format!("{fns}write~L"))), "the impl is a candidate");
+    // (the impl's `write` shares its file with the trait's signature, so its
+    // IRI names what holds it: the impl block, never a line)
+    assert!(
+        nt.lines().any(|l| l.contains(candidates) && l.contains(&format!("{fns}write~Sink-for-FileSink>"))),
+        "the impl is a candidate"
+    );
+    assert!(nt.contains(&format!("{fns}write~Sink>")), "the trait's signature is held by the trait");
 
     // Same commit, same graph.
     let again = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("build").current_dir(&repo).output().unwrap();

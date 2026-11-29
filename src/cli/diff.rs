@@ -333,8 +333,56 @@ pub struct Analysis {
     /// Functions that moved file with the same name and body hash: (old, new)
     pub moves: Vec<(String, String)>,
     /// Functions that kept their file, name and body hash but not their IRI
-    /// (two of one name in a file are told apart by their line): not changes.
+    /// (graphs older than 0.11 told two of one name in a file apart by their
+    /// line): not changes.
     pub shifted: Vec<(String, String)>,
+}
+
+fn is_symbol(g: &Graph, iri: &str) -> bool {
+    g.types
+        .get(iri)
+        .map_or(false, |t| t.contains("https://ontosys.io/ns/code#ExternalSymbol") || t.contains("cx:ExternalSymbol"))
+}
+
+/// A call to an outside symbol calls a name. The symbol's IRI also says which
+/// functions it may be, so it changes whenever one of them is added or removed
+/// anywhere in the repository; a caller whose only difference is that its
+/// symbol of the same name was re-keyed has not changed. The symbols
+/// themselves are still counted, and `impact` still names such a caller as a
+/// possible caller of the function that was added.
+fn cancel_symbol_renames(diffs: &mut BTreeMap<String, EntityDiff>, a: &Graph, b: &Graph) {
+    const CALLS: [&str; 2] = ["https://ontosys.io/ns/code#calls", "cx:calls"];
+    diffs.retain(|_, e| {
+        let mut added: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, (p, o)) in e.added.iter().enumerate() {
+            if CALLS.contains(&p.as_str()) && is_symbol(b, o) {
+                added.entry(b.label(o)).or_default().push(i);
+            }
+        }
+        if added.is_empty() {
+            return true;
+        }
+        let mut drop_added: BTreeSet<usize> = BTreeSet::new();
+        let mut drop_removed: BTreeSet<usize> = BTreeSet::new();
+        for (i, (p, o)) in e.removed.iter().enumerate() {
+            if CALLS.contains(&p.as_str()) && is_symbol(a, o) {
+                if let Some(j) = added.get_mut(&a.label(o)).and_then(|v| v.pop()) {
+                    drop_added.insert(j);
+                    drop_removed.insert(i);
+                }
+            }
+        }
+        let keep = |v: &mut Vec<(String, String)>, drop: &BTreeSet<usize>| {
+            let mut i = 0;
+            v.retain(|_| {
+                i += 1;
+                !drop.contains(&(i - 1))
+            });
+        };
+        keep(&mut e.added, &drop_added);
+        keep(&mut e.removed, &drop_removed);
+        !(e.added.is_empty() && e.removed.is_empty())
+    });
 }
 
 /// Compare two canonical N-Triples texts: a streaming merge of sorted lines.
@@ -375,6 +423,8 @@ pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
             e.added.push(po);
         }
     }
+
+    cancel_symbol_renames(&mut diffs, &a, &b);
 
     // Classify: added / removed / changed, and pair function moves.
     let mut added: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -840,5 +890,38 @@ mod tests {
         let old = format!("<u:run> {cx} <u:guess> .\n<u:go> {oc} <u:other> .\n");
         let g = Graph::load(&old);
         assert_eq!(g.calls.get("<u:run>").map(|s| s.len()), Some(1), "an older C graph has cx:calls only");
+    }
+
+    fn sorted(text: String) -> String {
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        lines.join("\n") + "\n"
+    }
+
+    /// A caller is unchanged when its call names a symbol of the same name
+    /// whose key moved (another candidate appeared); it is changed when its
+    /// call went from a function of the repository to an outside symbol.
+    #[test]
+    fn a_rekeyed_symbol_is_no_change_of_its_callers_but_a_lost_function_is() {
+        let oc = "<https://ontosys.io/ns/code#calls>";
+        let ty = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+        let label = "<http://www.w3.org/2000/01/rdf-schema#label>";
+        let sym = "<https://ontosys.io/ns/code#ExternalSymbol>";
+        let fun = "<http://codeontology.org/ontology/Function>";
+        let common = format!(
+            "<u:caller> {ty} {fun} .\n<u:caller> {label} \"caller\" .\n<u:other> {ty} {fun} .\n<u:other> {label} \"other\" .\n"
+        );
+        let old = sorted(format!(
+            "{common}<u:caller> {oc} <x:write~1> .\n<x:write~1> {ty} {sym} .\n<x:write~1> {label} \"*.write\" .\n\
+             <u:other> {oc} <u:helper> .\n<u:helper> {ty} {fun} .\n<u:helper> {label} \"helper\" .\n"
+        ));
+        let new = sorted(format!(
+            "{common}<u:caller> {oc} <x:write~2> .\n<x:write~2> {ty} {sym} .\n<x:write~2> {label} \"*.write\" .\n\
+             <u:other> {oc} <x:helper> .\n<x:helper> {ty} {sym} .\n<x:helper> {label} \"helper\" .\n"
+        ));
+        let an = analyze(&old, &new);
+        assert!(!an.diffs.contains_key("<u:caller>"), "only the symbol's key moved");
+        let other = an.diffs.get("<u:other>").expect("helper is gone: its caller changed");
+        assert_eq!(other.removed, vec![("https://ontosys.io/ns/code#calls".to_string(), "<u:helper>".to_string())]);
     }
 }

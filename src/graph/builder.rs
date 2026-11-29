@@ -27,6 +27,81 @@ pub struct GraphBuilder {
     files_emitted: std::collections::HashSet<String>,
     /// IRIs already minted for definitions, so two definitions never share one
     claimed: std::collections::HashSet<String>,
+    /// Per file, the definitions that can hold another one (classes, impl
+    /// blocks, traits, modules, functions), with their spans
+    holders: std::collections::HashMap<String, Vec<Holder>>,
+    /// IRIs that more than one definition would take (from a counting pass)
+    shared: std::collections::HashSet<String>,
+    /// In the counting pass: how many definitions take each IRI
+    counting: Option<std::collections::HashMap<String, usize>>,
+}
+
+/// A definition that can hold others: its name and where it starts and ends
+/// (line, column).
+struct Holder {
+    name: String,
+    start: (usize, usize),
+    end: (usize, usize),
+}
+
+/// What an impl block is called: its trait (or `inherent`) and its type.
+fn impl_name(node: &ImplNode) -> String {
+    format!(
+        "{}-for-{}",
+        node.trait_name.as_deref().unwrap_or("inherent"),
+        node.self_type.as_deref().unwrap_or("unknown")
+    )
+}
+
+fn file_key(loc: &SourceLocation) -> String {
+    loc.file.to_string_lossy().replace('\\', "/")
+}
+
+/// Every definition that can hold another, per file. A definition without a
+/// known end holds nothing.
+fn holders_of(nodes: &[AstNode]) -> std::collections::HashMap<String, Vec<Holder>> {
+    fn add(out: &mut std::collections::HashMap<String, Vec<Holder>>, name: String, loc: Option<&SourceLocation>) {
+        let Some(loc) = loc else { return };
+        let Some(end_line) = loc.end_line else { return };
+        out.entry(file_key(loc)).or_default().push(Holder {
+            name,
+            start: (loc.start_line, loc.start_column),
+            end: (end_line, loc.end_column),
+        });
+    }
+    fn walk(out: &mut std::collections::HashMap<String, Vec<Holder>>, nodes: &[AstNode]) {
+        for node in nodes {
+            match node {
+                AstNode::Module(m) => {
+                    add(out, m.name.clone(), m.location.as_ref());
+                    walk(out, &m.items);
+                }
+                AstNode::Struct(s) => add(out, s.name.clone(), s.location.as_ref()),
+                AstNode::Enum(e) => add(out, e.name.clone(), e.location.as_ref()),
+                AstNode::Trait(t) => {
+                    add(out, t.name.clone(), t.location.as_ref());
+                    for item in &t.items {
+                        if let TraitItem::Method(f) = item {
+                            add(out, f.name.clone(), f.location.as_ref());
+                        }
+                    }
+                }
+                AstNode::Impl(i) => {
+                    add(out, impl_name(i), i.location.as_ref());
+                    for item in &i.items {
+                        if let ImplItem::Method(f) = item {
+                            add(out, f.name.clone(), f.location.as_ref());
+                        }
+                    }
+                }
+                AstNode::Function(f) => add(out, f.name.clone(), f.location.as_ref()),
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(&mut out, nodes);
+    out
 }
 
 impl GraphBuilder {
@@ -37,6 +112,9 @@ impl GraphBuilder {
             blank_node_counter: 0,
             files_emitted: std::collections::HashSet::new(),
             claimed: std::collections::HashSet::new(),
+            holders: std::collections::HashMap::new(),
+            shared: std::collections::HashSet::new(),
+            counting: None,
         }
     }
 
@@ -63,20 +141,41 @@ impl GraphBuilder {
         iri
     }
 
-    /// Make `iri` unique among definitions: the first keeps it, a later one
-    /// with the same name in the same scope gets its start line appended.
+    /// Make `iri` unique among definitions, never by line, so code that only
+    /// moves within its file keeps its identity. An IRI one definition takes
+    /// is kept. When several would take it, each is named by what holds it
+    /// (`send~HTTPAdapter`, `cli~test_basic`, `new~inherent-for-Point`); one
+    /// that nothing holds keeps the IRI; what is still shared (a getter and a
+    /// setter, a redefinition) gets an ordinal in order of appearance (`~2`).
     fn claim(&mut self, iri: Iri, loc: Option<&SourceLocation>) -> Iri {
-        if self.claimed.insert(iri.as_str().to_string()) {
-            return iri;
+        let base = iri.as_str().to_string();
+        if let Some(counts) = self.counting.as_mut() {
+            let n = counts.entry(base.clone()).or_insert(0);
+            *n += 1;
+            return if *n == 1 { iri } else { Iri::new(format!("{base}~{n}")) };
         }
-        let line = loc.map(|l| l.start_line).unwrap_or(0);
-        let mut candidate = Iri::new(format!("{}~L{}", iri.as_str(), line));
+        let first = match loc.filter(|_| self.shared.contains(&base)).and_then(|l| self.holder_of(l)) {
+            Some(holder) => format!("{base}~{}", iri_segment(&holder)),
+            None => base,
+        };
+        let mut candidate = first.clone();
         let mut n = 2;
-        while !self.claimed.insert(candidate.as_str().to_string()) {
-            candidate = Iri::new(format!("{}~L{}-{}", iri.as_str(), line, n));
+        while !self.claimed.insert(candidate.clone()) {
+            candidate = format!("{first}~{n}");
             n += 1;
         }
-        candidate
+        Iri::new(candidate)
+    }
+
+    /// The innermost definition that holds the one at `loc` (not itself).
+    fn holder_of(&self, loc: &SourceLocation) -> Option<String> {
+        let at = (loc.start_line, loc.start_column);
+        self.holders
+            .get(&file_key(loc))?
+            .iter()
+            .filter(|h| h.start != at && h.start <= at && at <= h.end)
+            .max_by_key(|h| h.start)
+            .map(|h| h.name.clone())
     }
 
     /// Generate a unique blank node ID
@@ -87,6 +186,18 @@ impl GraphBuilder {
 
     /// Build a graph from a collection of AST nodes
     pub fn build_from_ast(mut self, nodes: &[AstNode]) -> Result<TripleSet, PipelineError> {
+        // A counting pass finds the IRIs that more than one definition would take.
+        let mut probe = GraphBuilder::new(self.project_id.clone());
+        probe.counting = Some(std::collections::HashMap::new());
+        probe.emit(nodes)?;
+        let counts = probe.counting.take().unwrap_or_default();
+        self.shared = counts.into_iter().filter(|(_, n)| *n > 1).map(|(iri, _)| iri).collect();
+        self.holders = holders_of(nodes);
+        self.emit(nodes)?;
+        Ok(self.triples)
+    }
+
+    fn emit(&mut self, nodes: &[AstNode]) -> Result<(), PipelineError> {
         // Create the project entity
         let project = Project::new(&self.project_id, &self.project_id);
         self.triples.extend(project.to_triples());
@@ -96,8 +207,7 @@ impl GraphBuilder {
             let scope = self.file_scope(&project.iri, node.location());
             self.process_node(node, &scope)?;
         }
-
-        Ok(self.triples)
+        Ok(())
     }
 
     fn process_node(&mut self, node: &AstNode, parent_iri: &Iri) -> Result<(), PipelineError> {
@@ -440,11 +550,7 @@ impl GraphBuilder {
     fn process_impl(&mut self, node: &ImplNode, parent_iri: &Iri) -> Result<(), PipelineError> {
         // Named by what it implements, not by a processing-order counter, so the
         // IRI is stable across builds.
-        let impl_id = iri_segment(&format!(
-            "{}-for-{}",
-            node.trait_name.as_deref().unwrap_or("inherent"),
-            node.self_type.as_deref().unwrap_or("unknown")
-        ));
+        let impl_id = iri_segment(&impl_name(node));
         let impl_iri = Iri::new(format!("{}/impl/{}", parent_iri.as_str(), impl_id));
 
         // Type triple

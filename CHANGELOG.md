@@ -2,6 +2,34 @@
 
 ## 0.11 — in progress
 
+- **No line in any identity.** Two definitions of one name in one file were
+  told apart by their start line (`send~L634`), so any edit above them changed
+  their IRI, their parameters' IRIs and the IRIs of the outside symbols that
+  listed them, and `diff` and `impact` reported them as removed and added.
+  Every language but C was affected; Python most (methods of one name in
+  several classes, functions nested in tests). Now:
+  - a name used once in its file keeps its plain IRI;
+  - when several definitions share a name, each is named by what holds it
+    (`send~HTTPAdapter`, `cli~test_basic`, `new~inherent-for-Point`);
+  - a name still shared after that gets an ordinal in order of appearance
+    (`x~C~2`).
+
+  On 14 repositories in five languages, the new graph is the old one with
+  only those IRIs renamed: the same triples and the same call edges. Go and C
+  graphs without such names are byte-identical.
+- **`diff` compares a call to an outside symbol by the name it calls.** A
+  symbol's IRI also says which functions it may be, so a new method of that
+  name anywhere re-keyed it, and every caller showed as changed. Those callers
+  are no longer listed; the new method is, and `impact` lists them as its
+  possible callers.
+
+  Together, the two changes shrink the diffs of consecutive releases. Each
+  line shows the entities reported before → after; the rest is real change:
+
+  - requests 2.33.0→2.33.1: 130 → 5
+  - flask 3.1.2→3.1.3: 501 → 52
+  - click 8.5.0→8.5.1: 3,006 → 489
+  - fd 10.5.1→10.5.2: 26 → 13
 - **Documentation**: a short README for newcomers, and `docs/` with
   install, usage (every command run on a real project, with its output and
   screenshots of the explorer), output (what the graph holds, and how accurate
