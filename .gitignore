@@ -33,6 +33,8 @@ build/
 
 # Private working documents (SPEC*) are never tracked.
 SPEC*
+# ...but on a case-insensitive file system SPEC* also matches test fixtures named spec.*
+!tests/fixtures/**/spec.*
 # The docs layer embeds every .md verbatim (SPEC* included) into
 # .ontosys/data/docs.json, so the graph output stays untracked too.
 .ontosys/
