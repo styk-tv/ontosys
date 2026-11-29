@@ -30,6 +30,10 @@
   - flask 3.1.2→3.1.3: 501 → 52
   - click 8.5.0→8.5.1: 3,006 → 489
   - fd 10.5.1→10.5.2: 26 → 13
+- **Explorer: what the panel's *draw* button puts on the canvas keeps its
+  change.** In a comparison (`serve --compare`), entities drawn from a panel
+  group were coloured unchanged until selected; now they are ringed as
+  changed, added or removed from the start. An end-to-end test covers it.
 - **Documentation**: a short README for newcomers, and `docs/` with
   install, usage (every command run on a real project, with its output and
   screenshots of the explorer), output (what the graph holds, and how accurate

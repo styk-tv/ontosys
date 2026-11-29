@@ -58,17 +58,13 @@ impl blocks, fields, type aliases and modules.
 ### Calls
 
 A call edge (`oc:calls`) points at exactly one function, or it isn't drawn.
-When the source doesn't settle which function a call reaches, ontosys doesn't
-guess. The caller points at an `ExternalSymbol` instead, which lists the
-possible targets as `oc:candidates`. Examples are a method on a value whose
-type isn't written, or two definitions that a build flag chooses between. In
-requests, 822 calls land on a repository function and 1,142 on a symbol:
-builtins, the standard library, other packages, and calls that can't be
-settled.
-
-Each language is resolved by its own rules: imports, scopes, declared types,
-`self`/`this`, and C's translation units and linkage. The
-[Reference](reference.md#supported-languages) has the details per language.
+When the source doesn't settle which function a call reaches (a method on a
+value of unstated type, two definitions a build flag chooses between), the
+call points at an `ExternalSymbol` that lists the possible targets as
+`oc:candidates`. In requests, 822 calls land on a repository function, and
+1,142 land on a symbol: builtins, the standard library, other packages, and
+calls that can't be settled. Each language resolves calls by its own rules;
+see [Reference](reference.md#supported-languages).
 
 ### Complexity and growth
 
@@ -96,9 +92,9 @@ abbreviates them like this:
 | `rdfs:` | `http://www.w3.org/2000/01/rdf-schema#` | `label`: every entity's name |
 | `cx:` | `https://ontosys.io/ns/c#` | C constructs (macros, includes, the older C call edges) |
 
-The [Reference](reference.md) uses `code:` for the first namespace, as
-`code.ttl` itself does. When you write a query, declare the prefixes as in the
-examples in [Usage](usage.md#3-ask-it-questions).
+The [Reference](reference.md) and `code.ttl` write the first namespace as
+`code:`. In a query, declare the prefixes as the examples in
+[Usage](usage.md#ask-it-questions) do.
 
 ## How accurate is it
 
