@@ -68,7 +68,7 @@ enum Commands {
         #[arg(short, long)]
         incremental: bool,
 
-        /// Languages to process (rust, python, typescript, javascript)
+        /// Languages to process (c, go, rust, python, typescript, javascript)
         #[arg(short, long, value_delimiter = ',')]
         languages: Option<Vec<String>>,
 
@@ -82,8 +82,8 @@ enum Commands {
 
     /// Start the visualization web server
     Serve {
-        /// Port to listen on
-        #[arg(short, long, default_value = "3000")]
+        /// Port to listen on (`-p` is `--path`, in every command)
+        #[arg(long, default_value = "3000")]
         port: u16,
 
         /// Open browser automatically
@@ -283,5 +283,18 @@ async fn main() -> anyhow::Result<()> {
         Commands::Clean { all } => {
             cli::clean::run(&repo_path, all).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    // clap checks a definition only in debug builds, when it is used: a clash
+    // (one short flag on two arguments) panics there and is silent in release.
+    #[test]
+    fn the_command_line_definition_is_valid() {
+        Cli::command().debug_assert();
     }
 }
