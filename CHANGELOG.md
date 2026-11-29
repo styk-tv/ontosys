@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.12 — in progress
+## 0.12 — every language's record types, and their links
 
 - **Python class attributes are members.** A class body's `name: T = value`,
   `name: T` and `name = value` become fields (`co:Field`). Each field has its

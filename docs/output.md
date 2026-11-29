@@ -68,13 +68,24 @@ see [Reference](reference.md#supported-languages).
 
 ### Fields and the types they name
 
-A struct's or class's members are `co:Field` nodes, each with its declared type
-as written (`code:typeAnnotation`), its doc comment, its tags or attributes
-(`code:hasAttribute`) and its place in the file. Constants and variables keep
-the text they are initialized with (`oc:initializer`). Every named type keeps
-its doc comment as written, marker lines included.
+A type's members are `co:Field` nodes:
+- Go and Rust struct fields;
+- Python class attributes;
+- TypeScript interface properties and class fields;
+- JavaScript class fields and a constructor's `this.x = …`;
+- a JSDoc `@typedef`'s `@property` lines.
 
-For Go, each field also states:
+Each has its declared type as written (`code:typeAnnotation`), its doc comment,
+its tags, attributes or decorators (`code:hasAttribute`), its value as written
+(`oc:initializer`, e.g. a pydantic `Field(...)`), and its place in the file. A
+TypeScript `name?:` is `oc:isOptional`. Constants and variables keep their
+initializer too. Every named type keeps its doc comment as written, marker
+lines included. Each import is one node per imported name, with the name it
+takes from its module (`oc:importedName`).
+
+Every member with a declared type also states its wrappers and the name inside
+them. The closed list of wrappers is optional, pointer, list and map; `code.ttl`
+says what each language's forms give. For Go:
 
 | Fact | `Replicas *int32` | `Address *Address` | `Other *common.Thing` |
 |---|---|---|---|
@@ -83,14 +94,30 @@ For Go, each field also states:
 | `oc:typeRef` | (a basic type) | the `Address` struct, in its own file | (outside the repository) |
 | `oc:typeVia` | | | the `common` import |
 
-Names resolve by Go's rules: the field's package, its imports, dot imports, and
-the `go.mod` that owns an import path. Every Go file links to its `go.mod`
-(`oc:inModule`). Declarations keep the comment groups above their doc
-(`oc:precededBy`), where controller-gen markers such as `+genclient` sit, and
-state their doc's lines (`oc:docStartLine`, `oc:docEndLine`). Checked against
-`go/types` on six repositories: 5,420 fields name a type the repository
-declares, and each links to that declaration. Python, TypeScript, JavaScript
-and Rust fields follow in later releases.
+Names resolve by each language's own rules, with the call resolver's own
+lookups:
+- Go: the package, imports, dot imports, and the `go.mod` that owns an import
+  path;
+- Python: imports, aliases and re-exports;
+- TypeScript and JavaScript: imports, re-exports, `export *` and
+  `require`;
+- Rust: `use`, modules and inline `mod`s.
+
+A `cfg` or build-constraint choice, or a type parameter, links to nothing.
+
+Every Go file links to its `go.mod` (`oc:inModule`). Go declarations keep the
+comment groups above their doc (`oc:precededBy`), where controller-gen markers
+such as `+genclient` sit, and state their doc's lines (`oc:docStartLine`,
+`oc:docEndLine`).
+
+Checked against each language's own tooling, with no wrong link in any:
+
+| Language | Checked against | Links |
+|---|---|---:|
+| Go | `go/types` | 5,420 |
+| Rust | rust-analyzer | 907 |
+| TypeScript | the TypeScript compiler | 673 |
+| Python | jedi | 331 |
 
 ### Complexity and growth
 

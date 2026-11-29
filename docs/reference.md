@@ -796,8 +796,8 @@ by `cx:` predicates (`cx:hasField`, `cx:calls`, …).
 | `code:forType`, `code:implements` | Implementation | the type's name, the trait's name (literals) |
 | `rdfs:subClassOf` | Trait | the name of an interface it embeds (Go; a literal) |
 | `cx:calls` | C function | C function (the older, path-based C edges) |
-| `oc:typeRef` | Field (Go) | the declaration its base type names |
-| `oc:typeVia` | Field (Go) | the import its base type is written through |
+| `oc:typeRef` | Field | the declaration its base type names |
+| `oc:typeVia` | Field | the import its base type is written through |
 | `oc:precededBy` | a declaration or field | each comment group above its doc, nearest first |
 | `oc:inModule` | File (Go) | the `go.mod` that governs it |
 
