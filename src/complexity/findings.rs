@@ -213,7 +213,8 @@ pub fn findings(
                 c.receiver.is_some()
                     && matches!(c.callee.as_str(), "includes" | "indexOf" | "lastIndexOf")
             }
-            Grammar::C => false,
+            // Telling a slice from a map needs types; no membership claim is made.
+            Grammar::C | Grammar::Go => false,
         };
         if membership {
             add(

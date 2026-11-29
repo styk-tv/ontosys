@@ -53,6 +53,7 @@ impl GraphBuilder {
                 "py" => "Python",
                 "ts" | "tsx" => "TypeScript",
                 "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+                "go" => "Go",
                 _ => "",
             };
             let file = File { iri: iri.clone(), path, language: language.to_string() };
@@ -714,6 +715,15 @@ impl GraphBuilder {
             ));
         }
 
+        // Embedded field (Go): named by its type
+        if field.is_embedded {
+            self.triples.add(Triple::new(
+                field_iri.clone(),
+                CODE.iri("isEmbedded"),
+                Literal::boolean(true),
+            ));
+        }
+
         // Documentation
         if let Some(doc) = &field.doc_comment {
             self.triples.add(Triple::new(
@@ -721,6 +731,11 @@ impl GraphBuilder {
                 metadata::documentation(),
                 Literal::string(doc),
             ));
+        }
+
+        // Attributes (a Go struct tag)
+        for attr in &field.attributes {
+            self.add_attribute(&field_iri, attr);
         }
 
         Ok(())
@@ -1095,6 +1110,42 @@ mod tests {
         let table_end = values("TABLE", "/endLine");
         assert_eq!(table_end.len(), 1, "a multi-line module assignment knows its end: {:?}", table_end);
         assert!(table_end[0].starts_with("\"3\""), "{:?}", table_end);
+    }
+
+    /// Go is read by tree-sitter, so its declarations carry real spans; its
+    /// struct fields, embedding and methods reach the graph.
+    #[test]
+    fn a_go_file_reaches_the_graph_with_language_fields_embedding_and_methods() {
+        let src = "package demo\n\ntype Server struct {\n\tName string `json:\"name\"`\n\t*http.Client\n}\n\nfunc (s *Server) Start() error {\n\treturn nil\n}\n\nfunc (s *Server) Stop() {}\n";
+        let nodes = crate::parser::MultiLanguageParser::new().unwrap().parse_file(std::path::Path::new("pkg/a.go"), src).unwrap();
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let facts = |subject_suffix: &str| -> Vec<String> {
+            triples.iter()
+                .filter(|t| t.subject.to_string().trim_matches(|c| c == '<' || c == '>').ends_with(subject_suffix))
+                .map(|t| format!("{} {}", t.predicate.as_str().rsplit(['#', '/']).next().unwrap(), t.object))
+                .collect()
+        };
+        let has = |facts: &[String], what: &str| facts.iter().any(|f| f.contains(what));
+
+        let file = facts("/file/pkg/a.go");
+        assert!(has(&file, "language \"Go\""), "{:?}", file);
+
+        let server = facts("/file/pkg/a.go/struct/Server");
+        assert!(has(&server, "startLine \"3\"") && has(&server, "endLine \"6\""), "a real span: {:?}", server);
+
+        let embedded = facts("/struct/Server/field/Client");
+        assert!(has(&embedded, "isEmbedded \"true\""), "{:?}", embedded);
+        assert!(has(&embedded, "typeAnnotation \"*http.Client\""), "{:?}", embedded);
+        let tagged = facts("/struct/Server/field/Name");
+        assert!(has(&tagged, "hasAttribute \"json:\\\"name\\\"\""), "a field's tag is an attribute: {:?}", tagged);
+        assert!(!has(&tagged, "isEmbedded"), "{:?}", tagged);
+
+        // Both methods hang off one implementation of Server, not two.
+        let imp = facts("/impl/inherent-for-Server");
+        assert!(has(&imp, "forType \"Server\""), "{:?}", imp);
+        assert_eq!(imp.iter().filter(|f| f.starts_with("startLine")).count(), 1, "one start line: {:?}", imp);
+        assert!(has(&facts("/impl/inherent-for-Server/fn/Start"), "endLine \"10\""));
+        assert!(has(&facts("/impl/inherent-for-Server/fn/Stop"), "startLine \"12\""));
     }
 
     fn func_at(name: &str, file: &str, line: usize) -> AstNode {

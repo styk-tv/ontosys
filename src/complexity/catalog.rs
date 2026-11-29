@@ -65,6 +65,7 @@ pub fn family(g: Grammar) -> u8 {
         Grammar::Rust => 1,
         Grammar::Python => 2,
         Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => 3,
+        Grammar::Go => 4,
     }
 }
 
@@ -172,6 +173,7 @@ impl Catalog {
                     "rust" => 1,
                     "python" => 2,
                     "javascript" | "typescript" => 3,
+                    "go" => 4,
                     other => anyhow::bail!("cost catalog: {subject}: unknown language {other:?}"),
                 };
                 let worst = code("worstClass").and_then(|c| class_cost(&c));

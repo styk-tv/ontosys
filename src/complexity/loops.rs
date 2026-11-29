@@ -262,6 +262,7 @@ fn const_kind(n: Node, src: &[u8]) -> Option<bool> {
             | "macro_invocation"
             | "field_expression"
             | "member_expression"
+            | "selector_expression"
             | "attribute"
             | "subscript_expression"
             | "subscript"
@@ -332,6 +333,17 @@ const GROWING: &[&str] = &[
 
 /// Kinds that iterate an iterable: (kind, iterable field, loop-variable field).
 fn iterable_of<'t>(n: Node<'t>) -> Option<(Node<'t>, Option<Node<'t>>)> {
+    if n.kind() == "for_statement" {
+        // Go: `for k, v := range x` keeps its parts in a `range_clause`.
+        let mut c = n.walk();
+        let clause = n.children(&mut c).find(|k| k.kind() == "range_clause");
+        if let Some(r) = clause {
+            return Some((
+                r.child_by_field_name("right")?,
+                r.child_by_field_name("left"),
+            ));
+        }
+    }
     let (it, var) = match n.kind() {
         "for_expression" => ("value", "pattern"),
         "for_statement" | "for_in_clause" if n.child_by_field_name("right").is_some() => {
@@ -358,6 +370,27 @@ fn classify(n: Node, src: &[u8]) -> Classified {
     c
 }
 
+/// The node holding a counted loop's `initializer`, `condition` and `update`,
+/// and its condition. A C or JavaScript `for` holds them itself; Go keeps
+/// them in a `for_clause`, and a Go `for cond { }` is the condition alone.
+fn loop_header<'t>(n: Node<'t>) -> (Node<'t>, Option<Node<'t>>) {
+    if n.kind() == "for_statement" && n.child_by_field_name("condition").is_none() {
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.named_children(&mut c).collect();
+        if let Some(clause) = kids.iter().find(|k| k.kind() == "for_clause") {
+            return (*clause, clause.child_by_field_name("condition"));
+        }
+        let body = n.child_by_field_name("body");
+        let bare = kids.iter().find(|k| {
+            Some(**k) != body && !k.kind().contains("comment") && k.kind() != "range_clause"
+        });
+        if let Some(cond) = bare {
+            return (n, Some(*cond));
+        }
+    }
+    (n, n.child_by_field_name("condition"))
+}
+
 fn classify_inner(n: Node, src: &[u8]) -> Classified {
     use BoundClass::*;
     if n.kind() == "loop_expression" {
@@ -368,11 +401,12 @@ fn classify_inner(n: Node, src: &[u8]) -> Classified {
         let controls: Vec<String> = var
             .map(|v| vec![txt(v, src).to_string()])
             .unwrap_or_default();
-        return classify_iterable(iterable, body, src, controls);
+        // Go reads the operand of `range` once: appending to it adds no trips.
+        let read_once = n.kind() == "for_statement" && var_is_go_range(n);
+        return classify_iterable(iterable, body, src, controls, read_once);
     }
-    let cond = n
-        .child_by_field_name("condition")
-        .filter(|c| !matches!(c.kind(), ";" | "empty_statement"));
+    let (head, cond) = loop_header(n);
+    let cond = cond.filter(|c| !matches!(c.kind(), ";" | "empty_statement"));
     let Some(cond) = cond.map(unparen) else {
         return Classified::of(Unbounded, String::new(), Vec::new());
     };
@@ -385,9 +419,9 @@ fn classify_inner(n: Node, src: &[u8]) -> Classified {
         return Classified::of(Constant, cond_text.to_string(), Vec::new()).min(MinTrips::Zero);
     }
     let mut scopes: Vec<Node> = body.into_iter().collect();
-    if let Some(update) = n
+    if let Some(update) = head
         .child_by_field_name("update")
-        .or_else(|| n.child_by_field_name("increment"))
+        .or_else(|| head.child_by_field_name("increment"))
     {
         scopes.push(update);
     }
@@ -416,7 +450,7 @@ fn classify_inner(n: Node, src: &[u8]) -> Classified {
     if conjuncts.len() > 1 {
         let best = conjuncts
             .iter()
-            .map(|c| classify_condition(*c, n, &facts, src))
+            .map(|c| classify_condition(*c, head, &facts, src))
             .filter(|c| !matches!(c.class, BoundClass::Unknown | BoundClass::Unbounded))
             .min_by_key(|c| match c.class {
                 Constant => 0,
@@ -429,7 +463,14 @@ fn classify_inner(n: Node, src: &[u8]) -> Classified {
             None => Classified::unknown(cond_text.to_string()),
         };
     }
-    classify_condition(cond, n, &facts, src)
+    classify_condition(cond, head, &facts, src)
+}
+
+/// Whether `for_statement` `n` ranges over something (Go).
+fn var_is_go_range(n: Node) -> bool {
+    let mut c = n.walk();
+    let found = n.children(&mut c).any(|k| k.kind() == "range_clause");
+    found
 }
 
 /// One loop condition: a comparison, or a value the loop runs while.
@@ -595,11 +636,33 @@ fn method_calls(scopes: &[Node], src: &[u8]) -> Vec<(String, String)> {
     for &scope in scopes {
         let mut stack = vec![scope];
         while let Some(x) = stack.pop() {
+            // Go: `xs = append(xs, v)` grows `xs`.
+            if x.kind() == "assignment_statement" {
+                if let (Some(l), Some(r)) = (
+                    x.child_by_field_name("left"),
+                    x.child_by_field_name("right"),
+                ) {
+                    let appended = r
+                        .named_child(0)
+                        .filter(|c| c.kind() == "call_expression")
+                        .filter(|c| {
+                            c.child_by_field_name("function")
+                                .is_some_and(|f| txt(f, src) == "append")
+                        })
+                        .and_then(|c| c.child_by_field_name("arguments")?.named_child(0));
+                    if let Some(first) = appended {
+                        if squash(first, src) == squash(l, src) {
+                            out.push((squash(l, src), "append".to_string()));
+                        }
+                    }
+                }
+            }
             if matches!(x.kind(), "call" | "call_expression") {
                 if let Some(f) = x.child_by_field_name("function") {
                     let recv = f
                         .child_by_field_name("object")
-                        .or_else(|| f.child_by_field_name("value"));
+                        .or_else(|| f.child_by_field_name("value"))
+                        .or_else(|| f.child_by_field_name("operand"));
                     let name = f
                         .child_by_field_name("attribute")
                         .or_else(|| f.child_by_field_name("property"))
@@ -635,22 +698,36 @@ fn assignments(scopes: &[Node], src: &[u8]) -> Vec<Assign> {
                         raw.push((squash(a, src), op.into(), String::new()));
                     }
                 }
+                "inc_statement" | "dec_statement" => {
+                    if let Some(a) = n.named_child(0) {
+                        let op = if n.kind() == "dec_statement" {
+                            "--"
+                        } else {
+                            "++"
+                        };
+                        raw.push((squash(a, src), op.into(), String::new()));
+                    }
+                }
                 "assignment_expression"
                 | "augmented_assignment_expression"
                 | "compound_assignment_expr"
                 | "assignment"
-                | "augmented_assignment" => {
+                | "augmented_assignment"
+                | "assignment_statement"
+                | "short_var_declaration" => {
                     if let (Some(l), Some(r)) = (f("left"), f("right")) {
                         let op = f("operator")
                             .map(|o| txt(o, src).to_string())
                             .unwrap_or_else(|| "=".into());
-                        let targets: Vec<String> =
-                            if matches!(l.kind(), "pattern_list" | "tuple_pattern" | "tuple") {
-                                let mut c = l.walk();
-                                l.named_children(&mut c).map(|x| squash(x, src)).collect()
-                            } else {
-                                vec![squash(l, src)]
-                            };
+                        let targets: Vec<String> = if matches!(
+                            l.kind(),
+                            "pattern_list" | "tuple_pattern" | "tuple" | "expression_list"
+                        ) {
+                            let mut c = l.walk();
+                            l.named_children(&mut c).map(|x| squash(x, src)).collect()
+                        } else {
+                            vec![squash(l, src)]
+                        };
                         let single = targets.len() == 1;
                         for t in targets {
                             let rhs = if single { squash(r, src) } else { "?".into() };
@@ -849,7 +926,7 @@ fn identifiers(n: Node, src: &[u8]) -> Vec<String> {
         }
         if matches!(
             x.kind(),
-            "field_expression" | "member_expression" | "attribute"
+            "field_expression" | "member_expression" | "attribute" | "selector_expression"
         ) {
             out.push(squash(x, src));
         }
@@ -868,7 +945,11 @@ fn find_start<'t>(control: &str, n: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
             return v;
         }
     }
-    let mut at = n;
+    let mut at = if n.kind() == "for_clause" {
+        n.parent().unwrap_or(n)
+    } else {
+        n
+    };
     while at.prev_named_sibling().is_none() {
         match at.parent() {
             Some(p) if p.kind() == "expression_statement" => at = p,
@@ -897,12 +978,25 @@ fn value_given<'t>(control: &str, stmt: Node<'t>, src: &[u8]) -> Option<Option<N
                 f("declarator").or_else(|| f("name")).zip(f("value"))
             }
             "let_declaration" => f("pattern").zip(f("value")),
-            "assignment_expression" | "assignment" => f("left").zip(f("right")),
+            "assignment_expression" | "assignment" | "short_var_declaration" => {
+                f("left").zip(f("right"))
+            }
+            // Go: `=` sets the target; `+=` and the rest change it some other way.
+            "assignment_statement" if f("operator").is_none_or(|o| txt(o, src) == "=") => {
+                f("left").zip(f("right"))
+            }
             "update_expression"
             | "augmented_assignment_expression"
             | "compound_assignment_expr"
-            | "augmented_assignment" => {
-                let target = f("argument").or_else(|| f("left"));
+            | "augmented_assignment"
+            | "assignment_statement"
+            | "inc_statement"
+            | "dec_statement" => {
+                let target = f("argument").or_else(|| f("left")).or_else(|| {
+                    matches!(x.kind(), "inc_statement" | "dec_statement")
+                        .then(|| x.named_child(0))
+                        .flatten()
+                });
                 if target.is_some_and(|t| squash(t, src) == control) {
                     return Some(None);
                 }
@@ -915,7 +1009,10 @@ fn value_given<'t>(control: &str, stmt: Node<'t>, src: &[u8]) -> Option<Option<N
             let target_text = target_text.strip_prefix("mut").unwrap_or(&target_text);
             if target_text == control {
                 found = Some(Some(value));
-            } else if matches!(target.kind(), "pattern_list" | "tuple_pattern" | "tuple") {
+            } else if matches!(
+                target.kind(),
+                "pattern_list" | "tuple_pattern" | "tuple" | "expression_list"
+            ) {
                 let mut c = target.walk();
                 let parts: Vec<String> = target
                     .named_children(&mut c)
@@ -1145,10 +1242,11 @@ fn classify_iterable(
     body: Option<Node>,
     src: &[u8],
     controls: Vec<String>,
+    read_once: bool,
 ) -> Classified {
     let it = unparen(iterable);
     let it_text = squash(it, src);
-    if let Some(body) = body {
+    if let Some(body) = body.filter(|_| !read_once) {
         let calls = method_calls(&[body], src);
         if calls
             .iter()
@@ -1233,6 +1331,8 @@ fn classify_iterable(
                 _ => Classified::of(BoundClass::Unbounded, String::new(), controls),
             }
         }
+        // Go 1.22 `for i := range 10`
+        "int_literal" => counted(Dir::Up, Start::Zero, "", it, false, src, controls),
         _ => Classified::of(BoundClass::Size, txt(it, src).trim().to_string(), controls),
     }
 }
@@ -1310,6 +1410,78 @@ mod tests {
         );
         assert_eq!(got[0].1, "n");
         assert_eq!(got[8].1, "strlen(s)");
+    }
+
+    #[test]
+    fn bounds_go() {
+        let src = "package p
+
+func f(xs []int, n int, m map[string]int, p *node, a []int) {
+	for i := 0; i < n; i++ {}
+	for i := 0; i < 10; i++ {}
+	for _, x := range xs {}
+	for k := range m {}
+	for i := range 10 {}
+	for {}
+	for p != nil { p = p.next }
+	for i := 0; i < len(xs); i++ {}
+	for n > 0 { n /= 2 }
+	for i := n; i > 0; i-- {}
+	for i := 0; i < n; i += 2 {}
+	for i := 0; i < n; i++ { n++ }
+	for lo, hi := 0, n-1; lo <= hi; { mid := (lo + hi) / 2; if a[mid] < 0 { lo = mid + 1 } else { hi = mid - 1 } }
+	for !done(p) { p = step(p) }
+}
+";
+        let got = classes(Grammar::Go, src, "f");
+        assert_eq!(
+            only(got.clone()),
+            vec![
+                Size, Constant, Size, Size, Constant, Unbounded, Sentinel, Size, Halving, Size,
+                Size, Unknown, Halving, Unknown
+            ]
+        );
+        assert_eq!(got[0].1, "n");
+        assert_eq!(got[2].1, "xs");
+        assert_eq!(got[3].1, "m");
+        assert_eq!(got[7].1, "len(xs)");
+    }
+
+    /// The Go counterparts of final review C1 (start value and direction) and of
+    /// C3 (a bound whose receiver grows in the body is data-dependent).
+    #[test]
+    fn go_counting_down_wrong_directions_and_growing_bounds() {
+        use MinTrips::*;
+        let src = "package p
+
+func f(n int, k int, xs []int) {
+	for i := n; i > 0; i-- {}
+	for i := 0; i < n; i-- {}
+	for i := k; i < n; i++ {}
+	for i := 0; i < 10; i++ {}
+	for i := 5; i < 3; i++ {}
+	for i := 1; i < n; i *= 2 {}
+	for i := 0; i < len(xs); i++ { xs = append(xs, i) }
+	for _, x := range xs { xs = append(xs, x) }
+}
+";
+        assert_eq!(
+            trips(Grammar::Go, src, "f"),
+            vec![
+                (Size, Bound),
+                (Unknown, Zero),
+                (Size, Zero),
+                (Constant, One),
+                (Constant, Zero),
+                (Halving, Bound),
+                (Unknown, Zero),
+                // `range xs` reads the slice once: appending to it adds no trips.
+                (Size, Bound),
+            ]
+        );
+        let got = classes(Grammar::Go, src, "f");
+        assert_eq!(got[0].1, "n", "counting down from n is linear in n");
+        assert_eq!(got[2].1, "n - k");
     }
 
     #[test]

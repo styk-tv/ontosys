@@ -32,6 +32,7 @@ pub enum Grammar {
     JavaScript,
     TypeScript,
     Tsx,
+    Go,
 }
 
 impl Grammar {
@@ -45,6 +46,7 @@ impl Grammar {
             "js" | "jsx" | "mjs" | "cjs" => Grammar::JavaScript,
             "ts" => Grammar::TypeScript,
             "tsx" => Grammar::Tsx,
+            "go" => Grammar::Go,
             _ => return None,
         })
     }
@@ -58,6 +60,7 @@ impl Grammar {
             Grammar::JavaScript => &profiles::js::JAVASCRIPT,
             Grammar::TypeScript => &profiles::js::TYPESCRIPT,
             Grammar::Tsx => &profiles::js::TSX,
+            Grammar::Go => &profiles::go::GO,
         })
     }
 
@@ -70,6 +73,7 @@ impl Grammar {
             Grammar::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
             Grammar::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
             Grammar::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Grammar::Go => tree_sitter_go::LANGUAGE.into(),
         })
     }
 
@@ -82,6 +86,7 @@ impl Grammar {
             Grammar::JavaScript => "javascript",
             Grammar::TypeScript => "typescript",
             Grammar::Tsx => "tsx",
+            Grammar::Go => "go",
         }
     }
 }

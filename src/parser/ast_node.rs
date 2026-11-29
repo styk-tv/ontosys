@@ -303,6 +303,8 @@ pub struct FieldNode {
     pub name: String,
     pub type_annotation: Option<String>,
     pub visibility: Visibility,
+    /// An embedded (anonymous) field, as in Go: the field is named by its type.
+    pub is_embedded: bool,
     pub doc_comment: Option<String>,
     pub attributes: Vec<String>,
 }

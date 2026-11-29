@@ -4,7 +4,7 @@ A multi-language code knowledge graph system that extracts semantic information 
 
 ## Features
 
-- **Multi-Language Support**: C (tree-sitter syntax trees), Rust, Python, TypeScript, JavaScript, plus a Markdown docs layer
+- **Multi-Language Support**: C and Go (tree-sitter syntax trees), Rust, Python, TypeScript, JavaScript, plus a Markdown docs layer
 - **Generic C**: macros that defeat a syntax tree (loop headers, annotations) are derived from the scanned tree's own `#define`s — no project-specific code, any repository or any carved-out part of one
 - **Function Complexity**: structure (cyclomatic, cognitive, nesting, loops), call-graph relationships, growth estimates (O, Ω) read from the syntax, each with the assumptions it rests on and every unknown counted by its reason, and readings tied to a definition's hash — see [Complexity](#complexity) and [Known Limitations](#known-limitations)
 - **Survey**: `ontosys survey` reads every `.ontosys/` folder on a machine into a private ledger and reports progression
@@ -117,23 +117,49 @@ ontosys stats
 | Language | Extensions | Extraction |
 |----------|-----------|------------|
 | C | `.c`, `.h` | tree-sitter syntax tree: functions (signature, header comment, calls, identifiers, diagnostic messages, body hash), prototypes, structs/fields, enums, typedefs, macros, globals, includes |
+| Go | `.go` | tree-sitter syntax tree: package clause, imports, functions, methods grouped by receiver type, structs with fields (embedded fields, tags), interfaces (embedded interfaces), defined types and aliases, constants and variables, generics — each with its real span |
 | Rust | `.rs` | Declarations (line-based) |
 | Python | `.py` | Declarations (line-based), including module-level assignments: `UPPER_CASE` names as constants, others as variables |
 | TypeScript | `.ts`, `.tsx` | Declarations (line-based) |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Declarations (line-based) |
 | Markdown | `.md` | Docs layer: ATX-heading outline + verbatim content into `docs.json` |
 
-C is parsed into a real syntax tree with tree-sitter-c. The other languages
-use line-based heuristic extraction of declarations (functions,
-structs/classes, traits, enums, constants, imports, …) — not a full syntax
-tree. Every declaration carries its location: `filePath` relative to the
-repository and start line. The end line is written only where the parser
-knows it (C, and multi-line Python module assignments); a line-based parser
-never guesses a one-line span. Python lines inside strings, brackets or
+C and Go are parsed into real syntax trees (tree-sitter-c, tree-sitter-go).
+The other languages use line-based heuristic extraction of declarations
+(functions, structs/classes, traits, enums, constants, imports, …) — not a
+full syntax tree. Every declaration carries its location: `filePath` relative
+to the repository and start line. The end line is written only where the
+parser knows it (C, Go, and multi-line Python module assignments); a
+line-based parser never guesses a one-line span. Python lines inside strings, brackets or
 backslash continuations are never read as declarations; module-level
 assignments follow the rule of Python's own `ast` (each target of `A = B = …`
 and `NAME: T = …`; not tuple, attribute or augmented targets, nor anything
 nested in a block).
+
+### Go
+
+A Go file maps onto the same classes as the other languages:
+
+| Go | Graph |
+|----|-------|
+| `package p` | a `Module` per file (a package spans files; the items stay file-scoped, like every non-C language) |
+| `import` | `Import` (`importAlias`; a dot import is `isGlobImport`, a blank import has the alias `_`) |
+| `func` | `Function` |
+| `func (r *T) M()` | `Implementation` for `T` (one per file and receiver type) holding the method; the receiver is the first parameter, marked `isSelfParameter` |
+| `type T struct` | `Struct` with `Field`s; an embedded field is named by its type and marked `isEmbedded`; a struct tag is a `hasAttribute` literal |
+| `type T interface` | `Trait`; embedded interfaces are `rdfs:subClassOf` literals; a type set (`~int | ~string`) is a constraint, not an embedding |
+| `type T U`, `type T = U` | `TypeAlias` |
+| `const`, `var` | `Constant` / `Variable` |
+
+Exported means an upper-case first letter. A `//go:` directive above a
+function is an attribute, not documentation. Declarations inside a body are
+not declarations, and a blank (`_`) name is not recorded. Whether a file is a
+test (`_test.go`), generated or build-constrained is read from its `filePath`
+and header; it is not a separate fact.
+
+A `vendor/` directory is skipped when it holds `modules.txt` (the directory
+`go mod vendor` writes); a directory that is only named `vendor` is read.
+`testdata/` directories are read.
 
 The project is what git considers the repository: files ignored by
 `.gitignore`, `.git/info/exclude` or the global excludes (a virtualenv, build
@@ -166,10 +192,10 @@ are in `https://ontosys.io/ns/code#` and declared, with SHACL shapes, in
   `code:selfCalls` and `code:definitionSha256` (the definition's bytes as they
   are in the file, from its first decorator or attribute). One engine walks
   any tree-sitter function body; a profile per grammar (C, Rust, Python,
-  JavaScript, TypeScript, TSX) names its decision points, loops and calls.
+  JavaScript, TypeScript, TSX, Go) names its decision points, loops and calls.
   Named nested functions are their own functions; closures, lambdas and arrow
-  functions count inside the function that contains them. For Rust, Python
-  and JS/TS, the facts attach to the line parsers' declarations by the line
+  functions count inside the function that contains them. For Rust, Python,
+  Go and JS/TS, the facts attach to the line parsers' declarations by the line
   of each function's name; what cannot be attached is counted by cause.
 - **Relationships (complexity.nt)**: `code:fanIn`, `code:fanOut`,
   `code:externalCallCount`, call cycles (`code:CallCycle`), and loop depth
@@ -358,10 +384,23 @@ reachability outside the store.
     (`strcat`, `strncat`); string `+=` in a loop is a finding, not a bound.
   - *Iterators.* A `for` over an iterator is linear in its size, which may be
     infinite (`itertools.count()`); `next()` is O(1).
-  - *Name resolution.* Rust, Python and JS/TS calls resolve by a unique name
+  - *Name resolution.* Rust, Python, Go and JS/TS calls resolve by a unique name
     within the language, so a same-named function elsewhere may be bound; C
     picks the nearest directory (see above). A name defined by a function the
     scan could not attach is uncosted.
+  - *Go.* A call `pkg.F(x)` is a method call whose receiver is `pkg`: with no
+    import resolution, it binds to a repository function `F` when that name is
+    unique. A method calls itself as `recv.M()`; a bare `M()` from the method
+    `M` is the package function. `T[int](x)` with one argument is a call or a
+    conversion to a generic type, and is recorded as an indirect call. A
+    conversion to a predeclared type (`int64(x)`) is not a call. Recursion
+    through other functions is seen only where the names are unique. The
+    `go.mod` file is not read.
+  - *The grammar's age.* tree-sitter-go 0.25 does not know Go 1.26's `new(value)`.
+    A file with errors is read a second time with `new` renamed to a
+    same-length name, and the tree with fewer errors is kept; offsets and every
+    stored text come from the source. Other syntax newer than the grammar
+    appears as error nodes, counted per grammar in build-meta.
   - *Early exits through callees* (`exit`, `abort`, `panic!`, `longjmp`,
     exceptions) do not lower the lower bound.
   - *Macros.* Rust macro arguments are re-read as expressions; a macro whose
@@ -572,7 +611,7 @@ Edit `.ontosys/config.json` to customize:
 ```json
 {
   "project": "myproject",
-  "languages": ["rust", "python", "typescript", "javascript", "c"],
+  "languages": ["rust", "python", "typescript", "javascript", "go", "c"],
   "exclude_patterns": [
     "**/node_modules/**",
     "**/target/**",

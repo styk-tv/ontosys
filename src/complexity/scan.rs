@@ -5,7 +5,7 @@
 //! line-based parsers are replaced, these facts are attached to their
 //! declarations by [`super::join`].
 
-use super::engine::{analyze, definition_sha256, Boundary, TierA};
+use super::engine::{analyze, analyze_method, definition_sha256, Boundary, TierA};
 use super::profiles::text;
 use super::Grammar;
 use tree_sitter::{Node, Parser};
@@ -41,7 +41,12 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
     if parser.set_language(&lang).is_err() {
         return (Vec::new(), 1);
     }
-    let Some(tree) = parser.parse(bytes, None) else {
+    let tree = if grammar == Grammar::Go {
+        crate::parser::parse_go_tree(&mut parser, bytes)
+    } else {
+        parser.parse(bytes, None)
+    };
+    let Some(tree) = tree else {
         return (Vec::new(), 1);
     };
     let root = tree.root_node();
@@ -55,7 +60,10 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
     while let Some((n, inside_fn)) = stack.pop() {
         if let Some((name_node, def, body)) = named_function(n, grammar, inside_fn) {
             let name = text(name_node, bytes).to_string();
-            let mut tier_a = analyze(body, bytes, &name, profile);
+            let mut tier_a = match go_receiver(def, bytes) {
+                Some(receiver) => analyze_method(body, bytes, &name, &receiver, profile),
+                None => analyze(body, bytes, &name, profile),
+            };
             tier_a.memoized = super::engine::detect_memo(def, body, bytes, &name, &tier_a, profile);
             tier_a.deferred |= is_async(def);
             let stub = is_stub(def, body, bytes, profile);
@@ -80,6 +88,24 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
         }
     }
     (out, errors)
+}
+
+/// The name of a Go method's receiver variable (`""` when it has none or it
+/// is `_`), or `None` when `def` is not a Go method.
+fn go_receiver(def: Node, src: &[u8]) -> Option<String> {
+    if def.kind() != "method_declaration" {
+        return None;
+    }
+    let recv = def.child_by_field_name("receiver")?;
+    let mut c = recv.walk();
+    let decl = recv
+        .named_children(&mut c)
+        .find(|d| d.kind() == "parameter_declaration");
+    let name = decl
+        .and_then(|d| d.child_by_field_name("name"))
+        .map(|n| text(n, src))
+        .filter(|n| *n != "_");
+    Some(name.unwrap_or("").to_string())
 }
 
 /// `async def`, `async function`, `async fn`: a call returns before the body runs.
@@ -159,7 +185,10 @@ fn named_function<'t>(
         (Grammar::Rust, "function_item") | (Grammar::Python, "function_definition") => {
             Some((field(n, "name")?, n, field(n, "body")?))
         }
-        (Grammar::C, _) | (Grammar::Rust, _) | (Grammar::Python, _) => None,
+        (Grammar::Go, "function_declaration" | "method_declaration") => {
+            Some((field(n, "name")?, n, field(n, "body")?))
+        }
+        (Grammar::C, _) | (Grammar::Rust, _) | (Grammar::Python, _) | (Grammar::Go, _) => None,
         (_, "function_declaration" | "generator_function_declaration" | "method_definition") => {
             Some((field(n, "name")?, n, field(n, "body")?))
         }
@@ -218,6 +247,47 @@ mod tests {
             names(Grammar::Rust, rs),
             vec![("a".into(), 3), ("b".into(), 6), ("d".into(), 8)]
         );
+    }
+
+    #[test]
+    fn go_functions_and_methods_are_found_on_their_name_line() {
+        let go = "package p\n\n// F does.\nfunc F() {\n\tg := func() {}\n\tg()\n}\n\nfunc (s *S) M(\n\ta int,\n) {\n}\n\nfunc decl() int\n";
+        // The closure is anonymous, and a declaration with no body gets no facts.
+        assert_eq!(
+            names(Grammar::Go, go),
+            vec![("F".into(), 4), ("M".into(), 9)]
+        );
+    }
+
+    /// In Go a bare call to `Walk` from the method `T.Walk` is the package
+    /// function, never a recursive call; the method calls itself as `t.Walk()`.
+    #[test]
+    fn go_methods_recurse_through_their_receiver_and_functions_by_name() {
+        let go = "package p\n\nfunc (t *T) Walk() {\n\tWalk(t)\n}\n\nfunc (t *T) Visit() {\n\tt.Visit()\n\tother.Visit()\n}\n\nfunc (*T) Anon() {\n\tAnon()\n}\n\nfunc Rec(n int) int {\n\treturn Rec(n - 1)\n}\n";
+        let facts = scan_file("x.go", go.as_bytes(), Grammar::Go).0;
+        let selfs: Vec<(&str, usize)> = facts
+            .iter()
+            .map(|f| (f.name.as_str(), f.tier_a.self_calls))
+            .collect();
+        assert_eq!(
+            selfs,
+            vec![("Walk", 0), ("Visit", 1), ("Anon", 0), ("Rec", 1)]
+        );
+        // Recursion adds one to the cognitive cost.
+        assert_eq!(facts[3].tier_a.cognitive, 1);
+        assert_eq!(facts[0].tier_a.cognitive, 0);
+    }
+
+    /// The scan reads the file on its own path: Go 1.26's `new(value)` must not
+    /// cost it the loop that follows (measured: a test function lost its `for`).
+    #[test]
+    fn go_new_with_a_value_does_not_cost_the_function_its_loops() {
+        let src = "package p\n\nfunc TestA(t *T) {\n\ttests := []S{\n\t\t{a: new(\"/app\")},\n\t\t{a: new(\"/\")},\n\t\t{a: new(1)},\n\t}\n\tfor _, tt := range tests {\n\t\tt.Run(tt.name, func(t *T) {\n\t\t\t_ = tt\n\t\t})\n\t}\n}\n\nfunc After() {}\n";
+        let (facts, errors) = scan_file("x.go", src.as_bytes(), Grammar::Go);
+        assert_eq!(errors, 0, "the renamed read is clean");
+        let a = &facts.iter().find(|f| f.name == "TestA").unwrap().tier_a;
+        assert_eq!((a.cyclomatic, a.loop_count), (2, 1));
+        assert!(facts.iter().any(|f| f.name == "After"));
     }
 
     #[test]

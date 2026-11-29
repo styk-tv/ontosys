@@ -72,6 +72,7 @@ fn create_config(ontosys_path: &Path, git_root: &Path) -> anyhow::Result<()> {
         "python".to_string(),
         "typescript".to_string(),
         "javascript".to_string(),
+        "go".to_string(),
     ];
     if has_c_sources(git_root) {
         languages.push("c".to_string());

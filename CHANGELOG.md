@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10 — Go
+
+- **Go** (`.go`) is read with tree-sitter: package clause, imports, functions,
+  methods (grouped per file and receiver type), structs with fields, embedded
+  fields and tags, interfaces and embedded interfaces, defined types and
+  aliases, constants and variables, generics — each with its real span. New
+  predicate `code:isEmbedded` (on a `Field`); struct tags are `code:hasAttribute`
+  on the field. Existing graphs are unchanged: a build of C, Rust, Python,
+  TypeScript or JavaScript sources is byte-identical to 0.9's.
+- **Go complexity**: a Go profile for the engine (cyclomatic, cognitive,
+  loops with their header parts, calls, exits, closures), loop bounds for
+  `for` and `range` forms, calls resolved by unique name into fan-in, fan-out
+  and call cycles. A method recurses through its receiver, not by bare name.
+- A `vendor/` directory holding `modules.txt` is skipped.
+- tree-sitter-go 0.25 does not know Go 1.26's `new(value)`; such a file is
+  read a second time with the call renamed (see Known Limitations).
+- Loop classification and the cognitive-nesting rule take new, optional
+  per-grammar hooks; the other grammars' results are unchanged.
+- `ontosys init` lists `go` among the default languages. An existing
+  `config.json` keeps the languages it names: add `"go"` to read Go.
+
 ## 0.9 — generic, with function complexity
 
 - **No project-specific code.** The PostgreSQL grounding layer is removed

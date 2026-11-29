@@ -102,6 +102,18 @@ pub trait Profile: Sync {
     fn defers(&self, _n: Node) -> bool {
         false
     }
+    /// Whether the child in `field` of a nesting construct is nested inside it.
+    /// A header (Go's `if` initializer and condition, a `for` range, a `switch`
+    /// tag) is read at the statement's own level; only its body nests.
+    fn nests_child(&self, _parent: Node, _field: Option<&str>) -> bool {
+        true
+    }
+    /// The children of `n` with the field each one plays, when the grammar
+    /// nests them deeper than the walk should see: Go's `for` header keeps its
+    /// initializer, condition and post statement inside a `for_clause`.
+    fn children<'t>(&self, _n: Node<'t>) -> Option<Vec<(Node<'t>, Option<&'t str>)>> {
+        None
+    }
     /// Macro arguments the grammar keeps as opaque tokens, re-read as code:
     /// `(start byte of the tokens, wrapped source, offset of the tokens in it)`.
     fn reparse_macro(&self, _n: Node, _src: &[u8]) -> Option<(usize, String, usize)> {
@@ -226,7 +238,20 @@ struct Frame<'t> {
 
 /// Analyse one function body. `name` identifies self-calls.
 pub fn analyze(body: Node, src: &[u8], name: &str, profile: &dyn Profile) -> TierA {
-    analyze_at(body, src, name, profile, 0)
+    analyze_at(body, src, name, None, profile, 0)
+}
+
+/// As [`analyze`], for a method whose receiver variable is named `receiver`
+/// (Go). A bare call to the method's name is then some other function, and
+/// the method calls itself as `receiver.name()`.
+pub fn analyze_method(
+    body: Node,
+    src: &[u8],
+    name: &str,
+    receiver: &str,
+    profile: &dyn Profile,
+) -> TierA {
+    analyze_at(body, src, name, Some(receiver), profile, 0)
 }
 
 /// Re-read macro arguments at most this deep.
@@ -236,6 +261,7 @@ fn analyze_at(
     body: Node,
     src: &[u8],
     name: &str,
+    receiver_name: Option<&str>,
     profile: &dyn Profile,
     reparse_depth: u32,
 ) -> TierA {
@@ -360,9 +386,14 @@ fn analyze_at(
 
         if let Some((kind, callee, receiver, args)) = profile.call(n, src) {
             let is_self = callee == name
-                && (kind == CallKind::Direct
-                    || (kind == CallKind::Method
-                        && matches!(receiver.as_deref(), Some("self" | "this" | "Self"))));
+                && match receiver_name {
+                    Some(own) => kind == CallKind::Method && receiver.as_deref() == Some(own),
+                    None => {
+                        kind == CallKind::Direct
+                            || (kind == CallKind::Method
+                                && matches!(receiver.as_deref(), Some("self" | "this" | "Self")))
+                    }
+                };
             if is_self && f.anon == 0 {
                 a.self_calls += 1;
             }
@@ -392,9 +423,16 @@ fn analyze_at(
                 in_anonymous: f.anon_start,
             });
             if kind == CallKind::Macro {
-                if let Some(extra) =
-                    reparse_macro_calls(n, src, name, profile, &f, conditional, reparse_depth)
-                {
+                if let Some(extra) = reparse_macro_calls(
+                    n,
+                    src,
+                    name,
+                    receiver_name,
+                    profile,
+                    &f,
+                    conditional,
+                    reparse_depth,
+                ) {
                     a.calls.extend(extra);
                 }
             }
@@ -426,7 +464,9 @@ fn analyze_at(
         // its body and filters run inside them.
         let mut comprehension: Option<Vec<(Vec<u32>, bool)>> = None;
         if profile.comprehension(n) {
-            let kids = children_with_fields(n);
+            let kids = profile
+                .children(n)
+                .unwrap_or_else(|| children_with_fields(n));
             let mut path = f.loop_path.clone();
             let mut clauses_before: Vec<Vec<u32>> = Vec::new();
             for (child, _) in &kids {
@@ -481,10 +521,14 @@ fn analyze_at(
         };
         let is_switch = profile.is_switch(n);
 
-        let kids = children_with_fields(n);
+        let kids = profile
+            .children(n)
+            .unwrap_or_else(|| children_with_fields(n));
         for (k, (child, field)) in kids.into_iter().enumerate().rev() {
             let alternative = field == Some("alternative");
+            let header = !profile.nests_child(n, field);
             let (nesting, depth) = match cog {
+                Cog::Nesting | Cog::ElseIf | Cog::Flat if header => (f.nesting, f.depth),
                 Cog::Nesting | Cog::ElseIf if alternative => (f.nesting, f.depth),
                 Cog::Nesting | Cog::ElseIf | Cog::Flat => (f.nesting + 1, f.depth + 1),
                 Cog::NestsOnly => (f.nesting + 1, f.depth),
@@ -558,6 +602,7 @@ fn reparse_macro_calls(
     n: Node,
     src: &[u8],
     name: &str,
+    receiver_name: Option<&str>,
     profile: &dyn Profile,
     f: &Frame,
     conditional: bool,
@@ -621,7 +666,14 @@ fn reparse_macro_calls(
         .root_node()
         .named_child(0)?
         .child_by_field_name("body")?;
-    let inner = analyze_at(body, wrapped.as_bytes(), name, profile, depth + 1);
+    let inner = analyze_at(
+        body,
+        wrapped.as_bytes(),
+        name,
+        receiver_name,
+        profile,
+        depth + 1,
+    );
     if !inner.loops.is_empty() {
         return opaque();
     }

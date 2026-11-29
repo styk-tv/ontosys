@@ -185,6 +185,7 @@ fn family(g: Grammar) -> u8 {
         Grammar::Rust => 1,
         Grammar::Python => 2,
         Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => 3,
+        Grammar::Go => 4,
     }
 }
 

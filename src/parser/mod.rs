@@ -1,11 +1,12 @@
 //! # AST Parser Module
 //!
-//! Multi-language parser supporting Rust, Python, TypeScript, and JavaScript.
+//! Multi-language parser supporting Rust, Python, TypeScript, JavaScript, and Go.
 //! Extracts semantic information for knowledge graph construction.
 
 mod rust_parser;
 mod python_parser;
 mod typescript_parser;
+mod go_parser;
 mod ast_node;
 mod visitor;
 pub mod comment_extractor;
@@ -14,6 +15,7 @@ pub mod markdown_parser;
 pub use rust_parser::*;
 pub use python_parser::*;
 pub use typescript_parser::*;
+pub use go_parser::*;
 pub use ast_node::*;
 pub use visitor::*;
 
@@ -25,6 +27,7 @@ pub struct MultiLanguageParser {
     rust: RustParser,
     python: PythonParser,
     typescript: TypeScriptParser,
+    go: GoParser,
 }
 
 impl MultiLanguageParser {
@@ -33,6 +36,7 @@ impl MultiLanguageParser {
             rust: RustParser::new()?,
             python: PythonParser::new()?,
             typescript: TypeScriptParser::new()?,
+            go: GoParser::new()?,
         })
     }
 
@@ -47,13 +51,14 @@ impl MultiLanguageParser {
             "py" => self.python.parse_file(path, source),
             "ts" | "tsx" => self.typescript.parse_file(path, source),
             "js" | "jsx" | "mjs" | "cjs" => self.typescript.parse_file(path, source),
+            "go" => self.go.parse_file(path, source),
             _ => Err(PipelineError::ParseError(format!("Unsupported file extension: {}", ext))),
         }
     }
 
     /// Get supported extensions
     pub fn supported_extensions() -> &'static [&'static str] {
-        &["rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs"]
+        &["rs", "py", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go"]
     }
 }
 
@@ -84,5 +89,15 @@ mod tests {
         let js_source = "export function main() {}";
         let nodes = parser.parse_file(Path::new("test.js"), js_source).unwrap();
         assert!(!nodes.is_empty());
+
+        // Go
+        let go_source = "package main\n\nfunc main() {}\n";
+        let nodes = parser.parse_file(Path::new("test.go"), go_source).unwrap();
+        assert!(!nodes.is_empty());
+    }
+
+    #[test]
+    fn go_is_a_supported_extension() {
+        assert!(MultiLanguageParser::supported_extensions().contains(&"go"));
     }
 }

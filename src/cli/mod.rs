@@ -100,6 +100,7 @@ pub enum Language {
     TypeScript,
     JavaScript,
     C,
+    Go,
 }
 
 impl Language {
@@ -110,6 +111,7 @@ impl Language {
             "ts" | "tsx" => Some(Language::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Language::JavaScript),
             "c" | "h" => Some(Language::C),
+            "go" => Some(Language::Go),
             _ => None,
         }
     }
@@ -121,6 +123,7 @@ impl Language {
             Language::TypeScript => "TypeScript",
             Language::JavaScript => "JavaScript",
             Language::C => "C",
+            Language::Go => "Go",
         }
     }
 
@@ -131,11 +134,12 @@ impl Language {
             Language::TypeScript => &["ts", "tsx"],
             Language::JavaScript => &["js", "jsx", "mjs", "cjs"],
             Language::C => &["c", "h"],
+            Language::Go => &["go"],
         }
     }
 
     pub fn all() -> &'static [Language] {
-        &[Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C]
+        &[Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C, Language::Go]
     }
 }
 
@@ -149,7 +153,23 @@ impl std::str::FromStr for Language {
             "typescript" | "ts" => Ok(Language::TypeScript),
             "javascript" | "js" => Ok(Language::JavaScript),
             "c" => Ok(Language::C),
+            "go" | "golang" => Ok(Language::Go),
             _ => Err(format!("Unknown language: {}", s)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_is_a_language_by_extension_and_by_name() {
+        assert_eq!(Language::from_extension("go"), Some(Language::Go));
+        assert_eq!("go".parse::<Language>(), Ok(Language::Go));
+        assert_eq!("golang".parse::<Language>(), Ok(Language::Go));
+        assert_eq!(Language::Go.name(), "Go");
+        assert_eq!(Language::Go.extensions(), &["go"]);
+        assert!(Language::all().contains(&Language::Go));
     }
 }

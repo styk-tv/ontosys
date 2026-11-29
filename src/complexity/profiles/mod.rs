@@ -2,6 +2,7 @@
 //! calls and exits. The engine itself knows no grammar.
 
 pub mod c;
+pub mod go;
 pub mod js;
 pub mod python;
 pub mod rust;
@@ -55,6 +56,7 @@ mod tests {
         "function_declaration",
         "generator_function_declaration",
         "method_definition",
+        "method_declaration",
     ];
 
     fn name_of<'a>(n: Node, src: &'a str) -> Option<&'a str> {
@@ -109,6 +111,7 @@ mod tests {
             Grammar::JavaScript,
             Grammar::TypeScript,
             Grammar::Tsx,
+            Grammar::Go,
         ] {
             let mut p = Parser::new();
             p.set_language(&g.language().unwrap_or_else(|| panic!("{g:?} not linked")))
@@ -139,6 +142,275 @@ mod tests {
             (7, 6, 2, 1)
         );
         assert!(a.calls.iter().any(|c| c.callee == "parse"));
+    }
+
+    const CLASSIFY_GO: &str = "package p
+
+func classify(v []int) (int, error) {
+	n := 0
+	for _, x := range v {
+		switch x {
+		case 0:
+			n++
+		case 1, 2:
+			n += 2
+		default:
+		}
+	}
+	y, err := parse()
+	if err != nil {
+		return 0, err
+	}
+	if n > 3 && y {
+		return n, nil
+	}
+	return 0, nil
+}
+";
+
+    /// The same shape as `classify_rust`: the same numbers.
+    #[test]
+    fn classify_go() {
+        let a = tier_a(Grammar::Go, CLASSIFY_GO, "classify");
+        assert_eq!(
+            (a.cyclomatic, a.cognitive, a.max_nesting, a.loop_count),
+            (7, 6, 2, 1)
+        );
+    }
+
+    #[test]
+    fn go_switch_select_and_logical_operators_are_decisions() {
+        let src = "package p
+
+func f(a, b bool, v any, c chan int) int {
+	switch {
+	case a && b:
+		return 1
+	case a || b:
+		return 2
+	default:
+	}
+	switch v.(type) {
+	case int:
+	case string:
+	}
+	select {
+	case <-c:
+	case c <- 1:
+	default:
+	}
+	return 0
+}
+";
+        // 2 cases + && + || + 2 type cases + 2 communication cases; `default` adds none.
+        assert_eq!(tier_a(Grammar::Go, src, "f").cyclomatic, 1 + 8);
+    }
+
+    #[test]
+    fn go_calls_are_direct_method_or_qualified_and_conversions_are_not_calls() {
+        let a = tier_a(
+            Grammar::Go,
+            "package p
+
+func f(s *S, xs []int) {
+	helper(1)
+	s.Run(xs)
+	strings.ToUpper(\"a\")
+	fn := func() { inner() }
+	fn()
+	defer cleanup()
+	go worker()
+	f(s, xs)
+	n := int64(len(xs))
+	_ = []byte(\"x\")
+	_ = n
+}
+",
+            "f",
+        );
+        let got: Vec<(&str, CallKind, Option<&str>)> = a
+            .calls
+            .iter()
+            .map(|c| (c.callee.as_str(), c.kind, c.receiver.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("helper", CallKind::Direct, None),
+                ("Run", CallKind::Method, Some("s")),
+                ("ToUpper", CallKind::Method, Some("strings")),
+                ("inner", CallKind::Direct, None),
+                ("fn", CallKind::Direct, None),
+                ("cleanup", CallKind::Direct, None),
+                ("worker", CallKind::Direct, None),
+                ("f", CallKind::Direct, None),
+                ("len", CallKind::Direct, None),
+            ]
+        );
+        assert_eq!(a.self_calls, 1);
+        assert!(
+            a.calls[3].in_anonymous.is_some() && a.calls[3].conditional,
+            "inner runs only if fn is called"
+        );
+        assert!(a.calls[0].in_anonymous.is_none());
+    }
+
+    #[test]
+    fn go_generic_calls_name_the_function_not_its_type_arguments() {
+        let a = tier_a(
+            Grammar::Go,
+            "package p\n\nfunc f() {\n\tMap[int, string](xs, conv)\n\tKeys(m)\n\tpkg.Fn[int](x)\n}\n",
+            "f",
+        );
+        let got: Vec<(&str, CallKind, Option<&str>)> = a
+            .calls
+            .iter()
+            .map(|c| (c.callee.as_str(), c.kind, c.receiver.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("Map", CallKind::Direct, None),
+                ("Keys", CallKind::Direct, None),
+                // `T[int](x)` is a call or a conversion to a generic type, and
+                // the syntax does not say which: an indirect call, not nothing.
+                ("pkg.Fn[int]", CallKind::Indirect, None),
+            ]
+        );
+    }
+
+    /// A `for` header is evaluated in pieces: the range expression and the init
+    /// statement once, the condition and the post statement every iteration.
+    #[test]
+    fn go_loop_headers_run_each_part_the_right_number_of_times() {
+        let a = tier_a(
+            Grammar::Go,
+            "package p
+
+func g(db *DB) {
+	for _, row := range db.Rows() {
+		use(row)
+	}
+	for i := first(); i < limit(); i = next(i) {
+		step(i)
+	}
+	for ready() {
+		tick()
+	}
+	for {
+		spin()
+	}
+}
+",
+            "g",
+        );
+        assert_eq!(a.loop_count, 4);
+        let site = |n: &str| a.calls.iter().find(|c| c.callee == n).unwrap();
+        let depth = |n: &str| site(n).loop_path.len();
+        assert_eq!((depth("Rows"), depth("first")), (0, 0), "evaluated once");
+        assert_eq!(
+            (depth("use"), depth("step"), depth("tick"), depth("spin")),
+            (1, 1, 1, 1)
+        );
+        // The condition and the post statement run on every iteration, and the
+        // condition is marked as the loop's own.
+        assert_eq!(depth("limit"), 1);
+        assert_eq!(depth("next"), 1);
+        assert!(site("limit").in_condition_of.is_some());
+        assert!(site("ready").in_condition_of.is_some());
+        assert!(site("step").in_condition_of.is_none());
+    }
+
+    #[test]
+    fn go_continue_break_return_and_panic_cut_lower_bounds() {
+        let r = tier_a(
+            Grammar::Go,
+            "package p\n\nfunc f(xs []int) {\n\tfor _, x := range xs {\n\t\tif x > 0 {\n\t\t\tcontinue\n\t\t}\n\t\tg()\n\t}\n}\n",
+            "f",
+        );
+        assert!(
+            r.calls
+                .iter()
+                .find(|c| c.callee == "g")
+                .unwrap()
+                .conditional
+        );
+        let b = tier_a(
+            Grammar::Go,
+            "package p\n\nfunc f(xs []int) {\n\tfor _, x := range xs {\n\t\tif x < 0 {\n\t\t\tbreak\n\t\t}\n\t\tg()\n\t}\n}\n",
+            "f",
+        );
+        assert!(b.loops[0].early_exit);
+        let p = tier_a(
+            Grammar::Go,
+            "package p\n\nfunc f(ok bool) {\n\tif !ok {\n\t\tpanic(\"no\")\n\t}\n\tg()\n}\n",
+            "f",
+        );
+        assert!(
+            p.calls
+                .iter()
+                .find(|c| c.callee == "g")
+                .unwrap()
+                .conditional,
+            "g runs only when the panic did not"
+        );
+    }
+
+    /// A header (an `if` initializer, a `for` range, a `switch` tag) is read at
+    /// the statement's own nesting: only its body nests. The expected values are
+    /// the ones the independent tool `gocognit` gives for the same source.
+    #[test]
+    fn go_closures_in_a_header_nest_like_the_statement_that_holds_them() {
+        let src = "package p
+
+func f1(run func(func() error) error) error {
+	if err := run(func() error {
+		if cond() {
+			return nil
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nil
+}
+
+func f2(xs []int, run func(func()) []int) {
+	for _, x := range run(func() {
+		if cond() {
+			return
+		}
+	}) {
+		_ = x
+	}
+}
+
+func f3(run func(func() int) int) {
+	switch run(func() int {
+		if cond() {
+			return 1
+		}
+		return 0
+	}) {
+	case 1:
+	}
+}
+";
+        for name in ["f1", "f2", "f3"] {
+            assert_eq!(tier_a(Grammar::Go, src, name).cognitive, 3, "{name}");
+        }
+    }
+
+    #[test]
+    fn go_labelled_break_and_goto_are_flat_cognitive_costs() {
+        let a = tier_a(
+            Grammar::Go,
+            "package p\n\nfunc f(xs [][]int) {\nouter:\n\tfor _, r := range xs {\n\t\tfor _, x := range r {\n\t\t\tif x == 0 {\n\t\t\t\tbreak outer\n\t\t\t}\n\t\t}\n\t}\n}\n",
+            "f",
+        );
+        // for (1) + for (1+1) + if (1+2) + labelled break (1)
+        assert_eq!(a.cognitive, 7);
+        assert_eq!(a.max_loop_nesting, 2);
     }
 
     #[test]

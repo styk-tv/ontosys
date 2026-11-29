@@ -623,12 +623,18 @@ fn walk_sources(root: &Path, keep: impl Fn(&str) -> bool) -> Vec<std::path::Path
         .collect()
 }
 
+/// The directory `go mod vendor` writes: named `vendor` and holding
+/// `modules.txt`. Any other directory called `vendor` is the project's own.
+fn is_go_vendor_dir(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "vendor") && path.join("modules.txt").is_file()
+}
+
 /// Every file inside the repository boundary (see `walk_sources`), sorted.
 fn walk_files(root: &Path) -> Vec<std::path::PathBuf> {
     const SKIP_DIRS: &[&str] = &["node_modules", "target", "__pycache__", "venv", ".venv", "dist", "build", ".git", ".ontosys"];
     let mut files: Vec<std::path::PathBuf> = ignore::WalkBuilder::new(root)
         .hidden(false)
-        .filter_entry(|e| !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()))
+        .filter_entry(|e| !SKIP_DIRS.contains(&e.file_name().to_string_lossy().as_ref()) && !is_go_vendor_dir(e.path()))
         .build()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().map_or(false, |t| t.is_file()))
@@ -1032,6 +1038,40 @@ mod tests {
         };
         assert_eq!(rel(discover_files(root, &[Language::Python], &[]).unwrap()), vec![".github/scripts/ci.py", "src/app.py"]);
         assert_eq!(rel(discover_markdown_files(root).unwrap()), vec!["README.md"]);
+    }
+
+    /// A Go module's vendored dependencies are not the project: the directory
+    /// `go mod vendor` writes is marked by `modules.txt`. A directory that is
+    /// only named `vendor` (any other language's) is the project's own code.
+    #[test]
+    fn a_go_vendor_directory_is_skipped_and_any_other_vendor_directory_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for (f, body) in [
+            ("main.go", "package main\n"),
+            ("vendor/modules.txt", "# github.com/x/y v1.0.0\n"),
+            ("vendor/github.com/x/y/y.go", "package y\n"),
+            ("sub/vendor/modules.txt", "# a b\n"),
+            ("sub/vendor/a/a.go", "package a\n"),
+            ("sub/own.go", "package sub\n"),
+            ("third_party/vendor/own.go", "package own\n"),
+            ("legacy/vendor/lib.py", "x = 1\n"),
+        ] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        let mut got: Vec<String> = discover_files(root, &[Language::Go, Language::Python], &[])
+            .unwrap()
+            .iter()
+            .map(|p| p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["legacy/vendor/lib.py", "main.go", "sub/own.go", "third_party/vendor/own.go"]
+        );
     }
 
     #[test]
