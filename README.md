@@ -141,9 +141,11 @@ their types, visibility and docs. A macro invoked where an item stands
 given to a macro call (`rgtest!(name, |dir| { const X: u8 = 1; })`) and what a
 `macro_rules!` template declares without naming it by a fragment are read as code
 when their tokens parse; `fn $name()` declares nothing. Measured against `syn` on
-five repositories (22,000 declarations in the largest, macros opened by `syn` too):
-every declaration, span, field, variant and macro agrees, and every function the
-complexity scan finds has its declaration.
+five repositories (22,000 declarations in the largest, item macros opened by `syn`
+too): every declaration `syn` sees is declared with its span, field, variant and
+macro; what `syn` cannot open (a closure given to a macro call, a template) is
+declared besides. Every function the complexity scan finds has its declaration,
+functions in macros included.
 
 TypeScript and JavaScript follow TypeScript's own parser. A declaration starts
 on the line of its name and ends where its tree ends (a function a variable
@@ -264,6 +266,47 @@ read inside the repository only) on four repositories: of 5,731 edges `jedi`
 could judge, every one is the definition `jedi` names (precision 1.0000 on each
 repository); 71% to 93% of the definitions `jedi` finds in the repository are
 edges, and nearly every other one is a candidate.
+
+### Rust calls
+
+A Rust call is an edge of the graph (`code:calls`), by the same rule: what the
+source says it names and nothing it does not. The source settles
+
+- a name the function declares inside it (a nested `fn`) or its module defines,
+  or a `use` brings: the module tree as `mod` declares it (`x.rs`, `x/mod.rs`,
+  inline modules, `#[path]`, a crate root's modules beside it), `crate::`,
+  `self::`, `super::`, a crate of the workspace by its `Cargo.toml` name, globs
+  and re-exports followed, a `use` in the function's own body first;
+- `Type::f()` and `Self::f()` (an associated function, found the way Rust finds
+  it: the type's own impl blocks first, then its trait impls, then a trait's
+  default method), and `x.m()` where the type of `x` is written: `self` (its impl's
+  type, or the type `self: Pin<&mut Self>` writes), a parameter or `let`
+  annotation, a struct literal, a field's declared type, the return type of a
+  function or method (`-> Self`, `Option`/`Result` through `?`, `unwrap`,
+  `expect`), `Box`, `Rc` and `Arc` through to what they hold. A `let` binds
+  from the end of its statement (`let m = m();` calls the function) to the end of
+  its block; a name bound twice at one place to different types has none.
+
+A name the function binds itself is a value: calling it is a call through a
+value. An `async fn` gives a future until `.await`. An explicit deref (`(*x).m()`)
+is not followed. A method of a generic parameter, `impl Trait` or `dyn Trait`
+lists the methods of that name the repository's impls of the trait give (and its
+default) as candidates and links to none, even to one; so does a repository trait
+implemented for a type outside the repository (the type's own methods come first
+and the source does not show them). A name declared and imported in one module
+(two `cfg` alternatives) is ambiguous. Code inside a macro is read where it reads
+as code: an item macro's items, a closure given to a macro call, the calls in a
+macro's arguments (a call there to the function itself is a candidate: a macro may
+rewrite what it is given). A crate outside the repository, `std` and the prelude
+are external (`Vec::push`, `std::mem::swap`, `println!`).
+
+Measured against `rust-analyzer` (its SCIP index: every call site's name resolved
+to its definition) on five repositories, 19,218 edges it could judge: every edge
+is the definition `rust-analyzer` names, except one in a file `rust-analyzer`
+reads as cfg-disabled on the host where the edge follows the file's own `use`.
+Between 73% (tokio, whose code is mostly in `cfg_*!` macros) and 96% of the
+definitions `rust-analyzer` finds in the repository are edges; nearly every
+other one is a candidate.
 
 ### JavaScript and TypeScript calls
 
@@ -506,8 +549,8 @@ redacted), the `#123` references it names, and how many of the lines are its.
 Nobody is named: no author, committer or address is read. A declaration whose end
 the parser does not know gives the commit of its first line only.
 
-Call edges are stated for C, Go, Python, JavaScript and TypeScript; for Rust the report says so
-and lists no callers. The result is deterministic: two builds give the same
+Call edges are stated for every language ontosys reads; a build without them (an
+older graph) says so and lists no callers. The result is deterministic: two builds give the same
 bytes. A caller in a test file is listed like any other, with its file.
 
 ## Claims
@@ -616,11 +659,10 @@ reachability outside the store.
     (`strcat`, `strncat`); string `+=` in a loop is a finding, not a bound.
   - *Iterators.* A `for` over an iterator is linear in its size, which may be
     infinite (`itertools.count()`); `next()` is O(1).
-  - *Name resolution.* Rust calls resolve by a unique name within the
-    language, so a same-named function elsewhere may be bound; C picks the
-    nearest directory (see above). Go, Python, JavaScript and TypeScript resolve
-    by their own scoping rules and what the source writes (see *Go*, *Python
-    calls* and *JavaScript and TypeScript calls*). A name
+  - *Name resolution.* C picks the nearest directory (see above). Go, Rust,
+    Python, JavaScript and TypeScript resolve by their own scoping rules and what
+    the source writes (see *Go*, *Rust calls*, *Python calls* and *JavaScript and
+    TypeScript calls*). A name
     defined by a function the scan could not attach is uncosted.
   - *Python.* A method on a value whose type the source does not state (a loop
     variable, an untyped parameter, the result of an unannotated function) is
@@ -629,6 +671,11 @@ reachability outside the store.
     that replace a function, and `from x import *` of a module outside the
     repository are not followed. A call to a function a decorator wraps is a call
     to the function as written.
+  - *Rust.* Calls resolve from what the source writes (see *Rust calls*). Not
+    followed: `Deref` of the repository's own types, the payload type of an enum
+    variant a `match` binds, closures' and iterator adapters' item types,
+    `impl Trait` returns, macro expansion (a macro's tokens are read as written),
+    and `cfg`: two definitions one `cfg` chooses between are ambiguous.
   - *JavaScript and TypeScript.* Calls resolve from what the source writes and
     nothing it does not (see *JavaScript and TypeScript calls*). A method on a
     value whose type the source does not state (an untyped parameter, a callback

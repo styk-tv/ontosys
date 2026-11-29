@@ -120,6 +120,8 @@ pub struct FunctionFacts {
     pub py: Option<super::py_scan::PyFnInfo>,
     /// JavaScript and TypeScript: where the function stands and what it binds.
     pub js: Option<super::js_scan::JsFnInfo>,
+    /// Rust: where the function stands, what it binds and the calls it writes.
+    pub rs: Option<super::rs_scan::RsFnInfo>,
 }
 
 /// Facts for every named function with a body, in document order, and the
@@ -142,11 +144,13 @@ pub struct ScanOut {
     pub py_scope: Option<std::sync::Arc<super::py_scan::PyScope>>,
     /// JavaScript and TypeScript: the file's imports, exports and classes.
     pub js_scope: Option<std::sync::Arc<super::js_scan::JsScope>>,
+    /// Rust: the file's modules, uses, types and impl blocks.
+    pub rs_scope: Option<std::sync::Arc<super::rs_scan::RsScope>>,
 }
 
 /// As [`scan_file`], with the file's scope.
 pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut {
-    let none = |errors| ScanOut { facts: Vec::new(), errors, scope: None, py_scope: None, js_scope: None };
+    let none = |errors| ScanOut { facts: Vec::new(), errors, scope: None, py_scope: None, js_scope: None, rs_scope: None };
     let (Some(lang), Some(profile)) = (grammar.language(), grammar.profile()) else {
         return none(0);
     };
@@ -172,47 +176,96 @@ pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut
         .then(|| std::sync::Arc::new(go_scope(root, bytes)));
     let py_scope = (grammar == Grammar::Python)
         .then(|| std::sync::Arc::new(super::py_scan::py_scope(root, bytes)));
+    // Rust: code a macro holds is read too (the parser declares its items), and
+    // its items join the file's scope before any function's view of it is taken.
+    let snippets: Vec<(crate::parser::rust_parser::MacroSnippet, tree_sitter::Tree)> = if grammar == Grammar::Rust {
+        std::str::from_utf8(bytes)
+            .map(crate::parser::rust_parser::macro_snippets)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|sn| crate::parser::rust_parser::parse_tree(&sn.text).map(|t| (sn, t)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let rs_scope = (grammar == Grammar::Rust).then(|| {
+        let mut sc = super::rs_scan::rs_scope(root, bytes);
+        for (sn, t) in &snippets {
+            super::rs_scan::add_snippet_items(&mut sc, t.root_node(), sn);
+        }
+        std::sync::Arc::new(sc)
+    });
     let js_scope = matches!(grammar, Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx)
         .then(|| std::sync::Arc::new(super::js_scan::js_scope(root, bytes)));
-    let mut out = Vec::new();
-    let mut stack = vec![(root, false)];
-    while let Some((n, inside_fn)) = stack.pop() {
-        if let Some((name_node, def, body)) = named_function(n, grammar, inside_fn) {
-            let name = text(name_node, bytes).to_string();
-            let mut tier_a = match go_receiver(def, bytes) {
-                Some(receiver) => analyze_method(body, bytes, &name, &receiver, profile),
-                None => analyze(body, bytes, &name, profile),
-            };
-            tier_a.memoized = super::engine::detect_memo(def, body, bytes, &name, &tier_a, profile);
-            tier_a.deferred |= is_async(def);
-            let stub = is_stub(def, body, bytes, profile);
-            out.push(FunctionFacts {
-                loops: super::loops::classify_all(body, bytes, grammar, &tier_a.loops),
-                evidence: super::findings::evidence(body, bytes, grammar, &tier_a.loops),
-                tier_a,
-                definition_sha256: Some(definition_sha256(def, bytes, profile)),
-                name_line: name_node.start_position().row + 1,
-                file: rel_path.to_string(),
-                name,
-                grammar,
-                stub,
-                scope: go_scope.clone(),
-                owner: go_owner(def, bytes),
-                locals: if grammar == Grammar::Go { go_locals(def, bytes) } else { Vec::new() },
-                results: if grammar == Grammar::Go { go_results(def, bytes) } else { Vec::new() },
-                py: py_scope.as_ref().map(|sc| super::py_scan::py_fn_info(def, bytes, sc)),
-                js: js_scope.as_ref().map(|sc| super::js_scan::js_fn_info(def, bytes, sc, name_node)),
-            });
+    let collect = |root: Node, bytes: &[u8], snippet: Option<&crate::parser::rust_parser::MacroSnippet>| -> Vec<FunctionFacts> {
+        let mut out = Vec::new();
+        let mut stack = vec![(root, false)];
+        while let Some((n, inside_fn)) = stack.pop() {
+            // a template's `fn $name` names nothing (the parser declares none)
+            let found = named_function(n, grammar, inside_fn).filter(|(name, _, _)| !text(*name, bytes).starts_with('$'));
+            if let Some((name_node, def, body)) = found {
+                let name = text(name_node, bytes).to_string();
+                let mut tier_a = match go_receiver(def, bytes) {
+                    Some(receiver) => analyze_method(body, bytes, &name, &receiver, profile),
+                    None => analyze(body, bytes, &name, profile),
+                };
+                tier_a.memoized = super::engine::detect_memo(def, body, bytes, &name, &tier_a, profile);
+                tier_a.deferred |= is_async(def);
+                let stub = is_stub(def, body, bytes, profile);
+                out.push(FunctionFacts {
+                    loops: super::loops::classify_all(body, bytes, grammar, &tier_a.loops),
+                    evidence: super::findings::evidence(body, bytes, grammar, &tier_a.loops),
+                    tier_a,
+                    definition_sha256: Some(definition_sha256(def, bytes, profile)),
+                    name_line: name_node.start_position().row + 1,
+                    file: rel_path.to_string(),
+                    name,
+                    grammar,
+                    stub,
+                    scope: go_scope.clone(),
+                    owner: go_owner(def, bytes),
+                    locals: if grammar == Grammar::Go { go_locals(def, bytes) } else { Vec::new() },
+                    results: if grammar == Grammar::Go { go_results(def, bytes) } else { Vec::new() },
+                    py: py_scope.as_ref().map(|sc| super::py_scan::py_fn_info(def, bytes, sc)),
+                    js: js_scope.as_ref().map(|sc| super::js_scan::js_fn_info(def, bytes, sc, name_node)),
+                    rs: rs_scope.as_ref().map(|sc| super::rs_scan::rs_fn_info_at(def, bytes, sc, snippet)),
+                });
+            }
+            let enters_function =
+                profile.boundary(n) != Boundary::None && !CONTAINERS.contains(&n.kind());
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            for k in kids.into_iter().rev() {
+                stack.push((k, inside_fn || enters_function));
+            }
         }
-        let enters_function =
-            profile.boundary(n) != Boundary::None && !CONTAINERS.contains(&n.kind());
-        let mut c = n.walk();
-        let kids: Vec<Node> = n.children(&mut c).collect();
-        for k in kids.into_iter().rev() {
-            stack.push((k, inside_fn || enters_function));
+        out
+    };
+    let mut out = collect(root, bytes, None);
+    for (sn, t) in &snippets {
+        for mut f in collect(t.root_node(), sn.text.as_bytes(), Some(sn)) {
+            shift_lines(&mut f, sn.row0);
+            out.push(f);
         }
     }
-    ScanOut { facts: out, errors, scope: go_scope, py_scope, js_scope }
+    ScanOut { facts: out, errors, scope: go_scope, py_scope, js_scope, rs_scope }
+}
+
+/// Facts read from code a macro holds name lines of that code: make them the file's.
+fn shift_lines(f: &mut FunctionFacts, rows: usize) {
+    f.name_line += rows;
+    for c in &mut f.tier_a.calls {
+        c.line += rows;
+    }
+    for l in &mut f.tier_a.loops {
+        l.line += rows;
+    }
+    for l in &mut f.loops {
+        l.site.line += rows;
+    }
+    for c in &mut f.evidence.concat_in_loops {
+        c.0 += rows;
+    }
 }
 
 /// The name of a Go method's receiver variable (`""` when it has none or it

@@ -310,7 +310,7 @@ pub async fn run(
     let calls_stated = !an.a.calls.is_empty() || !an.b.calls.is_empty();
     writeln!(r, "{} functions differ; {} others call them (within {hops} calls).\n", seeds.len(), affected.len())?;
     if !calls_stated {
-        writeln!(r, "> Neither build states call edges (only C, Go, Python, JavaScript and TypeScript do), so no caller is listed.\n")?;
+        writeln!(r, "> Neither build states call edges (every language ontosys reads states them), so no caller is listed.\n")?;
     }
     for ((s, h), m) in seeds.iter().zip(&histories).zip(&meanings) {
         let g = graph(s);

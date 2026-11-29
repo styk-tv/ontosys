@@ -22,6 +22,8 @@ pub mod profiles;
 pub mod py_calls;
 pub mod py_scan;
 pub mod rdf;
+pub mod rs_calls;
+pub mod rs_scan;
 pub mod scan;
 pub mod tier_b;
 

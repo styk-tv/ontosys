@@ -78,11 +78,24 @@
   unchanged; what changes is the line reader's mistakes: an impl with generics
   (`impl<T> Foo<T>`) was named `inherent-for-` and is `inherent-for-Foo`. Measured
   against `syn` on five repositories: every declaration, span, field, variant and
-  macro agrees. Kept / fixed / lost on those: 79 declarations the old reader had are
+  macro `syn` sees agrees, and what it cannot open (a closure given to a macro call,
+  a template) is declared besides. Kept / fixed / lost on those: 79 declarations the old reader had are
   gone: 45 are `fn $name()` of a template (no function), 28 are in a comment or a
   string, 3 are in a DSL (`quote!`, `proptest!`), 3 are methods of a type a template
   names by a fragment. New: fields, variants, statics, type aliases, macros,
   associated types, and every declaration in a multi-line construct.
+- **Rust call edges** (`code:calls`, as for Go): a call the source settles (a
+  function of the module or nested in the caller, a name `use` brings through the
+  module tree, globs, re-exports and workspace crates, `Type::f()` and `Self::f()`
+  found the way Rust finds them, and `x.m()` where the source writes the type of
+  `x`: `self`, a parameter, a `let`, a field, a return type, through `?`, `Box`,
+  `Rc`, `Arc`) is an edge; a call on a generic, `impl Trait` or `dyn Trait` lists
+  the impls as candidates and links to none. Code inside macros is read where it
+  reads as code: the complexity scan now gives facts to functions an item macro
+  declares (`cfg_rt! { pub fn spawn() }`), with the file's lines. Measured against
+  rust-analyzer on five repositories: of 19,218 judged edges none is wrong (one
+  disagreement is a file rust-analyzer reads as cfg-disabled); 73% to 96% of
+  rust-analyzer's edges are ours.
 - **Python call edges** (`code:calls`, as for Go): a call the source settles
   (a function of the module, a nested function, an imported name, a class
   constructor through its bases, `self.m()`, `super().m()`, `Class.m()`, and
@@ -113,7 +126,7 @@
 - **`ontosys impact OLD NEW`**: for every function two builds differ in, the
   functions that call it, nearest first (`--hops`, `--max`), each marked when
   the change touched it too, and the functions that may call it through a
-  value of unwritten type. Stated for C, Go, Python, JavaScript and TypeScript, whose graphs state call edges.
+  value of unwritten type. Stated for every language ontosys reads.
   `--history` adds the commits behind each changed function's lines (git
   blame in the old repository: date, subject, body without trailers or
   addresses, `#123` references, line count; no author is read).

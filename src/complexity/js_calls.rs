@@ -1371,7 +1371,7 @@ mod tests {
             }
         }
         let mut m = Model::default();
-        model_add_scanned_all(&mut m, attached, &Set::new(), &GoModules::default(), &PyFiles::default(), &JsFiles { scopes, packages });
+        model_add_scanned_all(&mut m, attached, &Set::new(), &GoModules::default(), &PyFiles::default(), &JsFiles { scopes, packages }, &super::super::rs_calls::RsFiles::default());
         m
     }
 

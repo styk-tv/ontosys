@@ -43,7 +43,7 @@ impl RustParser {
     }
 }
 
-fn parse_tree(source: &str) -> Option<tree_sitter::Tree> {
+pub fn parse_tree(source: &str) -> Option<tree_sitter::Tree> {
     let mut parser = Parser::new();
     parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
     parser.parse(source, None)
@@ -636,11 +636,7 @@ impl<'a> RsFile<'a> {
     }
 
     fn read_group(&mut self, group: Node<'a>) {
-        let whole = self.text(group);
-        if whole.len() < 2 {
-            return;
-        }
-        let inner = &whole[1..whole.len() - 1];
+        let Some(inner) = delimited_inner(self.text(group)) else { return };
         let (row, col) = {
             let p = group.start_position();
             (p.row + self.row0, if p.row == 0 { p.column + self.col0 } else { p.column })
@@ -663,7 +659,7 @@ impl<'a> RsFile<'a> {
 /// from. Two things a macro writes are not in the grammar and are blanked
 /// (every position kept): the empty generic list of `impl<> T {}`, and the
 /// fragments of a `macro_rules!` template (`$name`, `$($t)*`).
-fn parse_code(source: &str) -> Option<(tree_sitter::Tree, String)> {
+pub fn parse_code(source: &str) -> Option<(tree_sitter::Tree, String)> {
     let tree = parse_tree(source)?;
     if !tree.root_node().has_error() {
         return Some((tree, source.to_string()));
@@ -744,6 +740,113 @@ fn blank_fragments(source: &str) -> String {
         }
     }
     String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
+/// The text between a token tree's delimiters, when it has both (a broken file
+/// may leave one open).
+fn delimited_inner(whole: &str) -> Option<&str> {
+    let close = match whole.as_bytes().first()? {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        _ => return None,
+    };
+    (whole.len() >= 2 && whole.as_bytes()[whole.len() - 1] == close).then(|| &whole[1..whole.len() - 1])
+}
+
+/// What stands around code a macro holds, outermost first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainSeg {
+    Mod(String),
+    /// An impl block, by its start byte in the file.
+    Impl(usize),
+    Trait(String),
+    Fn(String),
+}
+
+/// Code a macro holds that reads as code: the same the parser declares items from.
+#[derive(Debug, Clone)]
+pub struct MacroSnippet {
+    /// The code (template fragments blanked, positions kept).
+    pub text: String,
+    /// Where `text` starts in the file: byte, 0-based row, column.
+    pub byte0: usize,
+    pub row0: usize,
+    #[allow(dead_code)]
+    pub col0: usize,
+    pub chain: Vec<ChainSeg>,
+}
+
+/// Every piece of code a macro of `source` holds, nested ones too, read by the
+/// rules the parser reads them by (see [`RsFile::read_group`]).
+pub fn macro_snippets(source: &str) -> Vec<MacroSnippet> {
+    let mut out = Vec::new();
+    if let Some(tree) = parse_tree(source) {
+        snippets_in(tree.root_node(), source.as_bytes(), (0, 0, 0), &mut Vec::new(), &mut out);
+    }
+    out
+}
+
+fn snippets_in(n: Node, src: &[u8], base: (usize, usize, usize), chain: &mut Vec<ChainSeg>, out: &mut Vec<MacroSnippet>) {
+    let text = |x: Node| x.utf8_text(src).unwrap_or("").to_string();
+    let mut c = n.walk();
+    let kids: Vec<Node> = n.named_children(&mut c).collect();
+    for k in kids {
+        match k.kind() {
+            "line_comment" | "block_comment" | "string_literal" | "raw_string_literal" | "attribute_item" => {}
+            "macro_invocation" => {
+                let mut m = k.walk();
+                let tokens = k.children(&mut m).find(|x| x.kind() == "token_tree");
+                if let Some(t) = tokens {
+                    group_snippets(t, src, base, chain, out);
+                }
+            }
+            "macro_definition" => {
+                let mut m = k.walk();
+                let rules: Vec<Node> = k.named_children(&mut m).filter(|x| x.kind() == "macro_rule").collect();
+                for r in rules {
+                    if let Some(body) = r.child_by_field_name("right") {
+                        group_snippets(body, src, base, chain, out);
+                    }
+                }
+            }
+            "token_tree" => {}
+            kind => {
+                let seg = match kind {
+                    "mod_item" => k.child_by_field_name("name").map(|x| ChainSeg::Mod(text(x))),
+                    "impl_item" => Some(ChainSeg::Impl(base.0 + k.start_byte())),
+                    "trait_item" => k.child_by_field_name("name").map(|x| ChainSeg::Trait(text(x))),
+                    "function_item" => k.child_by_field_name("name").map(|x| ChainSeg::Fn(text(x))),
+                    _ => None,
+                };
+                let pushed = seg.is_some();
+                chain.extend(seg);
+                snippets_in(k, src, base, chain, out);
+                if pushed {
+                    chain.pop();
+                }
+            }
+        }
+    }
+}
+
+fn group_snippets(group: Node, src: &[u8], base: (usize, usize, usize), chain: &mut Vec<ChainSeg>, out: &mut Vec<MacroSnippet>) {
+    let Some(inner) = delimited_inner(group.utf8_text(src).unwrap_or("")) else { return };
+    let p = group.start_position();
+    let byte0 = base.0 + group.start_byte() + 1;
+    let row0 = p.row + base.1;
+    let col0 = (if p.row == 0 { p.column + base.2 } else { p.column }) + 1;
+    if let Some((tree, code)) = parse_code(inner) {
+        let here = (byte0, row0, col0);
+        snippets_in(tree.root_node(), code.as_bytes(), here, chain, out);
+        out.push(MacroSnippet { text: code, byte0, row0, col0, chain: chain.clone() });
+        return;
+    }
+    let mut c = group.walk();
+    let groups: Vec<Node> = group.named_children(&mut c).filter(|k| k.kind() == "token_tree").collect();
+    for g in groups {
+        group_snippets(g, src, base, chain, out);
+    }
 }
 
 #[cfg(test)]
@@ -973,5 +1076,28 @@ mod tests {
     fn locations_use_the_file_path() {
         let nodes = RustParser::new().unwrap().parse_file(&PathBuf::from("a/b.rs"), "fn f() {}\n").unwrap();
         assert_eq!(nodes[0].location().unwrap().file, PathBuf::from("a/b.rs"));
+    }
+
+    #[test]
+    fn the_snippets_a_scan_reads_are_where_the_parser_reads_its_items() {
+        let src = "mod m {\n    impl Foo {\n        cfg_x! {\n            pub fn f(&self) {}\n        }\n    }\n}\nfn outer() {\n    rgtest!(name, |d| { fn h() {} });\n}\n";
+        let snips = macro_snippets(src);
+        let found: Vec<(usize, usize, Vec<ChainSeg>, String)> = snips.iter().map(|s| (s.row0, s.col0, s.chain.clone(), s.text.trim().to_string())).collect();
+        let impl_byte = src.find("impl Foo").unwrap();
+        assert_eq!(found[0].2, vec![ChainSeg::Mod("m".into()), ChainSeg::Impl(impl_byte)]);
+        assert_eq!(found[0].3, "pub fn f(&self) {}");
+        assert_eq!(&src[snips[0].byte0..snips[0].byte0 + snips[0].text.len()], snips[0].text, "the byte origin is the text's");
+        assert_eq!(found[1].2, vec![ChainSeg::Fn("outer".into())]);
+        // the parser declares the same items at the same lines
+        let nodes = parse(src);
+        let fns: Vec<(String, usize)> = nodes.iter().filter(|n| n.kind() == "function").map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(fns, vec![("f".into(), 4), ("outer".into(), 8), ("h".into(), 9)]);
+    }
+
+    #[test]
+    fn a_macro_left_open_in_a_broken_file_does_not_stop_the_reading() {
+        let nodes = parse("fn ok() {}\nfoo!( é\n");
+        assert!(nodes.iter().any(|n| n.name() == "ok"));
+        assert!(macro_snippets("bar!{ ü").is_empty());
     }
 }

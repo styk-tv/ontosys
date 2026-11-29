@@ -3,7 +3,7 @@
 //! Multi-language parser supporting Rust, Python, TypeScript, JavaScript, and Go.
 //! Extracts semantic information for knowledge graph construction.
 
-mod rust_parser;
+pub mod rust_parser;
 mod python_parser;
 mod typescript_parser;
 mod go_parser;
