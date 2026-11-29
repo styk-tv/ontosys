@@ -1,681 +1,769 @@
-//! # Tree-sitter Rust Parser
+//! # Rust Parser
 //!
-//! Parses Rust source files using tree-sitter-rust and extracts
-//! semantic AST nodes for knowledge graph construction.
+//! A tree-sitter reading of Rust source: structs with their fields, enums with
+//! their variants, traits, impl blocks, functions and methods with their real
+//! spans, parameters, return types, doc comments and attributes, every `use`,
+//! `mod`, `const`, `static`, type alias and `macro_rules!`.
+//!
+//! Names and kinds are those the line-based reader this replaced produced, so
+//! an entity keeps its IRI: a `fn` anywhere (a free function, a method, a trait
+//! method, a function nested in another) is a `Function` named for itself, an
+//! impl block is an `Implementation` named for the trait and the type, a `use`
+//! anywhere is a `Use`. The items of a macro invocation that stands where an
+//! item stands (`cfg_net! { pub fn f() {} }`, `thread_local! { … }`) are read
+//! too when the tokens inside parse as items.
+//!
+//! A declaration starts on the line of its name and ends where its tree ends, so
+//! the complexity scan, which names a function by the line of its name token,
+//! always finds the declaration it belongs to.
 
 use super::ast_node::*;
 use crate::pipeline::PipelineError;
 use std::path::Path;
+use tree_sitter::{Node, Parser};
 
-/// Parser for Rust source code using tree-sitter
+/// Parser for Rust source code
 pub struct RustParser {
-    // In a real implementation, this would hold the tree-sitter parser
-    // For now, we use a simplified regex-based approach for demonstration
     _marker: (),
 }
 
 impl RustParser {
     /// Create a new Rust parser
     pub fn new() -> Result<Self, PipelineError> {
-        // In production, initialize tree-sitter:
-        // let mut parser = tree_sitter::Parser::new();
-        // parser.set_language(&tree_sitter_rust::LANGUAGE.into())?;
         Ok(Self { _marker: () })
     }
 
     /// Parse a Rust source file
     pub fn parse_file(&self, path: &Path, source: &str) -> Result<Vec<AstNode>, PipelineError> {
-        let mut nodes = Vec::new();
+        let mut file = RsFile { src: source.as_bytes(), path, out: Vec::new(), row0: 0, col0: 0 };
+        let tree = parse_tree(source)
+            .ok_or_else(|| PipelineError::ParseError(format!("Rust parse failed: {}", path.display())))?;
+        file.walk(tree.root_node());
+        Ok(file.out)
+    }
+}
 
-        // For demonstration, use a simplified parser
-        // In production, this would use tree-sitter:
-        //
-        // let tree = self.parser.parse(source, None)
-        //     .ok_or_else(|| PipelineError::ParseError("Failed to parse".into()))?;
-        // let root = tree.root_node();
-        // self.visit_node(root, source, path, &mut nodes);
+fn parse_tree(source: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&tree_sitter_rust::LANGUAGE.into()).ok()?;
+    parser.parse(source, None)
+}
 
-        // Simplified extraction using regex patterns
-        self.extract_items(source, path, &mut nodes)?;
+struct RsFile<'a> {
+    src: &'a [u8],
+    path: &'a Path,
+    out: Vec<AstNode>,
+    /// Where the text read starts in the file: a macro body is read on its own.
+    row0: usize,
+    col0: usize,
+}
 
-        Ok(nodes)
+fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+impl<'a> RsFile<'a> {
+    fn text(&self, n: Node) -> &'a str {
+        n.utf8_text(self.src).unwrap_or("")
     }
 
-    /// Extract items using pattern matching (simplified tree-sitter alternative)
-    fn extract_items(&self, source: &str, path: &Path, nodes: &mut Vec<AstNode>) -> Result<(), PipelineError> {
-        let lines: Vec<&str> = source.lines().collect();
-        let mut current_doc: Option<String> = None;
-        let mut current_attrs: Vec<String> = Vec::new();
+    /// The name of an item, unless it is a macro fragment (`fn $name`): a
+    /// template does not declare what it leaves to its caller to name.
+    fn name_of(&self, n: Node<'a>) -> Option<Node<'a>> {
+        n.child_by_field_name("name").filter(|x| !self.text(*x).starts_with('$'))
+    }
 
-        for (line_num, line) in lines.iter().enumerate() {
-            let trimmed = line.trim();
+    fn one_line(&self, n: Node) -> String {
+        self.text(n).split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 
-            // Collect doc comments
-            if trimmed.starts_with("///") {
-                let doc = trimmed.trim_start_matches("///").trim();
-                match &mut current_doc {
-                    Some(existing) => {
-                        existing.push('\n');
-                        existing.push_str(doc);
+    fn at(&self, p: tree_sitter::Point) -> (usize, usize) {
+        (p.row + self.row0 + 1, if p.row == 0 { p.column + self.col0 } else { p.column })
+    }
+
+    /// Starts on the line of `name`, ends where `end` does.
+    fn loc(&self, name: Node, end: Node) -> SourceLocation {
+        let (sr, sc) = self.at(name.start_position());
+        let (er, ec) = self.at(end.end_position());
+        SourceLocation::new(self.path, sr, sc, er, ec)
+    }
+
+    fn vis(&self, n: Node) -> Visibility {
+        let mut c = n.walk();
+        let v = n.children(&mut c).find(|k| k.kind() == "visibility_modifier");
+        match v {
+            Some(v) => Visibility::from_tree_sitter(Some(&self.one_line(v))),
+            None => Visibility::Private,
+        }
+    }
+
+    fn has_child(&self, n: Node, kind: &str) -> bool {
+        let mut c = n.walk();
+        let found = n.children(&mut c).any(|k| k.kind() == kind);
+        found
+    }
+
+    // ---- doc comments and attributes ------------------------------------------
+
+    /// The doc comment and attributes written right before an item: the
+    /// siblings before it that are attributes, comments or both, nearest last.
+    fn preamble(&self, n: Node) -> (Option<String>, Vec<String>) {
+        let mut docs: Vec<String> = Vec::new();
+        let mut attrs: Vec<String> = Vec::new();
+        let mut prev = n.prev_sibling();
+        while let Some(p) = prev {
+            match p.kind() {
+                "attribute_item" => attrs.push(self.one_line(p)),
+                "line_comment" | "block_comment" => {
+                    if let Some(d) = self.doc_of(p) {
+                        docs.push(d);
+                    } else if self.is_inner_doc(p) {
+                        // `//!` belongs to the enclosing item, not to this one
+                        break;
                     }
-                    None => current_doc = Some(doc.to_string()),
                 }
-                continue;
+                _ => break,
             }
-
-            // Collect attributes
-            if trimmed.starts_with("#[") {
-                current_attrs.push(trimmed.to_string());
-                continue;
-            }
-
-            // Parse struct
-            if let Some(struct_node) = self.try_parse_struct(trimmed, line_num, path, &current_doc, &current_attrs) {
-                nodes.push(AstNode::Struct(struct_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse enum
-            if let Some(enum_node) = self.try_parse_enum(trimmed, line_num, path, &current_doc, &current_attrs) {
-                nodes.push(AstNode::Enum(enum_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse trait
-            if let Some(trait_node) = self.try_parse_trait(trimmed, line_num, path, &current_doc, &current_attrs) {
-                nodes.push(AstNode::Trait(trait_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse function
-            if let Some(fn_node) = self.try_parse_function(trimmed, line_num, path, &current_doc, &current_attrs) {
-                nodes.push(AstNode::Function(fn_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse use statement
-            if let Some(use_node) = self.try_parse_use(trimmed, line_num, path) {
-                nodes.push(AstNode::Use(use_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse mod declaration
-            if let Some(mod_node) = self.try_parse_mod(trimmed, line_num, path, &current_doc) {
-                nodes.push(AstNode::Module(mod_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse const
-            if let Some(const_node) = self.try_parse_const(trimmed, line_num, path, &current_doc) {
-                nodes.push(AstNode::Const(const_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Parse impl block (simplified)
-            if let Some(impl_node) = self.try_parse_impl(trimmed, line_num, path) {
-                nodes.push(AstNode::Impl(impl_node));
-                current_doc = None;
-                current_attrs.clear();
-                continue;
-            }
-
-            // Reset doc/attrs if we hit a non-item line
-            if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                current_doc = None;
-                current_attrs.clear();
-            }
+            prev = p.prev_sibling();
         }
-
-        Ok(())
+        docs.reverse();
+        attrs.reverse();
+        (if docs.is_empty() { None } else { Some(docs.join("\n")) }, attrs)
     }
 
-    fn try_parse_struct(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        attrs: &[String],
-    ) -> Option<StructNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        if !rest.starts_with("struct ") {
-            return None;
-        }
-
-        let after_struct = rest.trim_start_matches("struct ");
-        let name = after_struct
-            .split(|c: char| c == '<' || c == '(' || c == '{' || c == ';' || c.is_whitespace())
-            .next()?
-            .to_string();
-
-        let is_tuple = after_struct.contains('(') && !after_struct.contains('{');
-        let is_unit = after_struct.trim_end().ends_with(';') && !is_tuple;
-
-        // Extract generics (simplified)
-        let generics = self.extract_generics(after_struct);
-
-        Some(StructNode {
-            name,
-            visibility: vis,
-            generics,
-            fields: vec![], // Would need multi-line parsing
-            is_tuple,
-            is_unit,
-            doc_comment: doc.clone(),
-            attributes: attrs.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
+    fn is_inner_doc(&self, comment: Node) -> bool {
+        let mut c = comment.walk();
+        let inner = comment.children(&mut c).any(|k| k.kind() == "inner_doc_comment_marker");
+        inner
     }
 
-    fn try_parse_enum(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        attrs: &[String],
-    ) -> Option<EnumNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        if !rest.starts_with("enum ") {
+    /// The text of an outer doc comment (`///`, `/** */`), or none.
+    fn doc_of(&self, comment: Node) -> Option<String> {
+        let mut c = comment.walk();
+        let kids: Vec<Node> = comment.children(&mut c).collect();
+        if !kids.iter().any(|k| k.kind() == "outer_doc_comment_marker") {
             return None;
         }
-
-        let after_enum = rest.trim_start_matches("enum ");
-        let name = after_enum
-            .split(|c: char| c == '<' || c == '{' || c.is_whitespace())
-            .next()?
-            .to_string();
-
-        let generics = self.extract_generics(after_enum);
-
-        Some(EnumNode {
-            name,
-            visibility: vis,
-            generics,
-            variants: vec![], // Would need multi-line parsing
-            doc_comment: doc.clone(),
-            attributes: attrs.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
-    }
-
-    fn try_parse_trait(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        attrs: &[String],
-    ) -> Option<TraitNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        let (is_unsafe, rest) = if rest.starts_with("unsafe ") {
-            (true, rest.trim_start_matches("unsafe "))
-        } else {
-            (false, rest)
-        };
-
-        if !rest.starts_with("trait ") {
-            return None;
+        let body = kids.iter().find(|k| k.kind() == "doc_comment").map(|k| self.text(*k)).unwrap_or("");
+        if comment.kind() == "line_comment" {
+            return Some(body.trim().to_string());
         }
-
-        let after_trait = rest.trim_start_matches("trait ");
-        let name = after_trait
-            .split(|c: char| c == '<' || c == ':' || c == '{' || c.is_whitespace())
-            .next()?
-            .to_string();
-
-        let generics = self.extract_generics(after_trait);
-
-        // Extract supertraits (simplified)
-        let supertraits = if after_trait.contains(':') {
-            after_trait
-                .split(':')
-                .nth(1)
-                .map(|s| s.split('{').next().unwrap_or(""))
-                .map(|s| {
-                    s.split('+')
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            vec![]
-        };
-
-        Some(TraitNode {
-            name,
-            visibility: vis,
-            generics,
-            supertraits,
-            items: vec![],
-            is_unsafe,
-            is_auto: false,
-            doc_comment: doc.clone(),
-            attributes: attrs.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
+        // `/** … */`: drop the leading `*` of each line
+        let lines: Vec<&str> = body.lines().map(|l| l.trim().trim_start_matches('*').trim()).collect();
+        Some(lines.join("\n").trim().to_string())
     }
 
-    fn try_parse_function(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        attrs: &[String],
-    ) -> Option<FunctionNode> {
-        let (vis, rest) = self.extract_visibility(line);
+    // ---- the walk ------------------------------------------------------------
 
-        let (is_async, rest) = if rest.starts_with("async ") {
-            (true, rest.trim_start_matches("async "))
-        } else {
-            (false, rest)
-        };
+    fn walk(&mut self, n: Node<'a>) {
+        let mut c = n.walk();
+        let kids: Vec<Node<'a>> = n.named_children(&mut c).collect();
+        for child in kids {
+            self.item(child);
+        }
+    }
 
-        let (is_const, rest) = if rest.starts_with("const ") && rest.contains("fn ") {
-            (true, rest.trim_start_matches("const "))
-        } else {
-            (false, rest)
-        };
-
-        let (is_unsafe, rest) = if rest.starts_with("unsafe ") {
-            (true, rest.trim_start_matches("unsafe "))
-        } else {
-            (false, rest)
-        };
-
-        let (is_extern, abi, rest) = if rest.starts_with("extern ") {
-            let after_extern = rest.trim_start_matches("extern ");
-            if after_extern.starts_with('"') {
-                let end = after_extern[1..].find('"').unwrap_or(0) + 1;
-                (true, Some(after_extern[1..end].to_string()), &after_extern[end + 1..])
-            } else {
-                (true, Some("C".to_string()), after_extern)
+    fn item(&mut self, n: Node<'a>) {
+        match n.kind() {
+            "function_item" | "function_signature_item" => {
+                self.function(n, None);
+                if let Some(body) = n.child_by_field_name("body") {
+                    self.walk(body);
+                }
             }
-        } else {
-            (false, None, rest)
-        };
-
-        if !rest.trim().starts_with("fn ") {
-            return None;
+            "struct_item" | "union_item" => self.struct_item(n),
+            "enum_item" => self.enum_item(n),
+            "trait_item" => {
+                self.trait_item(n);
+                if let Some(body) = n.child_by_field_name("body") {
+                    self.walk(body);
+                }
+            }
+            "impl_item" => {
+                self.impl_item(n);
+                if let Some(body) = n.child_by_field_name("body") {
+                    self.walk(body);
+                }
+            }
+            "use_declaration" => self.use_item(n),
+            "mod_item" => {
+                self.mod_item(n);
+                if let Some(body) = n.child_by_field_name("body") {
+                    self.walk(body);
+                }
+            }
+            "const_item" => self.const_item(n),
+            "static_item" => self.static_item(n),
+            "type_item" => {
+                // an associated type of an impl is no entity of its own
+                if !n.parent().and_then(|p| p.parent()).is_some_and(|g| g.kind() == "impl_item") {
+                    self.type_item(n);
+                }
+            }
+            "macro_definition" => self.macro_definition(n),
+            "macro_invocation" => self.macro_items(n),
+            "foreign_mod_item" => {
+                let abi = self.abi_of(n);
+                if let Some(body) = n.child_by_field_name("body") {
+                    let mut c = body.walk();
+                    let kids: Vec<Node<'a>> = body.named_children(&mut c).collect();
+                    for k in kids {
+                        match k.kind() {
+                            "function_signature_item" | "function_item" => self.function(k, Some(abi.clone())),
+                            _ => self.item(k),
+                        }
+                    }
+                }
+            }
+            // a closure, a block, a match arm: items may stand inside
+            "line_comment" | "block_comment" | "string_literal" | "raw_string_literal" | "token_tree" | "attribute_item" => {}
+            _ => self.walk(n),
         }
+    }
 
-        let after_fn = rest.trim().trim_start_matches("fn ");
-        let name = after_fn
-            .split(|c: char| c == '<' || c == '(' || c.is_whitespace())
-            .next()?
-            .to_string();
+    /// `extern "C" { … }`: the ABI, `C` when the block names none.
+    fn abi_of(&self, n: Node) -> String {
+        let mut c = n.walk();
+        let m = n.children(&mut c).find(|k| k.kind() == "extern_modifier");
+        match m {
+            Some(m) => self.abi_in(m),
+            None => "C".to_string(),
+        }
+    }
 
-        let generics = self.extract_generics(after_fn);
+    fn abi_in(&self, extern_modifier: Node) -> String {
+        let mut c = extern_modifier.walk();
+        let s = extern_modifier.children(&mut c).find(|k| k.kind() == "string_literal");
+        match s {
+            Some(s) => {
+                let mut k = s.walk();
+                let content = s.named_children(&mut k).find(|x| x.kind() == "string_content");
+                content.map(|x| self.text(x).to_string()).unwrap_or_else(|| "C".to_string())
+            }
+            None => "C".to_string(),
+        }
+    }
 
-        // Extract parameters (simplified)
-        let params = self.extract_parameters(after_fn);
+    // ---- items ---------------------------------------------------------------
 
-        // Extract return type (simplified)
-        let return_type = if after_fn.contains("->") {
-            after_fn
-                .split("->")
-                .nth(1)
-                .map(|s| s.split('{').next().unwrap_or(s).trim().to_string())
-        } else {
-            None
-        };
+    fn generics(&self, n: Node) -> Vec<GenericParam> {
+        let Some(list) = n.child_by_field_name("type_parameters") else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut c = list.walk();
+        for p in list.named_children(&mut c) {
+            let bounds_of = |p: Node| -> Vec<String> {
+                match p.child_by_field_name("bounds") {
+                    Some(b) => {
+                        let mut k = b.walk();
+                        let v: Vec<String> = b.named_children(&mut k).map(|x| self.one_line(x)).collect();
+                        v
+                    }
+                    None => Vec::new(),
+                }
+            };
+            match p.kind() {
+                "lifetime_parameter" => out.push(GenericParam {
+                    name: p.child_by_field_name("name").map(|x| self.one_line(x)).unwrap_or_default(),
+                    kind: GenericKind::Lifetime,
+                    bounds: Vec::new(),
+                    default: None,
+                }),
+                "type_parameter" | "optional_type_parameter" => out.push(GenericParam {
+                    name: p.child_by_field_name("name").map(|x| self.one_line(x)).unwrap_or_default(),
+                    kind: GenericKind::Type,
+                    bounds: bounds_of(p),
+                    default: p.child_by_field_name("default_type").map(|x| self.one_line(x)),
+                }),
+                "const_parameter" => out.push(GenericParam {
+                    name: p.child_by_field_name("name").map(|x| self.one_line(x)).unwrap_or_default(),
+                    kind: GenericKind::Const,
+                    bounds: Vec::new(),
+                    default: p.child_by_field_name("value").map(|x| self.one_line(x)),
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
 
-        Some(FunctionNode {
-            name,
-            visibility: vis,
-            generics,
-            parameters: params,
-            return_type,
+    fn parameters(&self, f: Node) -> Vec<ParameterNode> {
+        let Some(list) = f.child_by_field_name("parameters") else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut c = list.walk();
+        for p in list.named_children(&mut c) {
+            match p.kind() {
+                "self_parameter" => out.push(ParameterNode {
+                    name: "self".to_string(),
+                    type_annotation: None,
+                    is_self: true,
+                    is_mutable: self.has_child(p, "mutable_specifier"),
+                    is_reference: self.has_child(p, "&"),
+                }),
+                "parameter" => out.push(ParameterNode {
+                    name: p.child_by_field_name("pattern").map(|x| self.one_line(x)).unwrap_or_default(),
+                    type_annotation: p.child_by_field_name("type").map(|x| self.one_line(x)),
+                    is_self: false,
+                    is_mutable: self.has_child(p, "mutable_specifier"),
+                    is_reference: false,
+                }),
+                "variadic_parameter" => out.push(ParameterNode {
+                    name: "...".to_string(),
+                    type_annotation: None,
+                    is_self: false,
+                    is_mutable: false,
+                    is_reference: false,
+                }),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn function(&mut self, n: Node<'a>, foreign_abi: Option<String>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, attrs) = self.preamble(n);
+        let (mut is_async, mut is_const, mut is_unsafe, mut is_extern, mut abi) = (false, false, false, foreign_abi.is_some(), foreign_abi);
+        let mut c = n.walk();
+        for m in n.children(&mut c).filter(|k| k.kind() == "function_modifiers") {
+            let mut k = m.walk();
+            for x in m.children(&mut k) {
+                match x.kind() {
+                    "async" => is_async = true,
+                    "const" => is_const = true,
+                    "unsafe" => is_unsafe = true,
+                    "extern_modifier" => {
+                        is_extern = true;
+                        abi = Some(self.abi_in(x));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let node = FunctionNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            generics: self.generics(n),
+            parameters: self.parameters(n),
+            return_type: n.child_by_field_name("return_type").map(|r| self.one_line(r)),
             is_async,
             is_const,
             is_unsafe,
             is_extern,
             abi,
-            body_calls: vec![], // Would need body parsing
-            doc_comment: doc.clone(),
-            attributes: attrs.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
+            body_calls: Vec::new(),
+            doc_comment: doc,
+            attributes: attrs,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::Function(node));
     }
 
-    fn try_parse_use(&self, line: &str, line_num: usize, path: &Path) -> Option<UseNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        if !rest.starts_with("use ") {
-            return None;
+    fn fields(&self, body: Node) -> Vec<FieldNode> {
+        let mut out = Vec::new();
+        let mut c = body.walk();
+        match body.kind() {
+            "field_declaration_list" => {
+                for f in body.named_children(&mut c).filter(|k| k.kind() == "field_declaration") {
+                    let (doc, attrs) = self.preamble(f);
+                    out.push(FieldNode {
+                        name: f.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
+                        type_annotation: f.child_by_field_name("type").map(|x| self.one_line(x)),
+                        visibility: self.vis(f),
+                        is_embedded: false,
+                        doc_comment: doc,
+                        attributes: attrs,
+                    });
+                }
+            }
+            // a tuple: fields are named by their position
+            "ordered_field_declaration_list" => {
+                let mut vis = Visibility::Private;
+                let mut attrs: Vec<String> = Vec::new();
+                for k in body.named_children(&mut c) {
+                    match k.kind() {
+                        "visibility_modifier" => vis = Visibility::from_tree_sitter(Some(&self.one_line(k))),
+                        "attribute_item" => attrs.push(self.one_line(k)),
+                        "line_comment" | "block_comment" => {}
+                        _ => {
+                            out.push(FieldNode {
+                                name: out.len().to_string(),
+                                type_annotation: Some(self.one_line(k)),
+                                visibility: std::mem::take(&mut vis),
+                                is_embedded: false,
+                                doc_comment: None,
+                                attributes: std::mem::take(&mut attrs),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
+        out
+    }
 
-        let after_use = rest.trim_start_matches("use ");
-        let path_end = after_use.find(';').unwrap_or(after_use.len());
-        let use_path = after_use[..path_end].trim();
-
-        let is_glob = use_path.ends_with("::*");
-
-        // Check for alias
-        let (final_path, alias) = if use_path.contains(" as ") {
-            let parts: Vec<&str> = use_path.split(" as ").collect();
-            (parts[0].trim().to_string(), Some(parts[1].trim().to_string()))
-        } else {
-            (use_path.to_string(), None)
+    fn struct_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, attrs) = self.preamble(n);
+        let body = n.child_by_field_name("body");
+        let node = StructNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            generics: self.generics(n),
+            fields: body.map(|b| self.fields(b)).unwrap_or_default(),
+            is_tuple: body.is_some_and(|b| b.kind() == "ordered_field_declaration_list"),
+            is_unit: body.is_none(),
+            doc_comment: doc,
+            attributes: attrs,
+            location: Some(self.loc(name, n)),
         };
+        self.out.push(AstNode::Struct(node));
+    }
 
-        Some(UseNode {
-            path: final_path,
+    fn enum_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, attrs) = self.preamble(n);
+        let mut variants = Vec::new();
+        if let Some(body) = n.child_by_field_name("body") {
+            let mut c = body.walk();
+            for v in body.named_children(&mut c).filter(|k| k.kind() == "enum_variant") {
+                let (vdoc, _) = self.preamble(v);
+                variants.push(EnumVariant {
+                    name: v.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
+                    fields: v.child_by_field_name("body").map(|b| self.fields(b)).unwrap_or_default(),
+                    discriminant: v.child_by_field_name("value").map(|x| self.one_line(x)),
+                    doc_comment: vdoc,
+                });
+            }
+        }
+        let node = EnumNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            generics: self.generics(n),
+            variants,
+            doc_comment: doc,
+            attributes: attrs,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::Enum(node));
+    }
+
+    fn trait_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, attrs) = self.preamble(n);
+        let supertraits = match n.child_by_field_name("bounds") {
+            Some(b) => {
+                let mut c = b.walk();
+                let v: Vec<String> = b.named_children(&mut c).map(|x| self.one_line(x)).collect();
+                v
+            }
+            None => Vec::new(),
+        };
+        // Methods and constants are entities of their own (flat, as before);
+        // an associated type is the trait's.
+        let mut items = Vec::new();
+        if let Some(body) = n.child_by_field_name("body") {
+            let mut c = body.walk();
+            for t in body.named_children(&mut c).filter(|k| k.kind() == "associated_type") {
+                items.push(TraitItem::Type(AssociatedType {
+                    name: t.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
+                    bounds: match t.child_by_field_name("bounds") {
+                        Some(b) => {
+                            let mut k = b.walk();
+                            let v: Vec<String> = b.named_children(&mut k).map(|x| self.one_line(x)).collect();
+                            v
+                        }
+                        None => Vec::new(),
+                    },
+                    default: t.child_by_field_name("default_type").map(|x| self.one_line(x)),
+                }));
+            }
+        }
+        let node = TraitNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            generics: self.generics(n),
+            supertraits,
+            items,
+            is_unsafe: self.has_child(n, "unsafe"),
+            is_auto: false,
+            doc_comment: doc,
+            attributes: attrs,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::Trait(node));
+    }
+
+    /// A type's name as the graph spells it: the text before its generic arguments.
+    fn type_base(&self, t: Node) -> String {
+        self.one_line(t).split('<').next().unwrap_or("").trim().to_string()
+    }
+
+    fn impl_item(&mut self, n: Node<'a>) {
+        let mut items = Vec::new();
+        if let Some(body) = n.child_by_field_name("body") {
+            let mut c = body.walk();
+            for t in body.named_children(&mut c).filter(|k| k.kind() == "type_item") {
+                items.push(ImplItem::Type(AssociatedType {
+                    name: t.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
+                    bounds: Vec::new(),
+                    default: t.child_by_field_name("type").map(|x| self.one_line(x)),
+                }));
+            }
+        }
+        let node = ImplNode {
+            self_type: n.child_by_field_name("type").map(|t| self.type_base(t)),
+            trait_name: n.child_by_field_name("trait").map(|t| self.type_base(t)),
+            generics: self.generics(n),
+            items,
+            is_unsafe: self.has_child(n, "unsafe"),
+            is_negative: self.has_child(n, "!"),
+            location: Some(self.loc(n, n)),
+        };
+        self.out.push(AstNode::Impl(node));
+    }
+
+    fn use_item(&mut self, n: Node<'a>) {
+        let Some(arg) = n.child_by_field_name("argument") else { return };
+        let (target, alias) = match arg.kind() {
+            "use_as_clause" => (
+                arg.child_by_field_name("path").map(|p| self.one_line(p)).unwrap_or_default(),
+                arg.child_by_field_name("alias").map(|a| self.one_line(a)),
+            ),
+            _ => (self.one_line(arg), None),
+        };
+        // `a::{\n    b,\n    c,\n}` reads as `a::{b, c}`
+        let path = target.replace("{ ", "{").replace(" }", "}").replace(",}", "}");
+        let node = UseNode {
+            is_glob: path.ends_with("::*") || path == "*",
+            path,
             alias,
-            is_glob,
-            visibility: vis,
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
-    }
-
-    fn try_parse_mod(&self, line: &str, line_num: usize, path: &Path, doc: &Option<String>) -> Option<ModuleNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        if !rest.starts_with("mod ") {
-            return None;
-        }
-
-        let after_mod = rest.trim_start_matches("mod ");
-        let name = after_mod
-            .split(|c: char| c == ';' || c == '{' || c.is_whitespace())
-            .next()?
-            .to_string();
-
-        let is_inline = after_mod.contains('{');
-
-        Some(ModuleNode {
-            name,
-            visibility: vis,
-            is_inline,
-            items: vec![],
-            doc_comment: doc.clone(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
-    }
-
-    fn try_parse_const(&self, line: &str, line_num: usize, path: &Path, doc: &Option<String>) -> Option<ConstNode> {
-        let (vis, rest) = self.extract_visibility(line);
-
-        if !rest.starts_with("const ") {
-            return None;
-        }
-
-        // Skip "const fn" which is a function
-        if rest.contains("const fn ") {
-            return None;
-        }
-
-        let after_const = rest.trim_start_matches("const ");
-        let name = after_const
-            .split(|c: char| c == ':' || c.is_whitespace())
-            .next()?
-            .to_string();
-
-        let type_annotation = if after_const.contains(':') {
-            after_const
-                .split(':')
-                .nth(1)
-                .and_then(|s| s.split('=').next())
-                .map(|s| s.trim().to_string())
-        } else {
-            None
+            visibility: self.vis(n),
+            location: Some(self.loc(n, n)),
         };
+        self.out.push(AstNode::Use(node));
+    }
 
-        Some(ConstNode {
-            name,
-            visibility: vis,
-            type_annotation,
-            value: None,
+    fn mod_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, _) = self.preamble(n);
+        let node = ModuleNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            is_inline: n.child_by_field_name("body").is_some(),
+            items: Vec::new(),
+            doc_comment: doc,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::Module(node));
+    }
+
+    fn const_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, _) = self.preamble(n);
+        let node = ConstNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            type_annotation: n.child_by_field_name("type").map(|t| self.one_line(t)),
+            value: n.child_by_field_name("value").map(|v| clip(&self.one_line(v), 200)),
             is_variable: false,
-            doc_comment: doc.clone(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
-    }
-
-    fn try_parse_impl(&self, line: &str, line_num: usize, path: &Path) -> Option<ImplNode> {
-        let rest = line.trim();
-
-        let (is_unsafe, rest) = if rest.starts_with("unsafe ") {
-            (true, rest.trim_start_matches("unsafe "))
-        } else {
-            (false, rest)
+            doc_comment: doc,
+            location: Some(self.loc(name, n)),
         };
+        self.out.push(AstNode::Const(node));
+    }
 
-        if !rest.starts_with("impl") {
-            return None;
-        }
-
-        let after_impl = rest.trim_start_matches("impl").trim();
-
-        // Check for trait impl: impl Trait for Type
-        let (trait_name, self_type) = if after_impl.contains(" for ") {
-            let parts: Vec<&str> = after_impl.split(" for ").collect();
-            let trait_part = parts[0].split('<').next().unwrap_or(parts[0]).trim();
-            let type_part = parts.get(1)
-                .map(|s| s.split('{').next().unwrap_or(s).split('<').next().unwrap_or(s).trim());
-            (Some(trait_part.to_string()), type_part.map(|s| s.to_string()))
-        } else {
-            let type_part = after_impl.split('{').next().unwrap_or(after_impl)
-                .split('<').next().unwrap_or(after_impl).trim();
-            (None, Some(type_part.to_string()))
+    fn static_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, _) = self.preamble(n);
+        let node = StaticNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            type_annotation: n.child_by_field_name("type").map(|t| self.one_line(t)),
+            is_mutable: self.has_child(n, "mutable_specifier"),
+            doc_comment: doc,
+            location: Some(self.loc(name, n)),
         };
-
-        let generics = self.extract_generics(after_impl);
-
-        Some(ImplNode {
-            self_type,
-            trait_name,
-            generics,
-            items: vec![],
-            is_unsafe,
-            is_negative: after_impl.contains("!"),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
+        self.out.push(AstNode::Static(node));
     }
 
-    fn extract_visibility<'a>(&self, line: &'a str) -> (Visibility, &'a str) {
-        let trimmed = line.trim();
+    fn type_item(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, _) = self.preamble(n);
+        let node = TypeAliasNode {
+            name: self.text(name).to_string(),
+            visibility: self.vis(n),
+            generics: self.generics(n),
+            aliased_type: n.child_by_field_name("type").map(|t| self.one_line(t)).unwrap_or_default(),
+            doc_comment: doc,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::TypeAlias(node));
+    }
 
-        if trimmed.starts_with("pub(crate)") {
-            (Visibility::Crate, trimmed.trim_start_matches("pub(crate)").trim())
-        } else if trimmed.starts_with("pub(super)") {
-            (Visibility::Super, trimmed.trim_start_matches("pub(super)").trim())
-        } else if trimmed.starts_with("pub(in ") {
-            if let Some(end) = trimmed.find(')') {
-                let path = &trimmed[7..end];
-                (Visibility::Restricted(path.to_string()), trimmed[end + 1..].trim())
-            } else {
-                (Visibility::Private, trimmed)
+    fn macro_definition(&mut self, n: Node<'a>) {
+        let Some(name) = self.name_of(n) else { return };
+        let (doc, _) = self.preamble(n);
+        let node = MacroNode {
+            name: self.text(name).to_string(),
+            is_declarative: true,
+            is_proc_macro: false,
+            doc_comment: doc,
+            location: Some(self.loc(name, n)),
+        };
+        self.out.push(AstNode::Macro(node));
+        // What the template declares, where it does not name it by a fragment.
+        let mut c = n.walk();
+        let rules: Vec<Node<'a>> = n.named_children(&mut c).filter(|k| k.kind() == "macro_rule").collect();
+        for rule in rules {
+            if let Some(body) = rule.child_by_field_name("right") {
+                self.read_group(body);
             }
-        } else if trimmed.starts_with("pub ") {
-            (Visibility::Public, trimmed.trim_start_matches("pub ").trim())
-        } else {
-            (Visibility::Private, trimmed)
+        }
+    }
+
+    /// The tokens of a macro call, read as code. A macro invoked where an item
+    /// stands (`cfg_rt! { pub fn spawn() {} }`) expands to items; one given a
+    /// closure (`rgtest!(name, |dir| { const X: u8 = 1; })`) holds code in its
+    /// braces. When the tokens read as code, what they declare is the file's;
+    /// when they do not, each delimited group inside is tried the same way.
+    fn macro_items(&mut self, n: Node<'a>) {
+        let mut c = n.walk();
+        let tokens = n.children(&mut c).find(|k| k.kind() == "token_tree");
+        if let Some(tokens) = tokens {
+            self.read_group(tokens);
         }
     }
 
-    fn extract_generics(&self, text: &str) -> Vec<GenericParam> {
-        let mut params = Vec::new();
-
-        if let Some(generics_str) = own_generic_list(text) {
-            for param in split_top_level(generics_str) {
-                let param = param.trim();
-                if param.is_empty() {
-                    continue;
-                }
-
-                // Check for lifetime
-                if param.starts_with('\'') {
-                    let name = param.split(':').next().unwrap_or(param).trim();
-                    params.push(GenericParam {
-                        name: name.to_string(),
-                        kind: GenericKind::Lifetime,
-                        bounds: vec![],
-                        default: None,
-                    });
-                }
-                // Check for const generic
-                else if param.starts_with("const ") {
-                    let name = param.trim_start_matches("const ")
-                        .split(':').next().unwrap_or("").trim();
-                    params.push(GenericParam {
-                        name: name.to_string(),
-                        kind: GenericKind::Const,
-                        bounds: vec![],
-                        default: None,
-                    });
-                }
-                // Type parameter
-                else {
-                    let name = param.split(':').next().unwrap_or(param).trim();
-                    let bounds: Vec<String> = if param.contains(':') {
-                        param.split(':').nth(1)
-                            .map(|s| s.split('+').map(|b| b.trim().to_string()).collect())
-                            .unwrap_or_default()
-                    } else {
-                        vec![]
-                    };
-
-                    params.push(GenericParam {
-                        name: name.to_string(),
-                        kind: GenericKind::Type,
-                        bounds,
-                        default: None,
-                    });
-                }
-            }
+    fn read_group(&mut self, group: Node<'a>) {
+        let whole = self.text(group);
+        if whole.len() < 2 {
+            return;
         }
-
-        params
-    }
-
-    fn extract_parameters(&self, text: &str) -> Vec<ParameterNode> {
-        let mut params = Vec::new();
-
-        if let Some(start) = text.find('(') {
-            if let Some(end) = text.find(')') {
-                let params_str = &text[start + 1..end];
-
-                for (idx, param) in params_str.split(',').enumerate() {
-                    let param = param.trim();
-                    if param.is_empty() {
-                        continue;
-                    }
-
-                    // Check for self parameter
-                    if param == "self" || param == "&self" || param == "&mut self" || param == "mut self" {
-                        params.push(ParameterNode {
-                            name: "self".to_string(),
-                            type_annotation: None,
-                            is_self: true,
-                            is_mutable: param.contains("mut"),
-                            is_reference: param.starts_with('&'),
-                        });
-                        continue;
-                    }
-
-                    // Regular parameter
-                    let (is_mutable, param) = if param.starts_with("mut ") {
-                        (true, param.trim_start_matches("mut "))
-                    } else {
-                        (false, param)
-                    };
-
-                    let parts: Vec<&str> = param.splitn(2, ':').collect();
-                    let name = parts[0].trim().to_string();
-                    let type_annotation = parts.get(1).map(|s| s.trim().to_string());
-
-                    params.push(ParameterNode {
-                        name,
-                        type_annotation,
-                        is_self: false,
-                        is_mutable,
-                        is_reference: false,
-                    });
-                }
-            }
+        let inner = &whole[1..whole.len() - 1];
+        let (row, col) = {
+            let p = group.start_position();
+            (p.row + self.row0, if p.row == 0 { p.column + self.col0 } else { p.column })
+        };
+        if let Some((tree, text)) = parse_code(inner) {
+            let mut sub = RsFile { src: text.as_bytes(), path: self.path, out: std::mem::take(&mut self.out), row0: row, col0: col + 1 };
+            sub.walk(tree.root_node());
+            self.out = sub.out;
+            return;
         }
-
-        params
+        let mut c = group.walk();
+        let groups: Vec<Node<'a>> = group.named_children(&mut c).filter(|k| k.kind() == "token_tree").collect();
+        for g in groups {
+            self.read_group(g);
+        }
     }
 }
 
-/// The item's own generic list: the `<…>` directly after its name (`fn f<…>`,
-/// `struct S<…>`) or at the start (`impl<…>`), matched by depth so nested
-/// generics and `Fn() -> T` bounds stay inside. A `<` later in the signature
-/// belongs to a type, not to the item.
-fn own_generic_list(text: &str) -> Option<&str> {
-    let b = text.as_bytes();
-    let start = b.iter().position(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))?;
-    if b[start] != b'<' {
+/// `source` read as code that has no syntax error, with the text it was read
+/// from. Two things a macro writes are not in the grammar and are blanked
+/// (every position kept): the empty generic list of `impl<> T {}`, and the
+/// fragments of a `macro_rules!` template (`$name`, `$($t)*`).
+fn parse_code(source: &str) -> Option<(tree_sitter::Tree, String)> {
+    let tree = parse_tree(source)?;
+    if !tree.root_node().has_error() {
+        return Some((tree, source.to_string()));
+    }
+    let mut blanked = source.to_string();
+    if blanked.contains("<>") {
+        blanked = blanked.replace("<>", "  ");
+    }
+    if blanked.contains('$') {
+        blanked = blank_fragments(&blanked);
+    }
+    if blanked == source {
         return None;
     }
-    let mut depth = 0usize;
-    for i in start..b.len() {
-        match b[i] {
-            b'<' => depth += 1,
-            b'>' if i > 0 && b[i - 1] == b'-' => {} // the arrow of `Fn() -> T`
-            b'>' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(&text[start + 1..i]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None // the list continues on a later line
+    let tree = parse_tree(&blanked)?;
+    (!tree.root_node().has_error()).then_some((tree, blanked))
 }
 
-/// Split at commas that are not inside `<…>`, `(…)` or `[…]`.
-fn split_top_level(s: &str) -> Vec<&str> {
-    let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
-    let b = s.as_bytes();
-    for (i, c) in b.iter().enumerate() {
-        match c {
-            b'<' | b'(' | b'[' => depth += 1,
-            b'>' if i > 0 && b[i - 1] == b'-' => {}
-            b'>' | b')' | b']' => depth -= 1,
-            b',' if depth == 0 => {
-                out.push(&s[from..i]);
-                from = i + 1;
+/// `source` with every `$name`, `$crate` and `$( … ) sep rep` replaced by spaces
+/// (newlines stay, so no position moves).
+fn blank_fragments(source: &str) -> String {
+    let b = source.as_bytes();
+    let mut out: Vec<u8> = b.to_vec();
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        for byte in out.iter_mut().take(to).skip(from) {
+            if *byte != b'\n' {
+                *byte = b' ';
             }
-            _ => {}
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        match b.get(i + 1) {
+            Some(b'(') => {
+                // the matching `)`, then an optional separator and `*`, `+` or `?`
+                let mut depth = 0;
+                let mut j = i + 1;
+                while j < b.len() {
+                    match b[j] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                // an optional separator of up to two punctuation marks (`,` `;` `::`),
+                // then the repetition mark
+                let mut end = (j + 1).min(b.len());
+                let after = (0..=2).find(|k| {
+                    let (sep, mark) = (&b[end.min(b.len())..(end + k).min(b.len())], b.get(end + k));
+                    mark.is_some_and(|m| matches!(m, b'*' | b'+' | b'?'))
+                        && sep.iter().all(|c| c.is_ascii_punctuation() && !matches!(c, b'*' | b'+' | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}'))
+                });
+                if let Some(k) = after {
+                    end += k + 1;
+                }
+                blank(&mut out, i, end);
+                i = end;
+            }
+            Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                    j += 1;
+                }
+                blank(&mut out, i, j);
+                i = j;
+            }
+            _ => i += 1,
         }
     }
-    out.push(&s[from..]);
-    out
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn parse(source: &str) -> Vec<AstNode> {
+        RustParser::new().unwrap().parse_file(Path::new("lib.rs"), source).unwrap()
+    }
 
     fn generic_names(source: &str) -> Vec<(String, Vec<String>)> {
-        let nodes = RustParser::new().unwrap().parse_file(Path::new("lib.rs"), source).unwrap();
-        nodes.iter().filter_map(|n| match n {
-            AstNode::Function(f) => Some((f.name.clone(), f.generics.iter().map(|g| g.name.clone()).collect())),
-            AstNode::Struct(s) => Some((s.name.clone(), s.generics.iter().map(|g| g.name.clone()).collect())),
-            _ => None,
-        }).collect()
+        parse(source)
+            .iter()
+            .filter_map(|n| match n {
+                AstNode::Function(f) => Some((f.name.clone(), f.generics.iter().map(|g| g.name.clone()).collect())),
+                AstNode::Struct(s) => Some((s.name.clone(), s.generics.iter().map(|g| g.name.clone()).collect())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// pgRDF: a return type opening `<` on one line and closing on the next
@@ -698,94 +786,192 @@ mod tests {
         ]);
     }
 
-    use super::*;
-    use std::path::PathBuf;
-
     #[test]
     fn parse_simple_struct() {
-        let parser = RustParser::new().unwrap();
-        let source = r#"
-/// A point in 2D space
-#[derive(Debug, Clone)]
-pub struct Point {
-    pub x: f64,
-    pub y: f64,
-}
-"#;
-
-        let nodes = parser.parse_file(Path::new("test.rs"), source).unwrap();
-
-        let struct_node = nodes.iter().find(|n| matches!(n, AstNode::Struct(_)));
-        assert!(struct_node.is_some());
-
-        if let Some(AstNode::Struct(s)) = struct_node {
-            assert_eq!(s.name, "Point");
-            assert!(matches!(s.visibility, Visibility::Public));
-            assert!(s.doc_comment.is_some());
-        }
+        let source = "\n/// A point in 2D space\n#[derive(Debug, Clone)]\npub struct Point {\n    pub x: f64,\n    pub y: f64,\n}\n";
+        let nodes = parse(source);
+        let Some(AstNode::Struct(s)) = nodes.iter().find(|n| matches!(n, AstNode::Struct(_))) else { panic!("no struct") };
+        assert_eq!(s.name, "Point");
+        assert!(matches!(s.visibility, Visibility::Public));
+        assert_eq!(s.doc_comment.as_deref(), Some("A point in 2D space"));
+        assert_eq!(s.attributes, vec!["#[derive(Debug, Clone)]"]);
+        assert_eq!(s.fields.iter().map(|f| (f.name.as_str(), f.type_annotation.as_deref())).collect::<Vec<_>>(), vec![("x", Some("f64")), ("y", Some("f64"))]);
+        let loc = s.location.as_ref().unwrap();
+        assert_eq!((loc.start_line, loc.end_line), (4, Some(7)), "from the line of its name to its closing brace");
     }
 
     #[test]
     fn parse_function() {
-        let parser = RustParser::new().unwrap();
-        let source = r#"
-pub async fn fetch_data(url: &str) -> Result<String, Error> {
-    // implementation
-}
-"#;
-
-        let nodes = parser.parse_file(Path::new("test.rs"), source).unwrap();
-
-        let fn_node = nodes.iter().find(|n| matches!(n, AstNode::Function(_)));
-        assert!(fn_node.is_some());
-
-        if let Some(AstNode::Function(f)) = fn_node {
-            assert_eq!(f.name, "fetch_data");
-            assert!(f.is_async);
-            assert!(matches!(f.visibility, Visibility::Public));
-            assert!(f.return_type.is_some());
-        }
+        let nodes = parse("\npub async fn fetch_data(url: &str) -> Result<String, Error> {\n    // implementation\n}\n");
+        let Some(AstNode::Function(f)) = nodes.iter().find(|n| matches!(n, AstNode::Function(_))) else { panic!("no fn") };
+        assert_eq!(f.name, "fetch_data");
+        assert!(f.is_async);
+        assert!(matches!(f.visibility, Visibility::Public));
+        assert_eq!(f.return_type.as_deref(), Some("Result<String, Error>"));
+        assert_eq!(f.parameters.iter().map(|p| (p.name.as_str(), p.type_annotation.as_deref())).collect::<Vec<_>>(), vec![("url", Some("&str"))]);
+        assert_eq!(f.location.as_ref().unwrap().end_line, Some(4));
     }
 
     #[test]
     fn parse_trait() {
-        let parser = RustParser::new().unwrap();
-        let source = r#"
-pub trait Parser: Clone + Send {
-    fn parse(&self, input: &str) -> Result<AST, Error>;
-}
-"#;
-
-        let nodes = parser.parse_file(Path::new("test.rs"), source).unwrap();
-
-        let trait_node = nodes.iter().find(|n| matches!(n, AstNode::Trait(_)));
-        assert!(trait_node.is_some());
-
-        if let Some(AstNode::Trait(t)) = trait_node {
-            assert_eq!(t.name, "Parser");
-            assert!(!t.supertraits.is_empty());
-        }
+        let nodes = parse("\npub trait Parser: Clone + Send {\n    fn parse(&self, input: &str) -> Result<AST, Error>;\n}\n");
+        let Some(AstNode::Trait(t)) = nodes.iter().find(|n| matches!(n, AstNode::Trait(_))) else { panic!("no trait") };
+        assert_eq!(t.name, "Parser");
+        assert_eq!(t.supertraits, vec!["Clone", "Send"]);
+        // the method signature is a function of its own, as it always was
+        assert!(nodes.iter().any(|n| matches!(n, AstNode::Function(f) if f.name == "parse")));
     }
 
     #[test]
     fn parse_impl() {
-        let parser = RustParser::new().unwrap();
-        let source = r#"
-impl Parser for JsonParser {
-    fn parse(&self, input: &str) -> Result<AST, Error> {
-        todo!()
+        let nodes = parse("\nimpl Parser for JsonParser {\n    fn parse(&self, input: &str) -> Result<AST, Error> {\n        todo!()\n    }\n}\n");
+        let Some(AstNode::Impl(i)) = nodes.iter().find(|n| matches!(n, AstNode::Impl(_))) else { panic!("no impl") };
+        assert_eq!(i.trait_name, Some("Parser".to_string()));
+        assert_eq!(i.self_type, Some("JsonParser".to_string()));
+        let Some(AstNode::Function(m)) = nodes.iter().find(|n| matches!(n, AstNode::Function(_))) else { panic!("no method") };
+        assert_eq!(m.parameters[0].name, "self");
+        assert!(m.parameters[0].is_self && m.parameters[0].is_reference);
     }
-}
-"#;
 
-        let nodes = parser.parse_file(Path::new("test.rs"), source).unwrap();
+    #[test]
+    fn an_impl_with_generics_is_named_for_its_trait_and_type() {
+        let nodes = parse("impl<T: Clone> Foo<T> { }\nimpl<T> Tr<T> for Foo<T> { }\nimpl fmt::Display for &'a Bar<'a> { }\nunsafe impl Send for Raw {}\nimpl !Sync for Raw {}\n");
+        let impls: Vec<(Option<&str>, Option<&str>, bool, bool)> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                AstNode::Impl(i) => Some((i.trait_name.as_deref(), i.self_type.as_deref(), i.is_unsafe, i.is_negative)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            impls,
+            vec![
+                (None, Some("Foo"), false, false),
+                (Some("Tr"), Some("Foo"), false, false),
+                (Some("fmt::Display"), Some("&'a Bar"), false, false),
+                (Some("Send"), Some("Raw"), true, false),
+                (Some("Sync"), Some("Raw"), false, true),
+            ]
+        );
+    }
 
-        let impl_node = nodes.iter().find(|n| matches!(n, AstNode::Impl(_)));
-        assert!(impl_node.is_some());
+    #[test]
+    fn fields_variants_and_tuple_members_are_declared() {
+        let nodes = parse("/// docs\nenum E { A, /// bee\n B(i32, String), C { x: i32 }, D = 4 }\nstruct Tup(pub i32, String);\nstruct Unit;\nstruct P<'a, T: Copy + Send = u8, const N: usize = 3> where T: Sized { pub(crate) y: &'a str }\n");
+        let Some(AstNode::Enum(e)) = nodes.iter().find(|n| matches!(n, AstNode::Enum(_))) else { panic!() };
+        assert_eq!(e.variants.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), vec!["A", "B", "C", "D"]);
+        assert_eq!(e.variants[1].fields.iter().map(|f| f.type_annotation.as_deref().unwrap()).collect::<Vec<_>>(), vec!["i32", "String"]);
+        assert_eq!(e.variants[1].doc_comment.as_deref(), Some("bee"));
+        assert_eq!(e.variants[2].fields[0].name, "x");
+        assert_eq!(e.variants[3].discriminant.as_deref(), Some("4"));
+        let structs: Vec<&StructNode> = nodes.iter().filter_map(|n| if let AstNode::Struct(s) = n { Some(s) } else { None }).collect();
+        assert_eq!((structs[0].is_tuple, structs[0].fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()), (true, vec!["0", "1"]));
+        assert_eq!(structs[0].fields[0].visibility, Visibility::Public);
+        assert!(structs[1].is_unit);
+        let g: Vec<(&str, bool, Vec<&str>, Option<&str>)> =
+            structs[2].generics.iter().map(|g| (g.name.as_str(), matches!(g.kind, GenericKind::Type), g.bounds.iter().map(String::as_str).collect(), g.default.as_deref())).collect();
+        assert_eq!(g, vec![("'a", false, vec![], None), ("T", true, vec!["Copy", "Send"], Some("u8")), ("N", false, vec![], Some("3"))]);
+        assert_eq!(structs[2].fields[0].visibility, Visibility::Crate);
+    }
 
-        if let Some(AstNode::Impl(i)) = impl_node {
-            assert_eq!(i.trait_name, Some("Parser".to_string()));
-            assert_eq!(i.self_type, Some("JsonParser".to_string()));
-        }
+    #[test]
+    fn statics_aliases_macros_modules_and_modifiers() {
+        let nodes = parse("static mut COUNTER: u32 = 0;\ntype Alias<T> = Vec<T>;\nconst _: () = ();\nmod m;\npub mod inline { pub fn f() {} }\nmacro_rules! mm { ($x:expr) => { fn gen() {} }; }\npub const fn cf() -> u8 { 1 }\npub unsafe extern \"C\" fn ext(a: i32) {}\nextern \"C\" { fn puts(s: *const u8) -> i32; static ERRNO: i32; }\n");
+        let kinds: Vec<(&'static str, String)> = nodes.iter().map(|n| (n.kind(), n.name().to_string())).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("static", "COUNTER".into()), ("type_alias", "Alias".into()), ("const", "_".into()), ("module", "m".into()), ("module", "inline".into()),
+                ("function", "f".into()), ("macro", "mm".into()), ("function", "gen".into()), ("function", "cf".into()), ("function", "ext".into()),
+                ("function", "puts".into()), ("static", "ERRNO".into()),
+            ],
+            "what a macro_rules template declares (`gen`) is declared"
+        );
+        let get = |name: &str| nodes.iter().find_map(|n| if let AstNode::Function(f) = n { (f.name == name).then(|| f.clone()) } else { None }).unwrap();
+        assert!(get("cf").is_const && !get("cf").is_unsafe);
+        let ext = get("ext");
+        assert!((ext.is_unsafe, ext.is_extern, ext.abi.as_deref()) == (true, true, Some("C")));
+        let puts = get("puts");
+        assert!(puts.is_extern && puts.abi.as_deref() == Some("C"));
+        let Some(AstNode::Static(s)) = nodes.iter().find(|n| matches!(n, AstNode::Static(_))) else { panic!() };
+        assert!(s.is_mutable);
+        let Some(AstNode::Module(m)) = nodes.iter().find(|n| matches!(n, AstNode::Module(_))) else { panic!() };
+        assert!(!m.is_inline);
+    }
+
+    #[test]
+    fn a_use_is_one_statement_however_many_lines_it_spans() {
+        let nodes = parse("use std::{\n    fmt::{self, Display as D},\n    io,\n};\nuse crate::a::*;\npub(crate) use foo as bar;\nuse std::io::Write as _;\n");
+        let uses: Vec<(&str, Option<&str>, bool)> = nodes
+            .iter()
+            .filter_map(|n| if let AstNode::Use(u) = n { Some((u.path.as_str(), u.alias.as_deref(), u.is_glob)) } else { None })
+            .collect();
+        assert_eq!(uses, vec![("std::{fmt::{self, Display as D}, io}", None, false), ("crate::a::*", None, true), ("foo", Some("bar"), false), ("std::io::Write", Some("_"), false)]);
+        let Some(AstNode::Use(u)) = nodes.iter().find(|n| matches!(n, AstNode::Use(u) if u.alias.as_deref() == Some("bar"))) else { panic!() };
+        assert_eq!(u.visibility, Visibility::Crate);
+    }
+
+    #[test]
+    fn items_nested_in_functions_and_in_item_macros_are_declared() {
+        let src = "fn outer() {\n    fn inner() {}\n    use std::io;\n    let f = |x| x;\n}\ncfg_net! {\n    pub fn spawn() {}\n    pub struct S;\n    cfg_rt! { pub fn deep() {} }\n}\nlazy_static! { static ref X: u8 = 1; }\nprintln!(\"fn not_a_fn() {}\");\n";
+        let nodes = parse(src);
+        let at: Vec<(String, usize)> = nodes.iter().map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(
+            at,
+            vec![("outer".into(), 1), ("inner".into(), 2), ("std::io".into(), 3), ("spawn".into(), 7), ("S".into(), 8), ("deep".into(), 9), ("X".into(), 11)],
+            "lazy_static's `static ref` is a static; the string of `println!` is not read as items"
+        );
+    }
+
+    #[test]
+    fn an_item_macro_with_parentheses_and_a_semicolon_is_read_like_one_with_braces() {
+        let nodes = parse("cfg_unix!(\n    impl Ready {\n        pub fn with_ready(&self) {}\n    }\n);\nimpl A {\n    cfg_x! { pub fn f() {} }\n}\nfn g() { println!(\"fn no() {}\"); }\n");
+        let names: Vec<(String, usize)> = nodes.iter().map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(names, vec![("Ready".into(), 2), ("with_ready".into(), 3), ("A".into(), 6), ("f".into(), 7), ("g".into(), 9)]);
+    }
+
+    #[test]
+    fn an_empty_generic_list_in_a_macro_body_does_not_hide_its_items() {
+        let nodes = parse("generate! {\n    impl<> Waiter {\n        unsafe fn addr(self: NonNull<Self>) {}\n    }\n}\n");
+        let at: Vec<(String, usize)> = nodes.iter().map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(at, vec![("Waiter".into(), 2), ("addr".into(), 3)]);
+    }
+
+    #[test]
+    fn items_inside_the_closure_a_macro_call_is_given_are_declared() {
+        let src = "rgtest!(first, |dir: Dir, mut cmd: TestCommand| {\n    const HAYSTACK: &str = \"x\";\n    fn helper() {}\n    dir.create(HAYSTACK);\n});\nfn real() {\n    assert_eq!(foo(), (1, 2));\n    let v = vec![(1, 2), (3, 4)];\n    tokio::select! { _ = a => { fn arm() {} } }\n}\n";
+        let nodes = parse(src);
+        let at: Vec<(String, usize)> = nodes.iter().map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(at, vec![("HAYSTACK".into(), 2), ("helper".into(), 3), ("real".into(), 6), ("arm".into(), 9)]);
+    }
+
+    #[test]
+    fn what_a_macro_rules_template_declares_without_naming_it_by_a_fragment_is_declared() {
+        let src = "macro_rules! rt_test {\n    ($($t:tt)*) => {\n        mod scheduler {\n            $($t)*\n\n            const NUM_WORKERS: usize = 1;\n\n            const _: fn() = || { let f = $($f $(::<$($g),*>)? )::+( $( x!($a) ),* ); };\n            fn rt() {}\n        }\n    };\n    ($name:ident) => {\n        fn $name() {}\n        fn fixed() {}\n    };\n}\n";
+        let nodes = parse(src);
+        let at: Vec<(String, usize)> = nodes.iter().map(|n| (n.name().to_string(), n.location().unwrap().start_line)).collect();
+        assert_eq!(at, vec![("rt_test".into(), 1), ("scheduler".into(), 3), ("NUM_WORKERS".into(), 6), ("_".into(), 8), ("rt".into(), 9), ("fixed".into(), 14)], "`fn $name` names nothing");
+    }
+
+    #[test]
+    fn docs_and_attributes_belong_to_the_item_they_precede() {
+        let nodes = parse("//! the module\n\n/// one\n// plain\n/// two\n#[inline]\n#[must_use]\npub fn f() {}\n\nfn g() {}\n/** block doc */\nfn h() {}\n");
+        let docs: Vec<(&str, Option<&str>, usize)> = nodes
+            .iter()
+            .filter_map(|n| if let AstNode::Function(f) = n { Some((f.name.as_str(), f.doc_comment.as_deref(), f.attributes.len())) } else { None })
+            .collect();
+        assert_eq!(docs, vec![("f", Some("one\ntwo"), 2), ("g", None, 0), ("h", Some("block doc"), 0)]);
+    }
+
+    #[test]
+    fn a_file_with_a_syntax_error_still_gives_what_parses() {
+        let nodes = parse("fn ok() {}\nfn broken( {\nstruct After;\n");
+        assert!(nodes.iter().any(|n| n.name() == "ok"));
+    }
+
+    #[test]
+    fn locations_use_the_file_path() {
+        let nodes = RustParser::new().unwrap().parse_file(&PathBuf::from("a/b.rs"), "fn f() {}\n").unwrap();
+        assert_eq!(nodes[0].location().unwrap().file, PathBuf::from("a/b.rs"));
     }
 }

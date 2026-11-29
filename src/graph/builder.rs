@@ -891,6 +891,18 @@ impl GraphBuilder {
             ));
         }
 
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                macro_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&macro_iri, loc);
+        }
+
         Ok(())
     }
 
@@ -1090,23 +1102,42 @@ mod tests {
         assert!(import_has_path, "imports carry their file");
     }
 
-    /// Rust, Python and TypeScript are parsed line by line, so where a
-    /// declaration ends is usually unknown. An unknown end is left out rather
-    /// than written as a one-line span (a consumer's measurement, 2026-11-07: 0 of 466 Rust
-    /// declarations had endLine > startLine). A known end is kept.
+    /// A parser that does not know where a declaration ends leaves the end out
+    /// rather than writing a one-line span (a consumer's measurement, 2026-11-07:
+    /// 0 of 466 Rust declarations had endLine > startLine, from the line reader
+    /// Rust has since been moved off). A known end is kept.
     #[test]
     fn unknown_ends_are_omitted_and_known_ends_kept() {
         let parser = crate::parser::MultiLanguageParser::new().unwrap();
         let mut nodes = parser.parse_file(std::path::Path::new("src/lib.rs"), "pub fn run() {\n    work();\n}\n").unwrap();
         nodes.extend(parser.parse_file(std::path::Path::new("pkg/conf.py"), "TABLE = {\n    'a': 1,\n}\n").unwrap());
+        // a declaration whose start is known and whose end is not
+        nodes.push(AstNode::Function(FunctionNode {
+            name: "blind".into(),
+            visibility: crate::parser::Visibility::Private,
+            generics: vec![],
+            parameters: vec![],
+            return_type: None,
+            is_async: false,
+            is_const: false,
+            is_unsafe: false,
+            is_extern: false,
+            abi: None,
+            body_calls: vec![],
+            doc_comment: None,
+            attributes: vec![],
+            location: Some(SourceLocation::start_only("src/other.rs", 4, 0, 10)),
+        }));
         let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
         let values = |label: &str, predicate: &str| -> Vec<String> {
             let subject = triples.iter().find(|t| t.predicate.as_str().ends_with("rdf-schema#label") && t.object.to_string().contains(&format!("\"{}\"", label)))
                 .unwrap_or_else(|| panic!("no node labelled {}", label)).subject.clone();
             triples.iter().filter(|t| t.subject == subject && t.predicate.as_str().ends_with(predicate)).map(|t| t.object.to_string()).collect()
         };
-        assert_eq!(values("run", "/startLine").len(), 1, "the start is known");
-        assert_eq!(values("run", "/endLine"), Vec::<String>::new(), "a line-based parser does not know where run ends");
+        assert_eq!(values("blind", "/startLine").len(), 1, "the start is known");
+        assert_eq!(values("blind", "/endLine"), Vec::<String>::new(), "an unknown end is omitted");
+        let run_end = values("run", "/endLine");
+        assert!(run_end.len() == 1 && run_end[0].starts_with("\"3\""), "Rust knows where run ends: {:?}", run_end);
         let table_end = values("TABLE", "/endLine");
         assert_eq!(table_end.len(), 1, "a multi-line module assignment knows its end: {:?}", table_end);
         assert!(table_end[0].starts_with("\"3\""), "{:?}", table_end);

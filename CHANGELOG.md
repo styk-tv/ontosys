@@ -7,8 +7,8 @@
   fields and tags, interfaces and embedded interfaces, defined types and
   aliases, constants and variables, generics — each with its real span. New
   predicate `code:isEmbedded` (on a `Field`); struct tags are `code:hasAttribute`
-  on the field. Existing graphs are unchanged: a build of C, Rust, Python,
-  TypeScript or JavaScript sources is byte-identical to 0.9's.
+  on the field. The Go commit changed no other language's graph; the changes to
+  Rust, Python, TypeScript and JavaScript are listed below.
 - **Go complexity**: a Go profile for the engine (cyclomatic, cognitive,
   loops with their header parts, calls, exits, closures), loop bounds for
   `for` and `range` forms, fan-in, fan-out and call cycles. A method recurses
@@ -64,6 +64,25 @@
   import and binding matches on four repositories, and the complexity scan's
   functions that found no declaration (60% of TypeScript functions on
   opentelemetry-js, 17% on a mixed repository) now all have one.
+- **Rust is read with tree-sitter** (it was line-based, and never saw a field, a
+  variant, a `static`, a type alias, a macro, or where anything ends). Structs with
+  their fields (a tuple's by position), enums with their variants, traits (their
+  associated types), impl blocks, functions and methods with real spans, generics,
+  parameters, return type and modifiers, every `use` as one statement (a multi-line
+  `use a::{\n    b,\n}` was one named `a::{`), `mod`, `const`, `static`, type aliases,
+  `macro_rules!` (now with a location and its doc), doc comments and attributes.
+  Items a macro declares are read: `cfg_net! { pub fn f() {} }`,
+  `thread_local! { … }`, a closure given to a macro call, and what a
+  `macro_rules!` template declares without naming it by a fragment. Names, kinds and
+  IRIs of functions, structs, enums, traits, constants, modules and imports are
+  unchanged; what changes is the line reader's mistakes: an impl with generics
+  (`impl<T> Foo<T>`) was named `inherent-for-` and is `inherent-for-Foo`. Measured
+  against `syn` on five repositories: every declaration, span, field, variant and
+  macro agrees. Kept / fixed / lost on those: 79 declarations the old reader had are
+  gone: 45 are `fn $name()` of a template (no function), 28 are in a comment or a
+  string, 3 are in a DSL (`quote!`, `proptest!`), 3 are methods of a type a template
+  names by a fragment. New: fields, variants, statics, type aliases, macros,
+  associated types, and every declaration in a multi-line construct.
 - **Python call edges** (`code:calls`, as for Go): a call the source settles
   (a function of the module, a nested function, an imported name, a class
   constructor through its bases, `self.m()`, `super().m()`, `Class.m()`, and

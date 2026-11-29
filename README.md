@@ -118,19 +118,32 @@ ontosys stats
 |----------|-----------|------------|
 | C | `.c`, `.h` | tree-sitter syntax tree: functions (signature, header comment, calls, identifiers, diagnostic messages, body hash), prototypes, structs/fields, enums, typedefs, macros, globals, includes |
 | Go | `.go` | tree-sitter syntax tree: package clause, imports, functions, methods grouped by receiver type, structs with fields (embedded fields, tags), interfaces (embedded interfaces), defined types and aliases, constants and variables, generics — each with its real span |
-| Rust | `.rs` | Declarations (line-based) |
+| Rust | `.rs` | tree-sitter syntax tree: structs with their fields, enums with their variants, traits, impl blocks, functions and methods (generics, parameters, return type, `async`/`const`/`unsafe`/`extern`), every `use`, `mod`, `const`, `static`, type alias and `macro_rules!`, doc comments and attributes — each with its real span; items a macro declares are read too |
 | Python | `.py` | tree-sitter syntax tree: classes, functions and methods (decorators, parameters, return type, docstring), every name an import binds, module-level assignments: `UPPER_CASE` names as constants, others as variables |
 | TypeScript | `.ts`, `.tsx` | tree-sitter syntax tree: classes, interfaces, type aliases, enums; functions, methods, accessors, constructors and the functions that variables, object properties and class fields hold; imports, re-exports and `require`; module-level constants and variables |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | the same, from the JavaScript grammar (JSX included) |
 | Markdown | `.md` | Docs layer: ATX-heading outline + verbatim content into `docs.json` |
 
-C, Go, Python, TypeScript and JavaScript are parsed into real syntax trees
-(tree-sitter-c, -go, -python, -typescript, -javascript). Rust uses line-based
-heuristic extraction of declarations (functions, structs, traits, enums,
-constants, imports, …) — not a full syntax tree. Every declaration carries its
-location: `filePath` relative to the repository and start line. The end line is
-written only where the parser knows it (every language but Rust); a line-based
-parser never guesses a one-line span.
+C, Go, Rust, Python, TypeScript and JavaScript are parsed into real syntax trees
+(tree-sitter-c, -go, -rust, -python, -typescript, -javascript). Every declaration
+carries its location: `filePath` relative to the repository, its start line and its
+end line (a parser that does not know where a declaration ends writes no end, and
+never guesses a one-line span).
+
+Rust follows `syn`, the parser Rust's own tooling uses. A declaration starts on the
+line of its name and ends where its tree ends. A `fn` is a function wherever it is
+(a free function, a method, a trait method, one nested in another); an impl block is
+named for its trait and its type (`Display-for-Point`, `inherent-for-Point`,
+generics left out); a `use` is one statement however many lines it spans; a
+struct's fields (a tuple's by position) and an enum's variants are declared, with
+their types, visibility and docs. A macro invoked where an item stands
+(`cfg_net! { pub fn f() {} }`, `thread_local! { static X: u8 = 0; }`), a closure
+given to a macro call (`rgtest!(name, |dir| { const X: u8 = 1; })`) and what a
+`macro_rules!` template declares without naming it by a fragment are read as code
+when their tokens parse; `fn $name()` declares nothing. Measured against `syn` on
+five repositories (22,000 declarations in the largest, macros opened by `syn` too):
+every declaration, span, field, variant and macro agrees, and every function the
+complexity scan finds has its declaration.
 
 TypeScript and JavaScript follow TypeScript's own parser. A declaration starts
 on the line of its name and ends where its tree ends (a function a variable
@@ -490,9 +503,8 @@ its lines in the old build (up to `--history-commits`, default 5): read from
 graph is the same for the same commit; history is not, a shallow clone has less
 of it). Each commit has its date, subject, body (trailers removed, addresses
 redacted), the `#123` references it names, and how many of the lines are its.
-Nobody is named: no author, committer or address is read. A parser that does not
-know where a declaration ends (Rust) gives the
-commit of its first line only.
+Nobody is named: no author, committer or address is read. A declaration whose end
+the parser does not know gives the commit of its first line only.
 
 Call edges are stated for C, Go, Python, JavaScript and TypeScript; for Rust the report says so
 and lists no callers. The result is deterministic: two builds give the same
