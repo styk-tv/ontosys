@@ -11,8 +11,26 @@
   TypeScript or JavaScript sources is byte-identical to 0.9's.
 - **Go complexity**: a Go profile for the engine (cyclomatic, cognitive,
   loops with their header parts, calls, exits, closures), loop bounds for
-  `for` and `range` forms, calls resolved by unique name into fan-in, fan-out
-  and call cycles. A method recurses through its receiver, not by bare name.
+  `for` and `range` forms, fan-in, fan-out and call cycles. A method recurses
+  through its receiver, not by bare name.
+- **Go call edges** (`code:calls`, new in graph.nt): a call the source settles
+  (a function of the same package, a function of an imported package that lives
+  in the repository, a method on the method's own receiver) is an edge to that
+  function; a call it does not settle points at a `code:ExternalSymbol`, which
+  lists the repository methods it may be as `code:candidates` and links to none.
+  `go.mod` files are read and are inputs of the build. New terms
+  `code:calls`, `code:ExternalSymbol`, `code:candidates` in `ontology/code.ttl`.
+  Rust, Python, JS/TS and C state no `code:calls` yet.
+- **`ontosys diff` for every language.** An entity of any class has its own
+  section (functions, structs and classes, enums, traits and interfaces, type
+  aliases, constants, variables, imports, fields, parameters, modules, files)
+  instead of "other (count only)"; the line and column facts of the non-C
+  graph are ignored, so a comment added above a function no longer changes it;
+  a function that changed file with the same name and `oc:definitionSha256` is
+  a move; `--json` gains `file`, `parent` and a `moves` list. The terms
+  ontosys owns print with prefixes (`co:`, `code:`, `oc:`): a C report shows
+  `code changed` for `oc:definitionSha256` and `oc:statementCount` for the
+  full IRI it used to print. Nothing else in a C report moves.
 - A `vendor/` directory holding `modules.txt` is skipped.
 - tree-sitter-go 0.25 does not know Go 1.26's `new(value)`; such a file is
   read a second time with the call renamed (see Known Limitations).

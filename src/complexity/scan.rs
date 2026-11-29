@@ -10,6 +10,41 @@ use super::profiles::text;
 use super::Grammar;
 use tree_sitter::{Node, Parser};
 
+/// One import of a file: its path, the name it is bound to when the file
+/// says so, and whether it is a dot import (its names are used bare).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub path: String,
+    pub name: Option<String>,
+    pub dot: bool,
+}
+
+/// What a file says about the names its functions use: its package and its
+/// imports. One value per file, shared by that file's functions.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileScope {
+    pub package: String,
+    pub imports: Vec<Import>,
+}
+
+/// The type a method belongs to and the name it gives its receiver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Owner {
+    /// The receiver variable (`""` when it has none or it is `_`).
+    pub receiver: String,
+    /// The receiver's type without `*` and type arguments.
+    pub type_name: String,
+}
+
+/// A name a Go function binds, and the bytes it holds over: from the end of
+/// its declaration to the end of the block it is declared in.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Local {
+    pub name: String,
+    pub from: usize,
+    pub until: usize,
+}
+
 /// One named function with a body, as the scan saw it.
 #[derive(Debug, Clone)]
 pub struct FunctionFacts {
@@ -28,6 +63,14 @@ pub struct FunctionFacts {
     /// An abstract method or a stub body (`...`, `raise NotImplementedError`,
     /// `todo!()`): it states no cost of its own.
     pub stub: bool,
+    /// Go: the file's package and imports.
+    pub scope: Option<std::sync::Arc<FileScope>>,
+    /// Go: the type a method belongs to.
+    pub owner: Option<Owner>,
+    /// Go: every name the function binds itself (parameters, results,
+    /// variables, range and type-switch variables) with the bytes it holds
+    /// over, sorted. A call to a bound name is a call through a value.
+    pub locals: Vec<Local>,
 }
 
 /// Facts for every named function with a body, in document order, and the
@@ -55,6 +98,8 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
     } else {
         0
     };
+    let go_scope = (grammar == Grammar::Go)
+        .then(|| std::sync::Arc::new(go_scope(root, bytes)));
     let mut out = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((n, inside_fn)) = stack.pop() {
@@ -77,6 +122,9 @@ pub fn scan_file(rel_path: &str, bytes: &[u8], grammar: Grammar) -> (Vec<Functio
                 name,
                 grammar,
                 stub,
+                scope: go_scope.clone(),
+                owner: go_owner(def, bytes),
+                locals: if grammar == Grammar::Go { go_locals(def, bytes) } else { Vec::new() },
             });
         }
         let enters_function =
@@ -106,6 +154,170 @@ fn go_receiver(def: Node, src: &[u8]) -> Option<String> {
         .map(|n| text(n, src))
         .filter(|n| *n != "_");
     Some(name.unwrap_or("").to_string())
+}
+
+/// The type a Go method belongs to, and the name it gives its receiver;
+/// `None` when `def` is not a Go method.
+fn go_owner(def: Node, src: &[u8]) -> Option<Owner> {
+    let receiver = go_receiver(def, src)?;
+    let recv = def.child_by_field_name("receiver")?;
+    let mut c = recv.walk();
+    let decl = recv
+        .named_children(&mut c)
+        .find(|d| d.kind() == "parameter_declaration")?;
+    let mut ty = decl.child_by_field_name("type")?;
+    // `*Server[T]`: the pointer and the type arguments are not the type's name.
+    loop {
+        match ty.kind() {
+            "pointer_type" | "parenthesized_type" => {
+                let mut k = ty.walk();
+                let inner = ty.named_children(&mut k).next();
+                ty = inner?;
+            }
+            "generic_type" => ty = ty.child_by_field_name("type")?,
+            _ => break,
+        }
+    }
+    Some(Owner {
+        receiver,
+        type_name: text(ty, src).to_string(),
+    })
+}
+
+/// Every name a Go function binds in its own text, and the bytes it holds
+/// over: a parameter in the whole function, a variable from the end of its
+/// declaration (`x := x.f()` calls the outer `x`) to the end of its block, a
+/// range or type-switch variable in its statement. Sorted.
+fn go_locals(def: Node, src: &[u8]) -> Vec<Local> {
+    // The smallest construct a name declared inside `n` belongs to.
+    fn scope_end(n: Node) -> usize {
+        let mut p = n.parent();
+        while let Some(x) = p {
+            if matches!(
+                x.kind(),
+                "block"
+                    | "if_statement"
+                    | "for_statement"
+                    | "expression_switch_statement"
+                    | "type_switch_statement"
+                    | "expression_case"
+                    | "type_case"
+                    | "default_case"
+                    | "communication_case"
+                    | "func_literal"
+                    | "function_declaration"
+                    | "method_declaration"
+            ) {
+                return x.end_byte();
+            }
+            p = x.parent();
+        }
+        n.end_byte()
+    }
+    let mut names: Vec<Local> = Vec::new();
+    let mut stack = vec![def];
+    while let Some(n) = stack.pop() {
+        let mut add = |list: Node, from: usize, until: usize| {
+            let mut ids = Vec::new();
+            if list.kind() == "identifier" {
+                ids.push(list);
+            }
+            let mut c = list.walk();
+            ids.extend(list.named_children(&mut c).filter(|x| x.kind() == "identifier"));
+            for id in ids {
+                names.push(Local { name: text(id, src).to_string(), from, until });
+            }
+        };
+        match n.kind() {
+            "short_var_declaration" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    add(left, n.end_byte(), scope_end(n));
+                }
+            }
+            // The variables of `for k, v := range xs` live in the statement.
+            "range_clause" => {
+                if let Some(left) = n.child_by_field_name("left") {
+                    add(left, n.end_byte(), scope_end(n));
+                }
+            }
+            "var_spec" | "const_spec" => {
+                let mut c = n.walk();
+                let ids: Vec<Node> = n.children_by_field_name("name", &mut c).collect();
+                for id in ids {
+                    add(id, n.end_byte(), scope_end(n));
+                }
+            }
+            "parameter_declaration" | "variadic_parameter_declaration" => {
+                let mut c = n.walk();
+                let ids: Vec<Node> = n.children_by_field_name("name", &mut c).collect();
+                for id in ids {
+                    add(id, n.start_byte(), scope_end(n));
+                }
+            }
+            "type_switch_statement" => {
+                if let Some(alias) = n.child_by_field_name("alias") {
+                    add(alias, alias.end_byte(), n.end_byte());
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    names.retain(|l| l.name != "_");
+    names.sort();
+    names
+}
+
+/// A Go file's package and what it imports.
+fn go_scope(root: Node, src: &[u8]) -> FileScope {
+    let mut scope = FileScope::default();
+    let mut c = root.walk();
+    for top in root.named_children(&mut c) {
+        match top.kind() {
+            "package_clause" => {
+                let mut k = top.walk();
+                let name = top
+                    .named_children(&mut k)
+                    .find(|n| n.kind() == "package_identifier");
+                if let Some(n) = name {
+                    scope.package = text(n, src).to_string();
+                }
+            }
+            "import_declaration" => {
+                let mut specs = Vec::new();
+                let mut k = top.walk();
+                for child in top.named_children(&mut k) {
+                    match child.kind() {
+                        "import_spec" => specs.push(child),
+                        "import_spec_list" => {
+                            let mut j = child.walk();
+                            specs.extend(child.named_children(&mut j).filter(|s| s.kind() == "import_spec"));
+                        }
+                        _ => {}
+                    }
+                }
+                for spec in specs {
+                    let Some(path) = spec.child_by_field_name("path") else {
+                        continue;
+                    };
+                    let path = text(path, src).trim_matches(|c| c == '"' || c == '`').to_string();
+                    let mut import = Import { path, name: None, dot: false };
+                    if let Some(name) = spec.child_by_field_name("name") {
+                        match name.kind() {
+                            "dot" => import.dot = true,
+                            // `_` binds nothing.
+                            "blank_identifier" => continue,
+                            _ => import.name = Some(text(name, src).to_string()),
+                        }
+                    }
+                    scope.imports.push(import);
+                }
+            }
+            _ => {}
+        }
+    }
+    scope
 }
 
 /// `async def`, `async function`, `async fn`: a call returns before the body runs.
@@ -276,6 +488,49 @@ mod tests {
         // Recursion adds one to the cognitive cost.
         assert_eq!(facts[3].tier_a.cognitive, 1);
         assert_eq!(facts[0].tier_a.cognitive, 0);
+    }
+
+    /// What a call in a Go function can mean depends on where the function
+    /// stands: its package, what the file imports, and the type it is a
+    /// method of. The scan reports all three beside the facts.
+    #[test]
+    fn a_go_function_knows_its_package_imports_and_owner_type() {
+        let go = "package demo\n\nimport (\n\t\"fmt\"\n\tstr \"strings\"\n\t. \"math\"\n\t_ \"embed\"\n\traw `os`\n)\n\nfunc Free() {}\n\nfunc (s *Server[T]) Start() {}\n\nfunc (Plain) Anon() {}\n\nfunc (v Value) Get() {}\n";
+        let facts = scan_file("a/x.go", go.as_bytes(), Grammar::Go).0;
+        let scope = facts[0].scope.as_ref().expect("a Go function has its file scope");
+        assert_eq!(scope.package, "demo");
+        let imports: Vec<(&str, Option<&str>, bool)> = scope
+            .imports
+            .iter()
+            .map(|i| (i.path.as_str(), i.name.as_deref(), i.dot))
+            .collect();
+        assert_eq!(
+            imports,
+            vec![
+                ("fmt", None, false),
+                ("strings", Some("str"), false),
+                ("math", None, true),
+                ("os", Some("raw"), false),
+            ],
+            "a blank import binds nothing, so it is left out"
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(facts[0].scope.as_ref().unwrap(), facts[1].scope.as_ref().unwrap()),
+            "one scope per file, shared"
+        );
+        let owners: Vec<Option<(&str, &str)>> = facts
+            .iter()
+            .map(|f| f.owner.as_ref().map(|o| (o.receiver.as_str(), o.type_name.as_str())))
+            .collect();
+        assert_eq!(
+            owners,
+            vec![
+                None,
+                Some(("s", "Server")),
+                Some(("", "Plain")),
+                Some(("v", "Value"))
+            ]
+        );
     }
 
     /// The scan reads the file on its own path: Go 1.26's `new(value)` must not

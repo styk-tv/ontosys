@@ -192,6 +192,7 @@ fn family(g: Grammar) -> u8 {
 /// Add the attached Rust, Python and JS/TS functions. A call resolves to a
 /// repository function only when exactly one function of that name exists in
 /// the same language family (JavaScript, TypeScript and TSX are one family).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn model_add_scanned(m: &mut Model, attached: Vec<(Iri, FunctionFacts)>) {
     model_add_scanned_with(m, attached, &std::collections::BTreeSet::new());
 }
@@ -199,17 +200,33 @@ pub fn model_add_scanned(m: &mut Model, attached: Vec<(Iri, FunctionFacts)>) {
 /// As [`model_add_scanned`]; `unattached` names `(grammar, name)` of
 /// functions the scan saw but could not attach. A call to such a name is
 /// [`Target::Unattached`]: an unseen definition may be the one it runs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn model_add_scanned_with(
     m: &mut Model,
     attached: Vec<(Iri, FunctionFacts)>,
     unattached: &std::collections::BTreeSet<(Grammar, String)>,
+) {
+    model_add_scanned_in(m, attached, unattached, &super::go_calls::GoModules::default());
+}
+
+/// As [`model_add_scanned_with`]; Go calls resolve by Go's own scoping rules
+/// (see [`super::go_calls`]), which need the repository's Go modules.
+pub fn model_add_scanned_in(
+    m: &mut Model,
+    attached: Vec<(Iri, FunctionFacts)>,
+    unattached: &std::collections::BTreeSet<(Grammar, String)>,
+    modules: &super::go_calls::GoModules,
 ) {
     let unattached: std::collections::HashSet<(u8, &str)> = unattached
         .iter()
         .map(|(g, n)| (family(*g), n.as_str()))
         .collect();
     let first = m.fns.len();
+    // Where each Go function stands, for resolving its calls by Go's rules.
+    type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>);
+    let mut go_at: HashMap<usize, GoAt> = HashMap::new();
     for (iri, f) in attached {
+        let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone()));
         let def = DefRec {
             tier_a: f.tier_a,
             loops: f.loops,
@@ -218,8 +235,28 @@ pub fn model_add_scanned_with(
             targets: Vec::new(),
             stub: f.stub,
         };
-        m.add_def(iri, &f.name, &f.file, f.grammar, def);
+        let at = m.add_def(iri, &f.name, &f.file, f.grammar, def);
+        if let (Grammar::Go, Some(go)) = (f.grammar, go) {
+            go_at.entry(at).or_insert(go);
+        }
     }
+    let go_fns: Vec<super::go_calls::GoFn> = {
+        let mut v: Vec<_> = go_at
+            .into_iter()
+            .map(|(idx, (scope, owner, locals))| super::go_calls::GoFn {
+                idx,
+                file: m.fns[idx].file.clone(),
+                name: m.fns[idx].name.clone(),
+                scope,
+                owner,
+                locals,
+            })
+            .collect();
+        v.sort_by_key(|g| g.idx);
+        v
+    };
+    let go_resolver = super::go_calls::Resolver::new(&go_fns, modules);
+    let go_by_idx: HashMap<usize, &super::go_calls::GoFn> = go_fns.iter().map(|g| (g.idx, g)).collect();
     let mut by_name: HashMap<(u8, &str), Vec<usize>> = HashMap::new();
     for (i, f) in m.fns.iter().enumerate().skip(first) {
         by_name
@@ -229,7 +266,9 @@ pub fn model_add_scanned_with(
     }
     let resolved: Vec<Vec<Vec<Target>>> = m.fns[first..]
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(k, f)| {
+            let go_caller = go_by_idx.get(&(first + k)).copied();
             f.defs
                 .iter()
                 .map(|d| {
@@ -237,6 +276,19 @@ pub fn model_add_scanned_with(
                         .calls
                         .iter()
                         .map(|c| match c.kind {
+                            _ if go_caller.is_some() => {
+                                let t = go_resolver.resolve(go_caller.unwrap(), c);
+                                // A name the scan saw defined but could not attach
+                                // is not "nothing": its cost is unknown.
+                                match t {
+                                    Target::External(_)
+                                        if unattached.contains(&(family(f.grammar), c.callee.as_str())) =>
+                                    {
+                                        Target::Unattached(c.callee.clone())
+                                    }
+                                    t => t,
+                                }
+                            }
                             // `x in y` dispatches to a repository `__contains__` as
                             // much as a method call does.
                             CallKind::Direct | CallKind::Method | CallKind::Operator => {

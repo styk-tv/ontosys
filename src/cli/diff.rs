@@ -18,6 +18,16 @@ use std::path::{Path, PathBuf};
 const RDF_TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
 const RDFS_LABEL: &str = "<http://www.w3.org/2000/01/rdf-schema#label>";
 const CX: &str = "https://ontosys.io/ns/c#";
+const CO_NS: &str = "http://codeontology.org/ontology/";
+const CODE_NS: &str = "http://example.org/code/";
+const OC_NS: &str = "https://ontosys.io/ns/code#";
+/// The hash of a function's bytes: what changes when its code does.
+const OC_DEFINITION_SHA256: &str = "https://ontosys.io/ns/code#definitionSha256";
+/// The class of a function in every language but C.
+const CO_FUNCTION: &str = "http://codeontology.org/ontology/Function";
+/// `startLine`, `startColumn`, `endLine`, `endColumn`: where a declaration
+/// sits, not what it is.
+const CODE_POSITIONAL: &[&str] = &["startLine", "endLine", "startColumn", "endColumn", "line"];
 
 /// Facts that move whenever unrelated lines are added above them.
 const POSITIONAL: &[&str] = &["startLine", "endLine", "line", "parseErrors"];
@@ -36,10 +46,34 @@ pub const SECTIONS: &[(&str, &str)] = &[
     ("cx:GlobalVariable", "Global variables"),
     ("cx:SourceFile", "Source files"),
     ("cx:HeaderFile", "Header files"),
+    // Every other language: functions and methods, types, constants, ...
+    ("http://codeontology.org/ontology/Function", "Functions"),
+    ("http://example.org/code/Struct", "Structs and classes"),
+    ("http://example.org/code/Enum", "Enums"),
+    ("http://example.org/code/Trait", "Traits and interfaces"),
+    ("http://example.org/code/Implementation", "Implementations"),
+    ("http://example.org/code/TypeAlias", "Type aliases"),
+    ("http://example.org/code/Constant", "Constants"),
+    ("http://example.org/code/Variable", "Variables"),
+    ("http://codeontology.org/ontology/Field", "Fields"),
+    ("http://codeontology.org/ontology/Parameter", "Parameters"),
+    ("http://example.org/code/TypeParameter", "Type parameters"),
+    ("http://example.org/code/Import", "Imports"),
+    ("http://codeontology.org/ontology/Module", "Modules"),
+    ("http://codeontology.org/ontology/File", "Files"),
 ];
 
 /// Sections shown as counts only (bookkeeping, not meaning).
-const COUNT_ONLY: &[&str] = &["cx:ExternalSymbol", "cx:SystemHeader", "owl:Class", "owl:ObjectProperty", "owl:DatatypeProperty"];
+const COUNT_ONLY: &[&str] = &[
+    "cx:ExternalSymbol",
+    "cx:SystemHeader",
+    "owl:Class",
+    "owl:ObjectProperty",
+    "owl:DatatypeProperty",
+    "https://ontosys.io/ns/code#ExternalSymbol",
+    "http://example.org/code/LifetimeParameter",
+    "http://usefulinc.com/ns/doap#Project",
+];
 
 /// Profile predicates of a function, with their reading.
 pub const PROFILE: &[(&str, &str)] = &[
@@ -48,6 +82,10 @@ pub const PROFILE: &[(&str, &str)] = &[
     ("cx:calls", "calls"),
     ("cx:usesType", "uses type"),
     ("rdfs:comment", "comment"),
+    ("https://ontosys.io/ns/code#calls", "calls"),
+    ("http://codeontology.org/ontology/hasParameter", "parameters"),
+    ("http://example.org/code/returnType", "returns"),
+    ("http://example.org/code/visibility", "visibility"),
 ];
 
 /// One graph: entity → set of (predicate, object), plus lookups for rendering.
@@ -89,9 +127,21 @@ pub fn compact(iri: &str) -> String {
     inner.to_string()
 }
 
+/// A name for a person to read: the namespaces ontosys owns get their
+/// prefix. (`compact` leaves them whole: the explorer matches on that form.)
+pub fn short(s: &str) -> String {
+    for (ns, prefix) in [(CO_NS, "co"), (CODE_NS, "code"), (OC_NS, "oc")] {
+        if let Some(local) = s.strip_prefix(ns) {
+            return format!("{prefix}:{local}");
+        }
+    }
+    s.to_string()
+}
+
 fn is_positional(p: &str) -> bool {
     let c = compact(p);
     c.strip_prefix("cx:").map_or(false, |l| POSITIONAL.contains(&l))
+        || c.strip_prefix(CODE_NS).map_or(false, |l| CODE_POSITIONAL.contains(&l))
 }
 
 /// Lexical form of a literal object, unescaped.
@@ -122,6 +172,7 @@ pub fn literal_text(o: &str) -> Option<String> {
 impl Graph {
     pub fn load(text: &str) -> Graph {
         let mut g = Graph::default();
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
         for line in text.lines() {
             let Some(l) = split(line) else { continue };
             g.triples += 1;
@@ -137,8 +188,17 @@ impl Graph {
                 _ => {
                     let p = compact(l.p);
                     match p.as_str() {
-                        "cx:hasField" | "cx:hasMember" => {
+                        "cx:hasField" | "cx:hasMember" | "http://codeontology.org/ontology/hasParameter" => {
                             g.parent.insert(l.o.to_string(), l.s.to_string());
+                        }
+                        // Where a declaration of any other language lives.
+                        "http://example.org/code/filePath" => {
+                            if let Some(path) = literal_text(l.o) {
+                                files.insert(l.s.to_string(), path);
+                            }
+                        }
+                        "https://ontosys.io/ns/code#definitionSha256" => {
+                            g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
                         }
                         "cx:definedIn" => {
                             g.defined_in.insert(l.s.to_string(), l.o.to_string());
@@ -149,6 +209,14 @@ impl Graph {
                         _ => {}
                     }
                 }
+            }
+        }
+        // A file is named by its path; `cx:definedIn` names it by entity.
+        for (s, path) in files {
+            if !g.defined_in.contains_key(&s) {
+                let file = format!("<file:{path}>");
+                g.labels.entry(file.clone()).or_insert(path);
+                g.defined_in.insert(s, file);
             }
         }
         g
@@ -182,7 +250,7 @@ impl Graph {
             if self.types.contains_key(o) || self.labels.contains_key(o) {
                 return base;
             }
-            return compact(o);
+            return short(&compact(o));
         }
         o.to_string()
     }
@@ -288,23 +356,26 @@ pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
         }
     }
     let mut moves: Vec<(String, String)> = Vec::new();
-    if let (Some(ra), Some(ab)) = (removed.get("cx:Function"), added.get("cx:Function")) {
+    for class in ["cx:Function", CO_FUNCTION] {
+        let (Some(ra), Some(ab)) = (removed.get(class), added.get(class)) else { continue };
         let mut by_key: BTreeMap<(String, String), Vec<&String>> = BTreeMap::new();
         for s in ab {
             by_key.entry((b.label(s), b.body_hash.get(s).cloned().unwrap_or_default())).or_default().push(s);
         }
+        let mut found: Vec<(String, String)> = Vec::new();
         for s in ra {
             let key = (a.label(s), a.body_hash.get(s).cloned().unwrap_or_default());
             if let Some(v) = by_key.get_mut(&key) {
                 if let Some(t) = v.pop() {
-                    moves.push((s.clone(), t.clone()));
+                    found.push((s.clone(), t.clone()));
                 }
             }
         }
-        let moved_from: BTreeSet<&String> = moves.iter().map(|m| &m.0).collect();
-        let moved_to: BTreeSet<&String> = moves.iter().map(|m| &m.1).collect();
-        removed.get_mut("cx:Function").unwrap().retain(|s| !moved_from.contains(s));
-        added.get_mut("cx:Function").unwrap().retain(|s| !moved_to.contains(s));
+        let moved_from: BTreeSet<&String> = found.iter().map(|m| &m.0).collect();
+        let moved_to: BTreeSet<&String> = found.iter().map(|m| &m.1).collect();
+        removed.get_mut(class).unwrap().retain(|s| !moved_from.contains(s));
+        added.get_mut(class).unwrap().retain(|s| !moved_to.contains(s));
+        moves.extend(found);
     }
 
     Analysis { a, b, diffs, added, removed, changed, moves }
@@ -348,7 +419,7 @@ pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<Path
         }
     }
     if !moves.is_empty() {
-        writeln!(r, "| C functions moved unchanged (same name and body hash) | {} | | |", moves.len())?;
+        writeln!(r, "| Functions moved unchanged (same name and body hash) | {} | | |", moves.len())?;
     }
     writeln!(r)?;
 
@@ -359,8 +430,9 @@ pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<Path
             continue;
         }
         writeln!(r, "## {}\n", title)?;
-        if *class == "cx:Function" {
-            function_section(&mut r, &a, &b, &diffs, na, nr, nc, &moves)?;
+        if *class == "cx:Function" || *class == CO_FUNCTION {
+            let own: Vec<(String, String)> = moves.iter().filter(|m| a.section(&m.0) == *class).cloned().collect();
+            function_section(&mut r, &a, &b, &diffs, na, nr, nc, &own)?;
             continue;
         }
         if let Some(v) = na {
@@ -392,21 +464,45 @@ pub async fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<Path
     success(&format!("Report: {} ({} entities differ)", out_path.display(), diffs.len()));
 
     if let Some(jp) = json {
+        // A function that moved unchanged is one fact (below), not an add and a
+        // remove of it and of its parameters.
+        let mut moved: BTreeSet<&String> = BTreeSet::new();
+        for (from, to) in &moves {
+            moved.insert(from);
+            moved.insert(to);
+        }
+        let in_moved = |s: &String| moved.contains(s) || a.parent.get(s).is_some_and(|p| moved.contains(p)) || b.parent.get(s).is_some_and(|p| moved.contains(p));
         let entities: Vec<serde_json::Value> = diffs
             .iter()
+            .filter(|(s, _)| !in_moved(s))
             .map(|(s, d)| {
                 let in_b = b.labels.contains_key(s) || b.types.contains_key(s);
                 let g = if in_b { &b } else { &a };
+                let path = |g: &Graph| g.defined_in.get(s).map(|f| g.label(f));
                 serde_json::json!({
                     "iri": s.trim_matches(|c| c == '<' || c == '>'),
                     "label": g.label(s),
-                    "class": g.section(s),
-                    "removed": d.removed.iter().map(|(p, o)| serde_json::json!({"p": p, "o": a.render(o)})).collect::<Vec<_>>(),
-                    "added": d.added.iter().map(|(p, o)| serde_json::json!({"p": p, "o": b.render(o)})).collect::<Vec<_>>(),
+                    "class": short(g.section(s)),
+                    "file": path(g),
+                    "parent": g.parent.get(s).map(|p| p.trim_matches(|c| c == '<' || c == '>')),
+                    "removed": d.removed.iter().map(|(p, o)| serde_json::json!({"p": short(p), "o": a.render(o)})).collect::<Vec<_>>(),
+                    "added": d.added.iter().map(|(p, o)| serde_json::json!({"p": short(p), "o": b.render(o)})).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        fs::write(&jp, serde_json::to_string_pretty(&serde_json::json!({ "old": va, "new": vb, "entities": entities }))?)?;
+        let moves_json: Vec<serde_json::Value> = moves
+            .iter()
+            .map(|(from, to)| {
+                serde_json::json!({
+                    "label": b.label(to),
+                    "from": from.trim_matches(|c| c == '<' || c == '>'),
+                    "to": to.trim_matches(|c| c == '<' || c == '>'),
+                    "from_file": a.defined_in.get(from).map(|f| a.label(f)),
+                    "to_file": b.defined_in.get(to).map(|f| b.label(f)),
+                })
+            })
+            .collect();
+        fs::write(&jp, serde_json::to_string_pretty(&serde_json::json!({ "old": va, "new": vb, "entities": entities, "moves": moves_json }))?)?;
         success(&format!("JSON: {}", jp.display()));
     }
     Ok(())
@@ -498,15 +594,15 @@ fn function_section(
 
 /// The most significant kind of change to a function, for triage.
 pub fn change_kind(e: &EntityDiff) -> &'static str {
-    let preds: BTreeSet<&str> = e.removed.iter().chain(e.added.iter()).map(|(p, _)| p.as_str()).collect();
+    let preds: BTreeSet<String> = e.removed.iter().chain(e.added.iter()).map(|(p, _)| short(p)).collect();
     let has = |p: &str| preds.contains(p);
-    if has("cx:signature") || has("cx:parameters") {
+    if has("cx:signature") || has("cx:parameters") || has("co:hasParameter") || has("code:returnType") {
         "contract"
     } else if has("rdf:type") {
         "role"
-    } else if has("cx:calls") || has("cx:usesType") {
+    } else if has("cx:calls") || has("cx:usesType") || has("oc:calls") {
         "dependencies"
-    } else if has("cx:bodyHash") {
+    } else if has("cx:bodyHash") || has("oc:definitionSha256") {
         "implementation"
     } else if has("rdfs:comment") {
         "docs"
@@ -527,9 +623,14 @@ fn property_changes(r: &mut String, a: &Graph, b: &Graph, e: &EntityDiff, indent
         .chain(preds.iter().copied().filter(|p| !PROFILE.iter().any(|(q, _)| q == p)))
         .collect();
     for p in ordered {
-        let reading = PROFILE.iter().find(|(q, _)| *q == p).map(|(_, rd)| *rd).unwrap_or(p);
+        let short_p = short(p);
+        let reading = PROFILE.iter().find(|(q, _)| *q == p).map(|(_, rd)| *rd).unwrap_or(short_p.as_str());
         let old: Vec<String> = e.removed.iter().filter(|(q, _)| q == p).map(|(_, o)| a.render(o)).collect();
         let new: Vec<String> = e.added.iter().filter(|(q, _)| q == p).map(|(_, o)| b.render(o)).collect();
+        if p == OC_DEFINITION_SHA256 {
+            writeln!(r, "{}- code changed", indent)?;
+            continue;
+        }
         if p == "cx:bodyHash" || p == "cx:statementCount" || p == "cx:complexity" {
             if p == "cx:complexity" {
                 writeln!(r, "{}- complexity {} → {}", indent, old.join(","), new.join(","))?;
@@ -613,7 +714,7 @@ fn section_title(class: &str) -> String {
         .iter()
         .find(|(c, _)| *c == class)
         .map(|(_, t)| t.to_string())
-        .unwrap_or_else(|| format!("{} (count only)", class))
+        .unwrap_or_else(|| format!("{} (count only)", short(class)))
 }
 
 /// Show only the differing middle of two long texts, with some context.

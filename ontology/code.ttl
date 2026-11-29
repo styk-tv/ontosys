@@ -54,6 +54,20 @@ code:definitionSha256 a owl:DatatypeProperty ;
     rdfs:comment "sha256 (lowercase hex) of the definition's bytes exactly as in the file: from its first attached decorator or attribute (else its first byte) to its last byte; leading doc comments excluded; no normalisation. Absent when the file is not valid UTF-8." ;
     rdfs:range xsd:string .
 
+# ---- Calls (graph.nt) -----------------------------------------------------------
+
+code:calls a owl:ObjectProperty ;
+    rdfs:label "calls" ;
+    rdfs:comment "From a function to what one of its calls names: the repository function the source settles on, or a code:ExternalSymbol. A call the source does not settle (a method on a value whose type is not written at the call) is not linked to a guess: it goes to a symbol that lists the possibilities as code:candidates. Stated for the languages with a call resolver of their own (Go); a call through a function value is not stated." .
+
+code:ExternalSymbol a owl:Class ;
+    rdfs:label "external symbol" ;
+    rdfs:comment "What a call names when it settles on no single repository function: a name nothing in the repository declares, or a name several repository functions may be (see code:candidates)." .
+
+code:candidates a owl:ObjectProperty ;
+    rdfs:label "candidates" ;
+    rdfs:comment "From an external symbol to each repository function the call may run. Possible, not asserted: nothing links a caller to a candidate." .
+
 # ---- Links (complexity.nt) ----------------------------------------------------
 
 code:resolvesTo a owl:ObjectProperty ;

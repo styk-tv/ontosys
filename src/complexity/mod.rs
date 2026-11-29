@@ -11,6 +11,7 @@ pub mod cost;
 pub mod engine;
 pub mod estimate;
 pub mod findings;
+pub mod go_calls;
 pub mod join;
 pub mod loops;
 pub mod model;

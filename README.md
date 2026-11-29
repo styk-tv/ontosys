@@ -157,6 +157,31 @@ not declarations, and a blank (`_`) name is not recorded. Whether a file is a
 test (`_test.go`), generated or build-constrained is read from its `filePath`
 and header; it is not a separate fact.
 
+**Calls.** Every Go call that the source settles is an edge of the graph:
+`code:calls` from the function to the repository function it names. The
+source settles a bare `f()` (the function `f` of the same package, in any of
+its files, or of a package it dot-imports), `pkg.F()` (the function `F` of the
+package that import path names, where a module of the repository owns the
+path: `go.mod` files are read, the longest module path wins, and a package is
+bound by its clause name, not by the last element of its path) and `recv.M()`
+where `recv` is the method's own receiver (a method `M` of the same type, in
+any file of the package). A name the function binds itself hides the package's
+from the end of its declaration to the end of its block.
+
+A call the source does not settle points at a `code:ExternalSymbol`: a name
+nothing in the repository declares (`fmt.Println`, `len`), or a method on a
+value of unwritten type (`*.Close`). The latter lists every repository method of
+that name as `code:candidates`. A candidate is possible, never asserted; no
+caller is linked to it. Fan-in, fan-out, call cycles and the growth estimates
+read the same answer.
+
+Measured against `go/types` (the true static callee of every call) on six
+Apache-2.0 repositories, 41,690 edges: every edge is the callee `go/types`
+names (precision 1.0000 on each repository). Between 51% and 81% of the true
+static calls to repository functions are edges. Every other one is listed as a
+candidate of the symbol the caller points at, except five calls made from a
+file the repository's own `.gitignore` excludes.
+
 A `vendor/` directory is skipped when it holds `modules.txt` (the directory
 `go mod vendor` writes); a directory that is only named `vendor` is read.
 `testdata/` directories are read.
@@ -305,11 +330,20 @@ Both arguments may be repositories (their `.ontosys/data/graph.nt` is used) or
 repository paths / natural keys only, the same entity has the same IRI in both
 builds, and the comparison is a streaming merge of two sorted files.
 Differences are grouped by entity and reported by kind — types, macros,
-globals, files, then C functions per directory — with each changed function
+globals, files, then functions per directory — with each changed function
 classified as a *contract*, *role*, *dependencies*, *implementation* or
-*docs* change. Line-number
-facts are ignored, and functions that move between files unchanged are
-reported as moves.
+*docs* change. Line-number facts are ignored, and functions that move between
+files unchanged are reported as moves.
+
+It reads every language the same way: functions, structs and classes, enums,
+traits and interfaces, type aliases, constants, imports, fields, parameters
+and files each have a section; a function's parameters, its `oc:calls` edges
+(where the language states them, today Go) and its `oc:definitionSha256` decide
+its kind of change; a move is a function of the same name and the same
+`oc:definitionSha256` that changed file. `--json` lists every changed entity
+with its class, file, parent (a parameter's function) and the facts added and
+removed, and a `moves` list; a moved function and its parameters are in
+`moves` only.
 
 The project name in IRIs comes from `project` in `.ontosys/config.json`, else
 the basename of `remote.origin.url`, else the directory name — so two
@@ -384,18 +418,21 @@ reachability outside the store.
     (`strcat`, `strncat`); string `+=` in a loop is a finding, not a bound.
   - *Iterators.* A `for` over an iterator is linear in its size, which may be
     infinite (`itertools.count()`); `next()` is O(1).
-  - *Name resolution.* Rust, Python, Go and JS/TS calls resolve by a unique name
+  - *Name resolution.* Rust, Python and JS/TS calls resolve by a unique name
     within the language, so a same-named function elsewhere may be bound; C
-    picks the nearest directory (see above). A name defined by a function the
-    scan could not attach is uncosted.
-  - *Go.* A call `pkg.F(x)` is a method call whose receiver is `pkg`: with no
-    import resolution, it binds to a repository function `F` when that name is
-    unique. A method calls itself as `recv.M()`; a bare `M()` from the method
-    `M` is the package function. `T[int](x)` with one argument is a call or a
-    conversion to a generic type, and is recorded as an indirect call. A
-    conversion to a predeclared type (`int64(x)`) is not a call. Recursion
-    through other functions is seen only where the names are unique. The
-    `go.mod` file is not read.
+    picks the nearest directory (see above). Go resolves by its own scoping
+    rules (see *Go* below). A name defined by a function the scan could not
+    attach is uncosted.
+  - *Go.* Calls resolve from what the source writes and nothing it does not
+    (see *Calls* under Go). A method on a value whose type the call does not
+    write (`h.Close()` with `h` a parameter or a field) is not linked: it
+    names every repository method of that name as candidates, so a function
+    that is only reached that way shows no caller. A call to a function that
+    a `:=`, `var` or parameter of the same name hides is a call through a
+    value. `T[int](x)` with one argument is a conversion to a generic type
+    unless `T` is a repository function. Conversions to predeclared types are
+    not calls. Embedded-type promotion, interface satisfaction and calls
+    through function values are not followed.
   - *The grammar's age.* tree-sitter-go 0.25 does not know Go 1.26's `new(value)`.
     A file with errors is read a second time with `new` renamed to a
     same-length name, and the tree with fewer errors is kept; offsets and every

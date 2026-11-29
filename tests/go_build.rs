@@ -122,3 +122,64 @@ fn a_go_repository_builds_with_declarations_spans_and_call_edges() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A call the source names is an edge of the graph; one it does not name is
+/// a symbol with candidates, never a guess.
+#[test]
+fn go_calls_are_edges_of_the_graph_and_unresolved_calls_name_their_candidates() {
+    let root = std::env::temp_dir().join(format!("ontosys-go-calls-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("util")).unwrap();
+    fs::write(repo.join("go.mod"), "module example.test/x\n\ngo 1.22\n").unwrap();
+    fs::write(
+        repo.join("main.go"),
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"example.test/x/util\"\n)\n\ntype Server struct{}\n\nfunc (s *Server) Start(h Handler) {\n\ts.Serve()\n\th.Close()\n\tutil.Do()\n\tfmt.Println()\n}\n\nfunc (s *Server) Serve() {}\n\nfunc (s *Server) Close() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("util/util.go"), "package util\n\nfunc Do() {}\n\ntype T struct{}\n\nfunc (t T) Close() {}\n").unwrap();
+    let git = |args: &[&str]| {
+        assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success())
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "one"]);
+
+    let exe = env!("CARGO_BIN_EXE_ontosys");
+    let out = Command::new(exe).arg("init").current_dir(&repo).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let nt = fs::read_to_string(repo.join(".ontosys/data/graph.nt")).unwrap();
+
+    let calls = "<https://ontosys.io/ns/code#calls>";
+    let subject_of = |suffix: &str| -> String {
+        let lines: Vec<&str> = nt
+            .lines()
+            .filter(|l| l.contains("/rdf-schema#label>") && l.ends_with(&format!("\"{suffix}\" .")))
+            .collect();
+        lines.iter().filter_map(|l| l.split(' ').next()).find(|s| s.contains(&format!("/{suffix}>"))).unwrap_or_else(|| panic!("no {suffix}: {lines:?}")).to_string()
+    };
+    let start = subject_of("Start");
+    let edges: Vec<&str> = nt
+        .lines()
+        .filter(|l| l.starts_with(&format!("{start} {calls} ")))
+        .map(|l| l.trim_start_matches(&format!("{start} {calls} ")).trim_end_matches(" ."))
+        .collect();
+    let has = |needle: &str| edges.iter().any(|e| e.contains(needle));
+    assert!(has("/fn/Serve>"), "s.Serve() is the method of Server: {edges:?}");
+    assert!(has("/util.go/fn/Do>"), "util.Do() is the function of the imported package: {edges:?}");
+    assert!(has("/xsym/fmt.Println>"), "fmt.Println is an external symbol: {edges:?}");
+    assert!(has("/xsym/*.Close~"), "h.Close() is a symbol that carries its candidates: {edges:?}");
+    assert!(edges.iter().all(|e| !e.contains("/fn/Close>")), "h.Close() links to no method: {edges:?}");
+
+    // The symbols are typed, and an ambiguous one lists the methods it may be.
+    assert!(nt.contains("xsym/fmt.Println> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#ExternalSymbol>"), "{nt}");
+    let candidates: Vec<&str> = nt.lines().filter(|l| l.contains("<https://ontosys.io/ns/code#candidates>")).collect();
+    assert_eq!(candidates.len(), 2, "both methods named Close: {candidates:?}");
+    assert!(candidates.iter().any(|c| c.contains("/fn/Close>")));
+
+    // Rebuilding the same commit gives the same graph.
+    let again = Command::new(exe).arg("build").current_dir(&repo).output().unwrap();
+    assert!(again.status.success());
+    assert_eq!(nt, fs::read_to_string(repo.join(".ontosys/data/graph.nt")).unwrap());
+    let _ = fs::remove_dir_all(&root);
+}

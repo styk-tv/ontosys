@@ -177,7 +177,25 @@ pub async fn run(
 
     // Every file this build reads, and every file it passes over by extension.
     let md_files = if config.extract_docs { discover_markdown_files(&git_root)? } else { Vec::new() };
-    let read_inputs: Vec<std::path::PathBuf> = files.iter().chain(&c_paths).chain(&md_files).cloned().collect();
+    // Go: what an import path means comes from the repository's go.mod files,
+    // so they are inputs of the build like the sources.
+    let go_mod_paths: Vec<std::path::PathBuf> = if files.iter().any(|f| f.extension().is_some_and(|x| x == "go")) {
+        walk_files(&git_root).into_iter().filter(|p| p.file_name().is_some_and(|n| n == "go.mod")).collect()
+    } else {
+        Vec::new()
+    };
+    let go_modules = complexity::go_calls::GoModules::new(
+        go_mod_paths
+            .iter()
+            .filter_map(|p| {
+                let rel = p.strip_prefix(&git_root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+                complexity::go_calls::GoModules::from_go_mod(&dir, &fs::read_to_string(p).ok()?)
+            })
+            .collect(),
+    );
+    let read_inputs: Vec<std::path::PathBuf> =
+        files.iter().chain(&c_paths).chain(&md_files).chain(&go_mod_paths).cloned().collect();
     let inputs_manifest_text = inputs_manifest(&git_root, &read_inputs)?;
     let read_extensions: std::collections::HashSet<&str> =
         target_languages.iter().flat_map(|l| l.extensions()).copied().collect();
@@ -271,6 +289,20 @@ pub async fn run(
         lang_c::rdf::to_triples(project_id, &c_files, ix, &mut triples);
         vocab::emit(&mut triples);
     }
+    // The call model: what each call resolves to. Languages with a resolver of
+    // their own state their calls in the graph; tiers B and C read the same
+    // answer.
+    let mut complexity_triples = TripleSet::new();
+    let tier_b_started = std::time::Instant::now();
+    let mut model = match &c_index {
+        Some(ix) => {
+            complexity::rdf::macro_links(project_id, &c_files, ix, &mut complexity_triples);
+            complexity::model::model_from_c(project_id, &c_files, ix)
+        }
+        None => complexity::model::Model::default(),
+    };
+    complexity::model::model_add_scanned_in(&mut model, attached, &unattached_names, &go_modules);
+    complexity::go_calls::call_triples(project_id, &model, &mut triples);
     triples.canonicalize();
 
     build_pb.finish_with_message("Graph built");
@@ -328,16 +360,6 @@ pub async fn run(
             .with_repository_overlay(&overlay)
             .map_err(|e| anyhow::anyhow!(".ontosys/cost-catalog.ttl: {e}"))?;
     }
-    let mut complexity_triples = TripleSet::new();
-    let tier_b_started = std::time::Instant::now();
-    let mut model = match &c_index {
-        Some(ix) => {
-            complexity::rdf::macro_links(project_id, &c_files, ix, &mut complexity_triples);
-            complexity::model::model_from_c(project_id, &c_files, ix)
-        }
-        None => complexity::model::Model::default(),
-    };
-    complexity::model::model_add_scanned_with(&mut model, attached, &unattached_names);
     let (tier_b, call_cycles) = complexity::tier_b::tier_b(&model);
     let tier_b_ms = tier_b_started.elapsed().as_millis() as u64;
     let call_edges: usize = model.fns.iter().flat_map(|f| &f.defs).map(|d| d.targets.len()).sum();
