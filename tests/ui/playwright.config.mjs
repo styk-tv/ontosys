@@ -20,5 +20,11 @@ export default defineConfig({
     url: 'http://localhost:3902/api/info',
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
+  }, {
+    // the comparison again, opening on the class map: what is drawn is only what exploring drew (delta.spec.mjs)
+    command: '../../target/release/ontosys serve --path ../fixtures/current.nt --compare ../fixtures/baseline.nt --overview-above 0 --port 3903',
+    url: 'http://localhost:3903/api/info',
+    reuseExistingServer: !process.env.CI,
+    timeout: 60_000,
   }],
 });

@@ -573,7 +573,7 @@ async function select(iri, from) {
 }
 
 function itemRow(t, from) {
-  return `<div class="item" data-iri="${esc(t.iri)}" data-kind="${esc(t.kind)}" data-from='${esc(JSON.stringify(from))}'>
+  return `<div class="item" data-iri="${esc(t.iri)}" data-kind="${esc(t.kind)}" data-status="${esc(t.status || '')}" data-from='${esc(JSON.stringify(from))}'>
     <i class="dot" style="background:${kindColor(t.kind)};${t.status && t.status !== 'unchanged' ? 'border-color:var(--' + t.status + ')' : ''}"></i>
     <span class="lbl">${esc(nameOf(t))}</span><span class="k">${esc(short(t.kind))}</span></div>`;
 }
@@ -638,7 +638,9 @@ function bindItems(el) {
   el.querySelectorAll('.item').forEach(it => it.onclick = () => go(it.dataset.iri, JSON.parse(it.dataset.from)));
 }
 function itemBrief(it) {
-  return { iri: it.dataset.iri, label: it.querySelector('.lbl').textContent, kind: it.dataset.kind || guessKind(it.dataset.iri, it.querySelector('.k').textContent) };
+  // a row carries its change since the baseline, so what it draws is coloured like it
+  return { iri: it.dataset.iri, label: it.querySelector('.lbl').textContent, status: it.dataset.status || undefined,
+           kind: it.dataset.kind || guessKind(it.dataset.iri, it.querySelector('.k').textContent) };
 }
 function guessKind(iri, shortKind) {
   for (const k of Object.keys(KIND)) if (short(k) === shortKind) return k;
