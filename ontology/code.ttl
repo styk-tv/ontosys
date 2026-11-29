@@ -66,6 +66,30 @@ code:initializerTruncated a owl:DatatypeProperty ;
     rdfs:comment "True when the initializer was longer than 4096 bytes and only its first 4096 bytes (to a character boundary) are kept." ;
     rdfs:range xsd:boolean .
 
+code:Comment a owl:Class ;
+    rdfs:label "Comment" ;
+    rdfs:comment "A group of comment lines with no blank line between them, above a declaration's doc comment (above the declaration when it has none), back to the code before it. Its startLine and endLine say how far it sits from the declaration; controller-gen reads markers from the group just above the doc." .
+
+code:precededBy a owl:ObjectProperty ;
+    rdfs:label "preceded by" ;
+    rdfs:comment "A comment group above the declaration's doc comment; numbered nearest first." ;
+    rdfs:range code:Comment .
+
+code:text a owl:DatatypeProperty ;
+    rdfs:label "text" ;
+    rdfs:comment "A comment group's lines without their comment markers, as doc comments are kept." ;
+    rdfs:range xsd:string .
+
+code:isTest a owl:DatatypeProperty ;
+    rdfs:label "is test" ;
+    rdfs:comment "The file is a test by its language's naming (Go: _test.go)." ;
+    rdfs:range xsd:boolean .
+
+code:isGenerated a owl:DatatypeProperty ;
+    rdfs:label "is generated" ;
+    rdfs:comment "The file's header says it is generated: a line `// Code generated … DO NOT EDIT.` before its first non-comment text (https://go.dev/s/generatedcode)." ;
+    rdfs:range xsd:boolean .
+
 # ---- Calls (graph.nt) -----------------------------------------------------------
 
 code:calls a owl:ObjectProperty ;

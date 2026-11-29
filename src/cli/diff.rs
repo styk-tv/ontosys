@@ -71,6 +71,8 @@ const COUNT_ONLY: &[&str] = &[
     "owl:ObjectProperty",
     "owl:DatatypeProperty",
     "https://ontosys.io/ns/code#ExternalSymbol",
+    // comment groups above a declaration's doc: comments are not changes
+    "https://ontosys.io/ns/code#Comment",
     "http://example.org/code/LifetimeParameter",
     "http://usefulinc.com/ns/doap#Project",
 ];
@@ -146,6 +148,10 @@ pub fn short(s: &str) -> String {
 }
 
 fn is_positional(p: &str) -> bool {
+    // a comment group above a declaration is a comment, not a change of it
+    if p == "<https://ontosys.io/ns/code#precededBy>" {
+        return true;
+    }
     let c = compact(p);
     c.strip_prefix("cx:").map_or(false, |l| POSITIONAL.contains(&l))
         || c.strip_prefix(CODE_NS).map_or(false, |l| CODE_POSITIONAL.contains(&l))

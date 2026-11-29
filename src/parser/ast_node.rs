@@ -5,6 +5,15 @@
 
 use std::path::PathBuf;
 
+/// A group of comment lines with no blank line between them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentGroup {
+    /// The lines without their comment markers, as the doc comment is kept
+    pub text: String,
+    pub start_line: usize,
+    pub end_line: usize,
+}
+
 /// Location in source code
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceLocation {
@@ -15,6 +24,11 @@ pub struct SourceLocation {
     /// (the line-based parsers); the graph then states no end at all.
     pub end_line: Option<usize>,
     pub end_column: usize,
+    /// The comment groups above the declaration's doc comment (above the
+    /// declaration when it has none), back to the code before it, nearest
+    /// first. Filled where a parser reads them (Go: controller-gen takes
+    /// markers from such a group).
+    pub preceding: Vec<CommentGroup>,
 }
 
 impl SourceLocation {
@@ -25,6 +39,7 @@ impl SourceLocation {
             start_column,
             end_line: Some(end_line),
             end_column,
+            preceding: Vec::new(),
         }
     }
 
@@ -36,6 +51,7 @@ impl SourceLocation {
             start_column,
             end_line: None,
             end_column,
+            preceding: Vec::new(),
         }
     }
 }
@@ -162,6 +178,9 @@ pub struct ModuleNode {
     pub items: Vec<AstNode>,
     pub doc_comment: Option<String>,
     pub location: Option<SourceLocation>,
+    /// A file-level module (Go's package clause) of a generated file: one
+    /// whose header says `Code generated … DO NOT EDIT.`
+    pub is_generated: bool,
 }
 
 /// Use/import statement

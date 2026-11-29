@@ -554,6 +554,7 @@ impl<'a> RsFile<'a> {
             items: Vec::new(),
             doc_comment: doc,
             location: Some(self.loc(name, n)),
+            is_generated: false,
         };
         self.out.push(AstNode::Module(node));
     }

@@ -219,26 +219,84 @@ impl<'a> GoFile<'a> {
         blocks.reverse();
         let (mut doc, mut directives) = (Vec::new(), Vec::new());
         for c in blocks {
-            let raw = self.text(c);
-            if let Some(line) = raw.strip_prefix("//") {
-                if line.starts_with("go:") || line.starts_with("line ") {
-                    directives.push(line.trim_end().to_string());
-                } else {
-                    doc.push(
-                        line.strip_prefix(' ')
-                            .unwrap_or(line)
-                            .trim_end()
-                            .to_string(),
-                    );
-                }
-            } else {
-                let body = raw.trim_start_matches("/*").trim_end_matches("*/");
-                for l in body.lines() {
-                    doc.push(l.trim().trim_start_matches('*').trim().to_string());
-                }
-            }
+            self.comment_lines(c, &mut doc, &mut directives);
         }
         (doc, directives)
+    }
+
+    /// The lines of one comment without its markers: `//go:` and `//line`
+    /// directives apart, the rest as doc lines.
+    fn comment_lines(&self, c: Node<'a>, doc: &mut Vec<String>, directives: &mut Vec<String>) {
+        let raw = self.text(c);
+        if let Some(line) = raw.strip_prefix("//") {
+            if line.starts_with("go:") || line.starts_with("line ") {
+                directives.push(line.trim_end().to_string());
+            } else {
+                doc.push(line.strip_prefix(' ').unwrap_or(line).trim_end().to_string());
+            }
+        } else {
+            let body = raw.trim_start_matches("/*").trim_end_matches("*/");
+            for l in body.lines() {
+                doc.push(l.trim().trim_start_matches('*').trim().to_string());
+            }
+        }
+    }
+
+    /// The comment groups above `n`'s doc comment (above `n` when it has
+    /// none), back to the code before it, nearest first. A group is comment
+    /// lines with no blank line between them; controller-gen reads markers
+    /// from the one just above the doc.
+    fn preceding_groups(&self, n: Node<'a>) -> Vec<CommentGroup> {
+        let mut want_row = n.start_position().row;
+        let mut prev = n.prev_sibling();
+        // skip the doc comment itself
+        while let Some(c) = prev {
+            if c.kind() != "comment" || c.end_position().row + 1 != want_row || !self.starts_its_line(c) {
+                break;
+            }
+            want_row = c.start_position().row;
+            prev = c.prev_sibling();
+        }
+        let mut groups: Vec<Vec<Node>> = Vec::new();
+        let mut cur: Vec<Node> = Vec::new();
+        while let Some(c) = prev {
+            if c.kind() != "comment" || !self.starts_its_line(c) {
+                break;
+            }
+            if cur.last().is_some_and(|last| c.end_position().row + 1 != last.start_position().row) {
+                groups.push(std::mem::take(&mut cur));
+            }
+            cur.push(c);
+            prev = c.prev_sibling();
+        }
+        if !cur.is_empty() {
+            groups.push(cur);
+        }
+        groups
+            .into_iter()
+            .map(|mut g| {
+                g.reverse();
+                let mut lines = Vec::new();
+                for c in &g {
+                    let mut directives = Vec::new();
+                    self.comment_lines(*c, &mut lines, &mut directives);
+                    lines.extend(directives);
+                }
+                CommentGroup {
+                    text: lines.join("\n").trim().to_string(),
+                    start_line: g[0].start_position().row + 1,
+                    end_line: g[g.len() - 1].end_position().row + 1,
+                }
+            })
+            .collect()
+    }
+
+    /// `loc` with the comment groups above `doc_node` attached.
+    fn with_preceding(&self, loc: Option<SourceLocation>, doc_node: Node<'a>) -> Option<SourceLocation> {
+        loc.map(|mut l| {
+            l.preceding = self.preceding_groups(doc_node);
+            l
+        })
     }
 
     fn doc(&self, n: Node<'a>) -> Option<String> {
@@ -268,6 +326,17 @@ impl<'a> GoFile<'a> {
             .find(|c| c.kind() == "package_identifier")
             .map(|c| self.text(c).to_string())
             .unwrap_or_default();
+        // https://go.dev/s/generatedcode: a line `// Code generated … DO NOT
+        // EDIT.` before the first non-comment text of the file.
+        let mut is_generated = false;
+        let mut prev = n.prev_sibling();
+        while let Some(c) = prev {
+            if c.kind() == "comment" {
+                let t = self.text(c).trim_end();
+                is_generated |= t.starts_with("// Code generated ") && t.ends_with(" DO NOT EDIT.");
+            }
+            prev = c.prev_sibling();
+        }
         let node = ModuleNode {
             name,
             visibility: Visibility::Public,
@@ -275,6 +344,7 @@ impl<'a> GoFile<'a> {
             items: Vec::new(),
             doc_comment: self.doc(n),
             location: self.loc(n),
+            is_generated,
         };
         self.push(AstNode::Module(node));
     }
@@ -302,7 +372,11 @@ impl<'a> GoFile<'a> {
         let (mut alias, mut is_glob) = (None, false);
         if let Some(name) = spec.child_by_field_name("name") {
             match name.kind() {
-                "dot" => is_glob = true,
+                // the alias as written: a dot import puts the names in scope
+                "dot" => {
+                    is_glob = true;
+                    alias = Some(".".to_string());
+                }
                 "blank_identifier" => alias = Some("_".to_string()),
                 _ => alias = Some(self.text(name).to_string()),
             }
@@ -522,10 +596,11 @@ impl<'a> GoFile<'a> {
                 .child_by_field_name("type_parameters")
                 .map(|t| self.type_parameters(t))
                 .unwrap_or_default();
-            // A lone spec is documented above its `type` keyword and spans it.
+            // A lone spec is documented above its `type` keyword and spans it;
+            // a spec of a group without a doc of its own takes the group's.
             let (doc_node, span_node) = if grouped { (spec, spec) } else { (decl, decl) };
-            let doc_comment = self.doc(doc_node);
-            let location = self.loc(span_node);
+            let doc_comment = self.doc(doc_node).or_else(|| if grouped { self.doc(decl) } else { None });
+            let location = self.with_preceding(self.loc(span_node), doc_node);
             let is_alias_form = spec.kind() == "type_alias";
             match ty.kind() {
                 "struct_type" if !is_alias_form => {
@@ -614,7 +689,7 @@ impl<'a> GoFile<'a> {
                     is_embedded: true,
                     doc_comment,
                     attributes,
-                    location: self.span(decl, decl),
+                    location: self.with_preceding(self.span(decl, decl), decl),
                 });
                 continue;
             }
@@ -626,7 +701,7 @@ impl<'a> GoFile<'a> {
                     is_embedded: false,
                     doc_comment: doc_comment.clone(),
                     attributes: attributes.clone(),
-                    location: self.span(at, decl),
+                    location: self.with_preceding(self.span(at, decl), decl),
                 });
             }
         }
@@ -707,8 +782,9 @@ impl<'a> GoFile<'a> {
                 .any(|c| c.kind() == "(" || c.kind() == "var_spec_list");
         for spec in specs {
             let (doc_node, span_node) = if grouped { (spec, spec) } else { (decl, decl) };
-            let doc_comment = self.doc(doc_node);
-            let location = self.loc(span_node);
+            // a spec of a group without a doc of its own takes the group's
+            let doc_comment = self.doc(doc_node).or_else(|| if grouped { self.doc(decl) } else { None });
+            let location = self.with_preceding(self.loc(span_node), doc_node);
             let type_annotation = spec
                 .child_by_field_name("type")
                 .map(|t| compact(self.text(t)));
@@ -893,7 +969,7 @@ mod tests {
                 ("fmt", None, false),
                 ("net/http", None, false),
                 ("strings", Some("str"), false),
-                ("math", None, true),
+                ("math", Some("."), true),
                 ("embed", Some("_"), false),
                 ("os", Some("raw"), false),
             ]

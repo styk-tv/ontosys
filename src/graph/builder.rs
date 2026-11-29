@@ -137,6 +137,10 @@ impl GraphBuilder {
                 "go" => "Go",
                 _ => "",
             };
+            // Go names its tests: `_test.go`
+            if language == "Go" && path.ends_with("_test.go") {
+                self.triples.add(Triple::new(iri.clone(), OC.iri("isTest"), Literal::boolean(true)));
+            }
             let file = File { iri: iri.clone(), path, language: language.to_string() };
             self.triples.extend(file.to_triples());
             self.triples.add(Triple::new(project_iri.clone(), containment::has_file(), iri.clone()));
@@ -234,6 +238,11 @@ impl GraphBuilder {
             .with_visibility(convert_visibility(&node.visibility));
 
         let module_iri = module.iri.clone();
+
+        // A generated file says so in its header; the flag goes on the file.
+        if node.is_generated {
+            self.triples.add(Triple::new(parent_iri.clone(), OC.iri("isGenerated"), Literal::boolean(true)));
+        }
 
         // Add type and basic triples
         self.triples.extend(module.to_triples());
@@ -1168,6 +1177,18 @@ impl GraphBuilder {
             metadata::file_path(),
             Literal::string(loc.file.to_string_lossy()),
         ));
+
+        // The comment groups above the declaration's doc, nearest first: each
+        // its own node, so its lines say how far it sits from the declaration.
+        for (i, g) in loc.preceding.iter().enumerate() {
+            let c = Iri::new(format!("{}/comment/{}", subject.as_str(), i + 1));
+            self.triples.add(Triple::new(subject.clone(), OC.iri("precededBy"), c.clone()));
+            self.triples.add(Triple::new(c.clone(), rdf::type_(), OC.iri("Comment")));
+            self.triples.add(Triple::new(c.clone(), OC.iri("text"), Literal::string(&g.text)));
+            self.triples.add(Triple::new(c.clone(), metadata::start_line(), Literal::integer(g.start_line as i64)));
+            self.triples.add(Triple::new(c.clone(), metadata::end_line(), Literal::integer(g.end_line as i64)));
+            self.triples.add(Triple::new(c, metadata::file_path(), Literal::string(loc.file.to_string_lossy())));
+        }
     }
 
     fn add_attribute(&mut self, subject: &Iri, attr: &str) {
