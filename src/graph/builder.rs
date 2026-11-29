@@ -1017,6 +1017,10 @@ impl GraphBuilder {
             self.triples.add(Triple::new(alias_iri.clone(), metadata::documentation(), Literal::string(doc)));
         }
 
+        for field in &node.fields {
+            self.process_field(field, &alias_iri)?;
+        }
+
         if let Some(loc) = &node.location {
             self.add_location_triples(&alias_iri, loc);
         }
@@ -1267,7 +1271,7 @@ mod tests {
             AstNode::Static(StaticNode { name: "COUNTER".into(), visibility: crate::parser::Visibility::Public, type_annotation: None,
                 is_mutable: true, doc_comment: None, location: at(5) }),
             AstNode::TypeAlias(TypeAliasNode { name: "Id".into(), visibility: crate::parser::Visibility::Public, generics: vec![],
-                aliased_type: "u64".into(), doc_comment: None, location: at(6) }),
+                aliased_type: "u64".into(), doc_comment: None, location: at(6), fields: vec![] }),
             AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1), imported_name: None, key: None }),
         ];
         let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();

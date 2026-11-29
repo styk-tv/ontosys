@@ -97,7 +97,12 @@ code:isTest a owl:DatatypeProperty ;
 
 code:typeShape a owl:DatatypeProperty ;
     rdfs:label "type shape" ;
-    rdfs:comment "The wrappers a member's declared type carries, outer to inner, space-separated: pointer, list (slice or array), map (keyed: the base is the value). Absent when there are none, or when the type is not a name inside such wrappers." ;
+    rdfs:comment """The wrappers a member's declared type carries, outer to inner, space-separated. A closed list of four words:
+optional — Python Optional[X], X | None, Union[X, None]; TypeScript X | undefined, X | null; JSDoc ?X, X=; Rust Option<X>.
+pointer — Go *X; Rust &X, &mut X, *const X, *mut X, Box<X>, Rc<X>, Arc<X>, Weak<X>.
+list — Go []X, [N]X; Python List[X], list[X], Sequence[X], Set[X], set[X], FrozenSet[X], Iterable[X], tuple[X, ...]; TypeScript X[], Array<X>, ReadonlyArray<X>, Set<X>, Iterable<X>; JSDoc Array.<X>; Rust Vec<X>, VecDeque<X>, the sets, [X; N], [X].
+map (the base is the value) — Go map[K]X; Python Dict[K, X], dict[K, X], Mapping[K, X]; TypeScript Record<K, X>, Map<K, X>, { [k: K]: X }; JSDoc Object.<K, X>; Rust HashMap<K, X>, BTreeMap<K, X>, IndexMap<K, X>.
+So TypeScript Array<X> is list, Record<string, X> is map, X | undefined is optional, and Python Dict[str, X] is map; Optional[List[X]] is "optional list". Annotated, ClassVar, Final, Required, Readonly and readonly wrap nothing and add no word. Absent when there are no wrappers, or when the type is not a name inside them (a union of two types, a Literal, a function or tuple type): then only the raw typeAnnotation is stated.""" ;
     rdfs:range xsd:string .
 
 code:baseType a owl:DatatypeProperty ;
@@ -113,6 +118,16 @@ code:typeVia a owl:ObjectProperty ;
     rdfs:label "type via" ;
     rdfs:comment "The import the member's base type is written through: the import its qualifier names, or the dot import that brings the name into scope." ;
     rdfs:range code:Import .
+
+code:isOptional a owl:DatatypeProperty ;
+    rdfs:label "is optional" ;
+    rdfs:comment "The member's syntax marks it optional, beside its type: TypeScript `name?:`, JSDoc `[name]` and `[name=default]`. Optionality written in the type is in typeShape." ;
+    rdfs:range xsd:boolean .
+
+code:importedName a owl:DatatypeProperty ;
+    rdfs:label "imported name" ;
+    rdfs:comment "The name an import takes from its module: Address in `import { Address as Addr }`, `const { Address: Addr } = require()`, `from m import Address as Addr`, `use m::Address as Addr`; default for a default import. One import node per imported name." ;
+    rdfs:range xsd:string .
 
 code:GoModule a owl:Class ;
     rdfs:label "Go module" ;

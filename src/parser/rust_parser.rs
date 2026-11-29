@@ -602,8 +602,7 @@ impl<'a> RsFile<'a> {
             generics: self.generics(n),
             aliased_type: n.child_by_field_name("type").map(|t| self.one_line(t)).unwrap_or_default(),
             doc_comment: doc,
-            location: Some(self.loc(name, n)),
-        };
+            location: Some(self.loc(name, n)), fields: vec![] };
         self.out.push(AstNode::TypeAlias(node));
     }
 

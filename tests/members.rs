@@ -600,3 +600,23 @@ fn rust_fields_state_their_shape_and_link_through_uses_and_modules() {
     assert!(links(&rs, "/src/holder.rs/struct/Waits/field/cv", &rf).is_empty());
     assert!(link(&rs, "/src/holder.rs/struct/Waits/field/direct", &rf).ends_with("/struct/Condvar"));
 }
+
+#[test]
+fn jsdoc_typedefs_are_types_with_their_properties_as_members() {
+    let js = build("js", &[]);
+    let (ann, opt, init, doc) = (format!("{CODE}typeAnnotation"), format!("{OC}isOptional"), format!("{OC}initializer"), format!("{CODE}documentation"));
+    let p = |n: &str| format!("/spec.js/type/Spec/field/{n}");
+    assert_eq!(one(&js, &p("name"), &ann), "string");
+    assert_eq!(one(&js, &p("name"), &doc), "The name of the thing.");
+    assert_eq!(one(&js, &p("replicas"), &ann), "number");
+    assert_eq!(one(&js, &p("replicas"), &opt), "true");
+    assert_eq!(one(&js, &p("replicas"), &init), "1");
+    assert_eq!(one(&js, &p("replicas"), &format!("{CODE}startLine")), "5");
+    assert_eq!(one(&js, &p("tags"), &format!("{OC}typeShape")), "list");
+    assert_eq!(one(&js, &p("address"), &opt), "true");
+    // the typedef of another file, reached through the require's destructuring
+    assert_eq!(link(&js, &p("address"), &format!("{OC}typeRef")), "common.js/type/Address");
+    assert!(link(&js, &p("address"), &format!("{OC}typeVia")).starts_with("spec.js/import/"));
+    assert_eq!(one(&js, "/common.js/type/Address/field/street", &doc), "The street.");
+    assert_eq!(one(&js, "/common.js/type/Address", &format!("{CODE}aliasedType")), "Object");
+}

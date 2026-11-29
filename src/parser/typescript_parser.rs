@@ -41,6 +41,10 @@ impl TypeScriptParser {
             .ok_or_else(|| PipelineError::ParseError(format!("TypeScript parse failed: {}", path.display())))?;
         let mut file = TsFile { src: source.as_bytes(), path, out: Vec::new() };
         file.walk(tree.root_node(), Ctx::top());
+        // JSDoc types are JavaScript's: TypeScript reads none of them in .ts
+        if !matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx" | "mts" | "cts")) {
+            file.typedefs(tree.root_node());
+        }
         Ok(file.out)
     }
 }
@@ -364,6 +368,50 @@ impl<'a> TsFile<'a> {
         self.node(value, ctx.nested());
     }
 
+    /// Every JSDoc `@typedef` of the file: a type, with its `@property` lines
+    /// as members, wherever the comment stands.
+    fn typedefs(&mut self, root: Node<'a>) {
+        let mut stack = vec![root];
+        while let Some(n) = stack.pop() {
+            if n.kind() == "comment" {
+                let raw = self.text(n);
+                if raw.starts_with("/**") && raw.contains("@typedef") {
+                    let row0 = n.start_position().row + 1;
+                    let at = |offset: usize| SourceLocation::new(self.path, row0 + offset, 0, row0 + offset, 0);
+                    for td in jsdoc_typedefs(raw) {
+                        let fields = td
+                            .props
+                            .iter()
+                            .map(|p| FieldNode {
+                                name: p.name.clone(),
+                                type_annotation: p.ty.clone(),
+                                visibility: Visibility::Public,
+                                is_embedded: false,
+                                doc_comment: p.desc.clone(),
+                                attributes: Vec::new(),
+                                location: Some(at(p.line)),
+                                initializer: p.default.clone(),
+                                is_optional: p.optional,
+                            })
+                            .collect();
+                        self.out.push(AstNode::TypeAlias(TypeAliasNode {
+                            name: td.name,
+                            visibility: Visibility::Public,
+                            generics: vec![],
+                            aliased_type: td.ty.unwrap_or_else(|| "Object".to_string()),
+                            doc_comment: Some(clean_jsdoc(raw)).filter(|d| !d.is_empty()),
+                            location: Some(at(td.line)),
+                            fields,
+                        }));
+                    }
+                }
+            }
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            stack.extend(kids.into_iter().rev());
+        }
+    }
+
     /// An anonymous keyword token among `n`'s children (`?`, `readonly`, `static`).
     fn has_token(&self, n: Node<'a>, token: &str) -> bool {
         let mut c = n.walk();
@@ -512,8 +560,7 @@ impl<'a> TsFile<'a> {
             generics: self.generics(n),
             aliased_type: n.child_by_field_name("value").map(|v| clip(&self.one_line(v), 500)).unwrap_or_else(|| "unknown".to_string()),
             doc_comment: self.doc(n),
-            location: Some(self.loc(name, n)),
-        }));
+            location: Some(self.loc(name, n)), fields: vec![] }));
     }
 
     fn enumeration(&mut self, n: Node<'a>, ctx: Ctx) {
@@ -698,6 +745,114 @@ fn unquote(s: &str) -> String {
 
 /// The text of a JSDoc comment: delimiters and leading stars removed, blank
 /// lines at both ends dropped.
+/// A JSDoc `@property` of a `@typedef`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsProp {
+    pub name: String,
+    pub ty: Option<String>,
+    /// `[name]` or `[name=default]`
+    pub optional: bool,
+    pub default: Option<String>,
+    pub desc: Option<String>,
+    /// The line within the comment, from 0
+    pub line: usize,
+}
+
+/// A JSDoc `@typedef {T} Name` and its `@property` lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsTypedef {
+    pub name: String,
+    pub ty: Option<String>,
+    pub line: usize,
+    pub props: Vec<JsProp>,
+}
+
+/// `{T} rest` → (T, rest), braces nested.
+fn braced(s: &str) -> (Option<String>, &str) {
+    let s = s.trim_start();
+    if !s.starts_with('{') {
+        return (None, s);
+    }
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (Some(s[1..i].trim().to_string()).filter(|t| !t.is_empty()), &s[i + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    (None, s)
+}
+
+/// The `@typedef`s of a JSDoc comment, each with its `@property` (`@prop`)
+/// lines: type, name, `[optional]`, `[name=default]`, and the description
+/// after the name (a leading ` - ` dropped, continuation lines joined).
+pub fn jsdoc_typedefs(raw: &str) -> Vec<JsTypedef> {
+    let mut out: Vec<JsTypedef> = Vec::new();
+    // which description continuation lines go to: (typedef index, prop index)
+    let mut current: Option<(usize, usize)> = None;
+    for (i, line) in raw.lines().enumerate() {
+        let l = line.trim();
+        let l = l.strip_prefix("/**").unwrap_or(l);
+        let l = l.strip_suffix("*/").unwrap_or(l);
+        let l = l.trim_start().strip_prefix('*').unwrap_or(l).trim();
+        if let Some(rest) = l.strip_prefix("@typedef") {
+            let (ty, rest) = braced(rest);
+            let name = rest.split_whitespace().next().unwrap_or("").to_string();
+            current = None;
+            if !name.is_empty() {
+                out.push(JsTypedef { name, ty, line: i, props: Vec::new() });
+            }
+            continue;
+        }
+        let prop = l.strip_prefix("@property").or_else(|| l.strip_prefix("@prop "));
+        let last = out.len().saturating_sub(1);
+        if let (Some(rest), Some(td)) = (prop, out.last_mut()) {
+            let (ty, rest) = braced(rest);
+            let rest = rest.trim_start();
+            let (spec, desc) = if let Some(r) = rest.strip_prefix('[') {
+                match r.find(']') {
+                    Some(close) => (format!("[{}]", &r[..close]), &r[close + 1..]),
+                    None => (rest.to_string(), ""),
+                }
+            } else {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                (rest[..end].to_string(), &rest[end..])
+            };
+            let optional = spec.starts_with('[');
+            let inner = spec.trim_start_matches('[').trim_end_matches(']');
+            let (name, default) = match inner.split_once('=') {
+                Some((n, d)) => (n.trim().to_string(), Some(d.trim().to_string())),
+                None => (inner.trim().to_string(), None),
+            };
+            let desc = desc.trim().trim_start_matches('-').trim();
+            if !name.is_empty() {
+                td.props.push(JsProp { name, ty, optional, default, desc: (!desc.is_empty()).then(|| desc.to_string()), line: i });
+                current = Some((last, td.props.len() - 1));
+            }
+            continue;
+        }
+        if l.starts_with('@') {
+            current = None;
+            continue;
+        }
+        // a description that runs on
+        if let (Some((t, p)), false) = (current, l.is_empty()) {
+            let d = &mut out[t].props[p].desc;
+            *d = Some(match d.take() {
+                Some(prev) => format!("{prev}\n{l}"),
+                None => l.to_string(),
+            });
+        }
+    }
+    out
+}
+
 /// The type of a JSDoc tag (`@type {T}`, `@property {T}`): the text between
 /// its braces, nested braces included.
 pub fn jsdoc_tag_type(raw: &str, tag: &str) -> Option<String> {

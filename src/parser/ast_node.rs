@@ -398,6 +398,8 @@ pub struct TypeAliasNode {
     pub aliased_type: String,
     pub doc_comment: Option<String>,
     pub location: Option<SourceLocation>,
+    /// The members it declares (a JSDoc `@typedef`'s `@property` lines)
+    pub fields: Vec<FieldNode>,
 }
 
 /// Macro definition

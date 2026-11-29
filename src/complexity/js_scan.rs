@@ -264,6 +264,16 @@ pub fn js_scope(root: Node, src: &[u8]) -> JsScope {
                     scope.aliases.push(text(name, src).to_string());
                 }
             }
+            // a JSDoc `@typedef` is a type the module offers to its importers
+            "comment" => {
+                let raw = text(n, src);
+                if raw.starts_with("/**") && raw.contains("@typedef") {
+                    for td in crate::parser::typescript_parser::jsdoc_typedefs(raw) {
+                        scope.aliases.push(td.name.clone());
+                        scope.exports.push(JsExport { name: td.name.clone(), target: ExportTarget::Local(td.name) });
+                    }
+                }
+            }
             "function_declaration" | "generator_function_declaration" | "function_signature" => {
                 if let Some(q) = qual_of(n, src) {
                     scope.defs.push(q);

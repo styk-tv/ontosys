@@ -5,7 +5,7 @@
 
 pub mod rust_parser;
 mod python_parser;
-mod typescript_parser;
+pub mod typescript_parser;
 mod go_parser;
 mod ast_node;
 mod visitor;

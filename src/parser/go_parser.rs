@@ -652,8 +652,7 @@ impl<'a> GoFile<'a> {
                     aliased_type: compact(self.text(ty)),
                     doc_comment,
                     location,
-                    name,
-                })),
+                    name, fields: vec![] })),
             }
         }
     }

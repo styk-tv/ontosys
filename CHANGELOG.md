@@ -28,6 +28,11 @@
   it is written through too (`oc:typeVia`). Measured against the TypeScript
   compiler on opentelemetry-js: 673 links, all right, and every repository
   type it names is linked.
+- **JSDoc `@typedef`s are types.** In a JavaScript file, a
+  `@typedef {Object} Name` with its `@property` lines is a type alias with
+  members: each property's type, `[optional]`, `[name=default]` (as
+  `oc:initializer`) and description. A typedef is importable, so
+  `const { Address: Addr } = require("./common")` links to it.
 - **One import node per imported name.**
   - `import Def, { A, B as C } from "m"` is three imports: `default`, `A`,
     and `B` aliased `C`. `const { A, B: C } = require("m")` is two.
