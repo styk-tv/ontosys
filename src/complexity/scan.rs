@@ -116,6 +116,8 @@ pub struct FunctionFacts {
     pub locals: Vec<Local>,
     /// Go: the types of the function's results, as written, one per value.
     pub results: Vec<String>,
+    /// Python: where the function stands and what it binds.
+    pub py: Option<super::py_scan::PyFnInfo>,
 }
 
 /// Facts for every named function with a body, in document order, and the
@@ -133,11 +135,14 @@ pub struct ScanOut {
     /// Go: the file's package, imports and types, also when it has no
     /// function (a file of types is where a field's type is declared).
     pub scope: Option<std::sync::Arc<FileScope>>,
+    /// Python: the file's imports and classes, also when it has no function
+    /// (an `__init__.py` that only re-exports is where a name comes from).
+    pub py_scope: Option<std::sync::Arc<super::py_scan::PyScope>>,
 }
 
 /// As [`scan_file`], with the file's scope.
 pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut {
-    let none = |errors| ScanOut { facts: Vec::new(), errors, scope: None };
+    let none = |errors| ScanOut { facts: Vec::new(), errors, scope: None, py_scope: None };
     let (Some(lang), Some(profile)) = (grammar.language(), grammar.profile()) else {
         return none(0);
     };
@@ -161,6 +166,8 @@ pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut
     };
     let go_scope = (grammar == Grammar::Go)
         .then(|| std::sync::Arc::new(go_scope(root, bytes)));
+    let py_scope = (grammar == Grammar::Python)
+        .then(|| std::sync::Arc::new(super::py_scan::py_scope(root, bytes)));
     let mut out = Vec::new();
     let mut stack = vec![(root, false)];
     while let Some((n, inside_fn)) = stack.pop() {
@@ -187,6 +194,7 @@ pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut
                 owner: go_owner(def, bytes),
                 locals: if grammar == Grammar::Go { go_locals(def, bytes) } else { Vec::new() },
                 results: if grammar == Grammar::Go { go_results(def, bytes) } else { Vec::new() },
+                py: py_scope.as_ref().map(|sc| super::py_scan::py_fn_info(def, bytes, sc)),
             });
         }
         let enters_function =
@@ -197,7 +205,7 @@ pub fn scan_file_full(rel_path: &str, bytes: &[u8], grammar: Grammar) -> ScanOut
             stack.push((k, inside_fn || enters_function));
         }
     }
-    ScanOut { facts: out, errors, scope: go_scope }
+    ScanOut { facts: out, errors, scope: go_scope, py_scope }
 }
 
 /// The name of a Go method's receiver variable (`""` when it has none or it

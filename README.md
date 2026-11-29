@@ -132,7 +132,7 @@ carries its location: `filePath` relative to the repository and start line.
 The end line is written only where the parser knows it (C, Go, Python); a
 line-based parser never guesses a one-line span.
 
-Python follows Python's own `ast`. A class or function spans from its `def` or
+Python follows Python's own `ast` (calls: see *Python calls*). A class or function spans from its `def` or
 `class` line (not its decorators) to its last statement (not the comments
 after it); a `def` is a function wherever it is (a method, a nested or a
 conditional function); a docstring belongs to the definition it is in; each
@@ -200,6 +200,41 @@ names (precision 1.0000 on each repository). Between 93% and 98% of the true
 static calls to repository functions are edges. Every other one is listed as a
 candidate of the symbol the caller points at, except five calls made from a
 file the repository's own `.gitignore` excludes.
+
+### Python calls
+
+A Python call is an edge of the graph (`code:calls`), by the same rule as Go's:
+what the source says it names and nothing it does not. The source settles
+
+- a name the function or a function around it defines (a nested `def`), or its
+  module defines (a function, or a class: calling a class is calling its
+  `__init__`, found through its bases in the repository), or an import brings
+  from a module of the repository (`from .util import f`, `import pkg.util as u`,
+  `from pkg import f` through the `__init__.py` that re-exports it, `import *`);
+  a module is found under a source root (a directory that is not itself a
+  package), through namespace packages too;
+- `self.m()` and `cls.m()` (the method of the class or its bases), `super().m()`,
+  `Class.m()`, and `obj.m()` where the type of `obj` is written: a parameter or
+  variable annotation, `x = Foo()` or the call of a function annotated `-> Foo`,
+  a module-level value, `self.attr` as the class gives it (`self.attr = Foo()`,
+  `attr: Foo`), the result of a method or a `@property` with a return annotation.
+  A name bound twice to different types has none.
+
+A name the function binds itself (a parameter, a variable, a `for` target)
+hides the module's: calling it is a call through a value. A module the
+repository does not hold is external, named by the module (`json.dumps`,
+`os.path.join`), not by its alias. A method on a value whose type the source
+does not state lists every repository method of that name as candidates and
+links to none, even to one; a name defined in one branch and imported in another
+is both, and so is ambiguous. `self.m()` runs a subclass's override when there
+is one: the edge is the method the source names, and the override is not
+followed.
+
+Measured against `jedi` (every call site resolved to its definition, imports
+read inside the repository only) on four repositories: of 5,731 edges `jedi`
+could judge, every one is the definition `jedi` names (precision 1.0000 on each
+repository); 71% to 93% of the definitions `jedi` finds in the repository are
+edges, and nearly every other one is a candidate.
 
 A `vendor/` directory is skipped when it holds `modules.txt` (the directory
 `go mod vendor` writes); a directory that is only named `vendor` is read.
@@ -398,7 +433,7 @@ Nobody is named: no author, committer or address is read. A parser that does not
 know where a declaration ends (Rust, Python, TypeScript, JavaScript) gives the
 commit of its first line only.
 
-Call edges are stated for C and Go; for the other languages the report says so
+Call edges are stated for C, Go and Python; for the other languages the report says so
 and lists no callers. The result is deterministic: two builds give the same
 bytes. A caller in a test file is listed like any other, with its file.
 
@@ -508,11 +543,18 @@ reachability outside the store.
     (`strcat`, `strncat`); string `+=` in a loop is a finding, not a bound.
   - *Iterators.* A `for` over an iterator is linear in its size, which may be
     infinite (`itertools.count()`); `next()` is O(1).
-  - *Name resolution.* Rust, Python and JS/TS calls resolve by a unique name
-    within the language, so a same-named function elsewhere may be bound; C
-    picks the nearest directory (see above). Go resolves by its own scoping
-    rules (see *Go* below). A name defined by a function the scan could not
-    attach is uncosted.
+  - *Name resolution.* Rust and JS/TS calls resolve by a unique name within
+    the language, so a same-named function elsewhere may be bound; C picks the
+    nearest directory (see above). Go and Python resolve by their own scoping
+    rules and what the source writes (see *Go* and *Python calls*). A name
+    defined by a function the scan could not attach is uncosted.
+  - *Python.* A method on a value whose type the source does not state (a loop
+    variable, an untyped parameter, the result of an unannotated function) is
+    not linked: it names every repository method of that name as candidates. An
+    override in a subclass, a name rebound at run time, `getattr`, decorators
+    that replace a function, and `from x import *` of a module outside the
+    repository are not followed. A call to a function a decorator wraps is a call
+    to the function as written.
   - *Go.* Calls resolve from what the source writes and nothing it does not
     (see *Calls* under Go). A method on a value whose type the source does not
     state (the result of a method of an interface, a package-level variable, a

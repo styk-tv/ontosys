@@ -258,13 +258,16 @@ pub async fn run(
     let mut per_file = std::collections::BTreeMap::new();
     let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
     let mut go_scopes = Vec::new();
+    let mut py_scopes = Vec::new();
     for (rel, out, grammar) in scanned {
         *scan_errors.entry(grammar).or_default() += out.errors;
         go_scopes.extend(out.scope.map(|s| (rel.clone(), s)));
+        py_scopes.extend(out.py_scope.map(|s| (rel.clone(), s)));
         per_file.insert(rel, out.facts);
     }
     // What every Go file declares, a file of types included.
     let go_modules = go_modules.with_scopes(go_scopes);
+    let py_files = complexity::py_calls::PyFiles(py_scopes);
     let (attached, mut tier_a_stats) = complexity::join::attach(&triples, &per_file);
     // Names the scan defined but could not attach: a call to one is not
     // costed by a catalog entry of the same name.
@@ -305,7 +308,7 @@ pub async fn run(
         }
         None => complexity::model::Model::default(),
     };
-    complexity::model::model_add_scanned_in(&mut model, attached, &unattached_names, &go_modules);
+    complexity::model::model_add_scanned_py(&mut model, attached, &unattached_names, &go_modules, &py_files);
     complexity::go_calls::call_triples(project_id, &model, &mut triples);
     triples.canonicalize();
 

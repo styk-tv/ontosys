@@ -26,7 +26,7 @@
   interface (candidates, never linked). `go.mod` files are read and are
   inputs of the build. New terms
   `code:calls`, `code:ExternalSymbol`, `code:candidates` in `ontology/code.ttl`.
-  Rust, Python, JS/TS and C state no `code:calls` yet.
+  Rust, JS/TS and C state no `code:calls` yet.
 - **`ontosys diff` for every language.** An entity of any class has its own
   section (functions, structs and classes, enums, traits and interfaces, type
   aliases, constants, variables, imports, fields, parameters, modules, files)
@@ -50,6 +50,15 @@
   wrong (`import x  # comment`, `t.Any]`, `*`). Measured against Python's own
   `ast`: every definition, span, import and binding matches on three
   repositories.
+- **Python call edges** (`code:calls`, as for Go): a call the source settles
+  (a function of the module, a nested function, an imported name, a class
+  constructor through its bases, `self.m()`, `super().m()`, `Class.m()`, and
+  `obj.m()` where the source writes the type of `obj`) is an edge; a call it
+  does not settle points at an external symbol listing the candidates. Fan-in,
+  fan-out, cycles and the growth estimates read the same answer. Measured
+  against `jedi`: of 5,731 judged edges on four repositories none is wrong.
+  A method on a value of unwritten type used to be linked when the method's
+  name was unique in the repository; it is now a candidate.
 - **`ontosys claims`**: the claims doc comments make (complexity, recursion,
   deprecation; for Go, `returns an error` and `panics`), each checked against
   the graph: confirmed, contradicted (only when the facts prove the opposite),
@@ -59,7 +68,7 @@
 - **`ontosys impact OLD NEW`**: for every function two builds differ in, the
   functions that call it, nearest first (`--hops`, `--max`), each marked when
   the change touched it too, and the functions that may call it through a
-  value of unwritten type. Stated for C and Go, whose graphs state call edges.
+  value of unwritten type. Stated for C, Go and Python, whose graphs state call edges.
   `--history` adds the commits behind each changed function's lines (git
   blame in the old repository: date, subject, body without trailers or
   addresses, `#123` references, line count; no author is read).

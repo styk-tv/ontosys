@@ -1767,7 +1767,9 @@ mod tests {
                 ("twice_py", Some(ON), ON, ExactShape, &[], Some(ON), ON),
                 ("from_k", Some(ON), O1, ExactShape, &[], Some(ON), O1),
                 ("render", None, O1, Unknown, &[UncostedCall], None, O1),
-                ("render_all", None, ON, Partial, &[UncostedCall], None, ON),
+                // `o.render(...)`: the type of `o` is not written, so the repository's
+                // `render` is a candidate, not the callee (it used to be taken as it).
+                ("render_all", None, ON, Partial, &[AmbiguousCall], None, ON),
                 ("bfs_py", None, O1, Partial, &[DataDependentLoop], None, O1),
                 ("comp", Some(ON3), ON, ExactShape, &[], Some(ON3), ON),
                 ("gen_sum", Some(ON3), O1, ExactShape, &[], Some(ON3), ON),

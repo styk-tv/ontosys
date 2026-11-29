@@ -217,6 +217,19 @@ pub fn model_add_scanned_in(
     unattached: &std::collections::BTreeSet<(Grammar, String)>,
     modules: &super::go_calls::GoModules,
 ) {
+    model_add_scanned_py(m, attached, unattached, modules, &super::py_calls::PyFiles::default());
+}
+
+/// As [`model_add_scanned_in`]; Python calls resolve by Python's scoping and
+/// what the source writes (see [`super::py_calls`]), which need every Python
+/// file's scope.
+pub fn model_add_scanned_py(
+    m: &mut Model,
+    attached: Vec<(Iri, FunctionFacts)>,
+    unattached: &std::collections::BTreeSet<(Grammar, String)>,
+    modules: &super::go_calls::GoModules,
+    py_files: &super::py_calls::PyFiles,
+) {
     let unattached: std::collections::HashSet<(u8, &str)> = unattached
         .iter()
         .map(|(g, n)| (family(*g), n.as_str()))
@@ -225,8 +238,10 @@ pub fn model_add_scanned_in(
     // Where each Go function stands, for resolving its calls by Go's rules.
     type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>, Vec<String>);
     let mut go_at: HashMap<usize, GoAt> = HashMap::new();
+    let mut py_at: HashMap<usize, super::py_scan::PyFnInfo> = HashMap::new();
     for (iri, f) in attached {
         let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone(), f.results.clone()));
+        let py = f.py.clone();
         let def = DefRec {
             tier_a: f.tier_a,
             loops: f.loops,
@@ -238,6 +253,9 @@ pub fn model_add_scanned_in(
         let at = m.add_def(iri, &f.name, &f.file, f.grammar, def);
         if let (Grammar::Go, Some(go)) = (f.grammar, go) {
             go_at.entry(at).or_insert(go);
+        }
+        if let (Grammar::Python, Some(py)) = (f.grammar, py) {
+            py_at.entry(at).or_insert(py);
         }
     }
     let go_fns: Vec<super::go_calls::GoFn> = {
@@ -256,6 +274,16 @@ pub fn model_add_scanned_in(
         v.sort_by_key(|g| g.idx);
         v
     };
+    let py_fns: Vec<super::py_calls::PyFn> = {
+        let mut v: Vec<_> = py_at
+            .into_iter()
+            .map(|(idx, info)| super::py_calls::PyFn { idx, file: m.fns[idx].file.clone(), name: m.fns[idx].name.clone(), info })
+            .collect();
+        v.sort_by_key(|g| g.idx);
+        v
+    };
+    let py_resolver = super::py_calls::PyResolver::new(&py_fns, py_files);
+    let py_by_idx: HashMap<usize, &super::py_calls::PyFn> = py_fns.iter().map(|g| (g.idx, g)).collect();
     let go_resolver = super::go_calls::Resolver::new(&go_fns, modules);
     let go_by_idx: HashMap<usize, &super::go_calls::GoFn> = go_fns.iter().map(|g| (g.idx, g)).collect();
     let mut by_name: HashMap<(u8, &str), Vec<usize>> = HashMap::new();
@@ -270,6 +298,7 @@ pub fn model_add_scanned_in(
         .enumerate()
         .map(|(k, f)| {
             let go_caller = go_by_idx.get(&(first + k)).copied();
+            let py_caller = py_by_idx.get(&(first + k)).copied();
             f.defs
                 .iter()
                 .map(|d| {
@@ -277,6 +306,17 @@ pub fn model_add_scanned_in(
                         .calls
                         .iter()
                         .map(|c| match c.kind {
+                            _ if py_caller.is_some() => {
+                                let t = py_resolver.resolve(py_caller.unwrap(), c);
+                                match t {
+                                    Target::External(_)
+                                        if unattached.contains(&(family(f.grammar), c.callee.as_str())) =>
+                                    {
+                                        Target::Unattached(c.callee.clone())
+                                    }
+                                    t => t,
+                                }
+                            }
                             _ if go_caller.is_some() => {
                                 let t = go_resolver.resolve(go_caller.unwrap(), c);
                                 // A name the scan saw defined but could not attach
@@ -368,19 +408,20 @@ mod tests {
 
     #[test]
     fn scanned_model_resolves_by_unique_name_per_family() {
-        let a = "def a(xs):\n    b()\n    c()\n    xs.append(1)\n    return a(xs)\n";
-        let b = "def b():\n    return 1\n\ndef c():\n    return 2\n";
-        let b2 = "def c():\n    return 3\n";
+        // JavaScript still resolves a call by the one function of that name.
+        let a = "function a(xs) {\n  b();\n  c();\n  xs.append(1);\n  return a(xs);\n}\n";
+        let b = "function b() { return 1; }\nfunction c() { return 2; }\n";
+        let b2 = "function c() { return 3; }\n";
         let mut attached = Vec::new();
-        for (file, src) in [("a.py", a), ("b.py", b), ("b2.py", b2)] {
-            for f in scan_file(file, src.as_bytes(), Grammar::Python).0 {
+        for (file, src) in [("a.js", a), ("b.js", b), ("b2.js", b2)] {
+            for f in scan_file(file, src.as_bytes(), Grammar::JavaScript).0 {
                 attached.push((Iri::new(format!("urn:t:{file}/{}", f.name)), f));
             }
         }
         let mut m = Model::default();
         model_add_scanned(&mut m, attached);
-        let a = m.index_of("urn:t:a.py/a").unwrap();
-        let b = m.index_of("urn:t:b.py/b").unwrap();
+        let a = m.index_of("urn:t:a.js/a").unwrap();
+        let b = m.index_of("urn:t:b.js/b").unwrap();
         let d = &m.fns[a].defs[0];
         let by: HashMap<&str, &Target> = d
             .tier_a

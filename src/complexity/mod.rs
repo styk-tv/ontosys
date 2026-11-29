@@ -17,6 +17,8 @@ pub mod loops;
 pub mod model;
 pub mod output;
 pub mod profiles;
+pub mod py_calls;
+pub mod py_scan;
 pub mod rdf;
 pub mod scan;
 pub mod tier_b;

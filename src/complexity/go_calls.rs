@@ -750,7 +750,7 @@ fn target_ambiguous(mut v: Vec<usize>) -> Target {
 pub fn call_triples(project: &str, m: &super::model::Model, out: &mut TripleSet) {
     use crate::ontology::{instance_iri, Triple, OC};
     use sha2::{Digest, Sha256};
-    for f in m.fns.iter().filter(|f| f.grammar == super::Grammar::Go) {
+    for f in m.fns.iter().filter(|f| matches!(f.grammar, super::Grammar::Go | super::Grammar::Python)) {
         for d in &f.defs {
             for (call, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 let to = match t {
