@@ -349,6 +349,8 @@ pub async fn run(
     let c_index = (!c_files.is_empty()).then(|| lang_c::rdf::index(project_id, &c_files));
     if let Some(ix) = &c_index {
         lang_c::rdf::to_triples(project_id, &c_files, ix, &mut triples);
+        // the shared call predicate, beside cx:calls: one query across languages
+        lang_c::rdf::oc_call_triples(project_id, &c_files, ix, &mut triples);
         vocab::emit(&mut triples);
     }
     // The call model: what each call resolves to. Languages with a resolver of

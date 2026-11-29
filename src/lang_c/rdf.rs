@@ -17,6 +17,8 @@ pub struct Def {
     pub path: String,
     pub is_static: bool,
     pub is_header: bool,
+    /// Defined under `#if`: one of the build's choices.
+    pub conditional: bool,
 }
 
 /// Symbol tables over all parsed files.
@@ -127,9 +129,12 @@ pub fn index(project: &str, files: &[CFile]) -> CIndex {
             path: f.path.clone(),
             is_static,
             is_header: f.is_header,
+            conditional: false,
         };
         for func in &f.functions {
-            ix.functions.entry(func.name.clone()).or_default().push(def(fn_iri(project, &f.path, &func.name), func.is_static));
+            let mut d = def(fn_iri(project, &f.path, &func.name), func.is_static);
+            d.conditional = func.conditional;
+            ix.functions.entry(func.name.clone()).or_default().push(d);
         }
         for s in &f.structs {
             ix.structs.entry(s.name.clone()).or_default().push(def(instance_iri(project, "struct", &format!("{}/{}", f.path, s.name)), false));
@@ -143,7 +148,15 @@ pub fn index(project: &str, files: &[CFile]) -> CIndex {
     }
     for defs in ix.functions.values_mut() {
         defs.sort_by(|a, b| a.iri.as_str().cmp(b.iri.as_str()));
-        defs.dedup_by(|a, b| a.iri == b.iri);
+        // `#ifdef A f() #else f() #endif` in one file is one IRI; it is a choice only
+        // if every alternative is one
+        defs.dedup_by(|a, b| {
+            let same = a.iri == b.iri;
+            if same {
+                b.conditional &= a.conditional;
+            }
+            same
+        });
     }
     ix
 }
@@ -350,12 +363,177 @@ fn base_type_ref(type_text: &str) -> Option<&str> {
         .find(|w| !matches!(*w, "const" | "volatile" | "struct" | "union" | "enum" | "unsigned" | "signed" | "static" | "extern" | "inline" | "restrict"))
 }
 
+/// What a call names, for `code:calls`: what C's linking makes certain.
+#[derive(Debug, PartialEq)]
+enum Named<'a> {
+    One(&'a Iri),
+    Several(Vec<&'a Iri>),
+    Outside,
+}
+
+/// The definitions a call of `name` from `from_path` may run: one in the file
+/// itself (its translation unit), else what any translation unit sees: a
+/// header's `static inline`, or a function with external linkage. One is
+/// certain; several (two programs, two `#ifdef` builds) are what the build
+/// picks between, which the source does not say.
+fn named<'a>(ix: &'a CIndex, name: &str, from_path: &str, unit: &Unit) -> Named<'a> {
+    let Some(defs) = ix.functions.get(name) else { return Named::Outside };
+    let several = |v: Vec<&'a Iri>| -> Option<Named<'a>> {
+        match v.len() {
+            0 => None,
+            1 => Some(Named::One(v[0])),
+            _ => Some(Named::Several(v)),
+        }
+    };
+    let globals: Vec<&Def> = defs.iter().filter(|d| !d.is_static && d.path != from_path).collect();
+    // What the unit defines itself, in the order C sees it: the file, a `.c` file
+    // it includes, a header's static inline it includes. Unconditional, that is
+    // the one; under `#if`, the build may define it or link to a global instead.
+    let local_tiers: [Vec<&Def>; 3] = [
+        defs.iter().filter(|d| d.path == from_path).collect(),
+        defs.iter().filter(|d| unit.sources.contains(&d.path)).collect(),
+        defs.iter().filter(|d| d.is_static && d.is_header && unit.headers.contains(&d.path)).collect(),
+    ];
+    for local in local_tiers {
+        if local.is_empty() {
+            continue;
+        }
+        if local.len() == 1 && (!local[0].conditional || globals.is_empty()) {
+            return Named::One(&local[0].iri);
+        }
+        let mut all: Vec<&Iri> = local.iter().map(|d| &d.iri).collect();
+        if local.iter().any(|d| d.conditional) {
+            all.extend(globals.iter().map(|d| &d.iri));
+        }
+        return several(all).unwrap_or(Named::Outside);
+    }
+    // a header the include paths did not resolve may still be the one
+    let unseen_statics: Vec<&Iri> = defs.iter().filter(|d| d.is_static && d.is_header && !unit.headers.contains(&d.path)).map(|d| &d.iri).collect();
+    let visible: Vec<&Iri> = if globals.is_empty() { unseen_statics } else { globals.iter().map(|d| &d.iri).chain(unseen_statics).collect() };
+    several(visible).unwrap_or(Named::Outside)
+}
+
+/// What a file's translation unit holds besides itself: the `.c` files and the
+/// headers it includes, transitively.
+#[derive(Default)]
+struct Unit {
+    sources: BTreeSet<String>,
+    headers: BTreeSet<String>,
+}
+
+fn units(files: &[CFile], ix: &CIndex) -> BTreeMap<String, Unit> {
+    let headers: BTreeSet<&str> = files.iter().filter(|f| f.is_header).map(|f| f.path.as_str()).collect();
+    let direct: BTreeMap<&str, Vec<String>> = files
+        .iter()
+        .map(|f| {
+            let dir = f.path.rsplit_once('/').map_or("", |(d, _)| d);
+            let v: Vec<String> = f
+                .includes
+                .iter()
+                .filter_map(|i| {
+                    if i.ends_with(".c") {
+                        let p = if dir.is_empty() { i.clone() } else { format!("{dir}/{i}") };
+                        ix.files.contains_key(&p).then_some(p)
+                    } else {
+                        resolve_include(i, &f.path, &headers)
+                    }
+                })
+                .collect();
+            (f.path.as_str(), v)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for f in files {
+        let mut unit = Unit::default();
+        let mut stack: Vec<String> = direct.get(f.path.as_str()).cloned().unwrap_or_default();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        while let Some(p) = stack.pop() {
+            if !seen.insert(p.clone()) || seen.len() > 4000 {
+                continue;
+            }
+            stack.extend(direct.get(p.as_str()).cloned().unwrap_or_default());
+            if p.ends_with(".c") {
+                unit.sources.insert(p);
+            } else {
+                unit.headers.insert(p);
+            }
+        }
+        out.insert(f.path.clone(), unit);
+    }
+    out
+}
+
+/// `code:calls` for C, beside `cx:calls`: a call links to a definition only
+/// when it is certain (see [`named`]); otherwise it points at a
+/// `code:ExternalSymbol`, which lists the definitions it may be as
+/// `code:candidates`. A call through a parameter (a callback) is no edge. A
+/// function-like macro is a definition like a function.
+pub fn oc_call_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleSet) {
+    use crate::complexity::engine::CallKind;
+    let mut macros: BTreeMap<&str, Vec<(&str, Iri)>> = BTreeMap::new();
+    for f in files {
+        for m in f.macros.iter().filter(|m| m.params.is_some()) {
+            macros.entry(m.name.as_str()).or_default().push((f.path.as_str(), instance_iri(project, "macro", &format!("{}/{}", f.path, m.name))));
+        }
+    }
+    let symbol = |key: &str, label: &str, out: &mut TripleSet| -> Iri {
+        let sym = instance_iri(project, "xsym", key);
+        out.add(Triple::type_of(sym.clone(), OC.iri("ExternalSymbol")));
+        out.add(Triple::label(sym.clone(), label));
+        sym
+    };
+    let units = units(files, ix);
+    let none = Unit::default();
+    for f in files {
+        let unit = units.get(&f.path).unwrap_or(&none);
+        for func in &f.functions {
+            let caller = fn_iri(project, &f.path, &func.name);
+            let params: Vec<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
+            for c in &func.tier_a.calls {
+                if c.kind != CallKind::Direct || params.contains(&c.callee.as_str()) {
+                    continue;
+                }
+                let name = c.callee.as_str();
+                let mut found = named(ix, name, &f.path, unit);
+                // no function of that name: a function-like macro
+                let mac_iris: Vec<Iri>;
+                if found == Named::Outside {
+                    if let Some(ms) = macros.get(name) {
+                        mac_iris = match ms.iter().find(|(p, _)| *p == f.path) {
+                            Some((_, i)) => vec![i.clone()],
+                            None => ms.iter().map(|(_, i)| i.clone()).collect(),
+                        };
+                        found = if mac_iris.len() == 1 { Named::One(&mac_iris[0]) } else { Named::Several(mac_iris.iter().collect()) };
+                    }
+                }
+                let to = match found {
+                    Named::One(i) => i.clone(),
+                    Named::Outside => symbol(name, name, out),
+                    Named::Several(cands) => {
+                        use sha2::{Digest, Sha256};
+                        let mut keys: Vec<&str> = cands.iter().map(|i| i.as_str()).collect();
+                        keys.sort_unstable();
+                        let digest = Sha256::digest(keys.join("\n").as_bytes());
+                        let tag: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+                        let sym = symbol(&format!("{name}~{tag}"), name, out);
+                        for k in &cands {
+                            out.add(Triple::new(sym.clone(), OC.iri("candidates"), (*k).clone()));
+                        }
+                        sym
+                    }
+                };
+                out.add(Triple::new(caller.clone(), OC.iri("calls"), to));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn def(path: &str, is_static: bool) -> Def {
-        Def { iri: Iri::new(format!("urn:t:{path}")), path: path.to_string(), is_static, is_header: path.ends_with(".h") }
+        Def { iri: Iri::new(format!("urn:t:{path}")), path: path.to_string(), is_static, is_header: path.ends_with(".h"), conditional: false }
     }
 
     #[test]
@@ -413,5 +591,109 @@ mod tests {
     fn base_types() {
         assert_eq!(base_type("const struct Foo *"), Some("Foo".into()));
         assert_eq!(base_type("PlannerInfo *"), Some("PlannerInfo".into()));
+    }
+
+    /// `code:calls` states what C's linking makes certain: a definition in the
+    /// file, the only definition anywhere; two definitions a program picks
+    /// between are candidates, not the nearest one (that stays `cx:calls`).
+    #[test]
+    fn c_calls_state_code_calls_only_where_the_definition_is_certain() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("a/x.c", "static int helper(void) { return 1; }\nint run(int (*cb)(void)) {\n  helper();\n  shared();\n  twice();\n  cb();\n  MAX(1, 2);\n  printf(\"x\");\n  return 0;\n}\n"),
+            x("a/y.c", "int shared(void) { return 0; }\n"),
+            x("a/z.c", "int twice(void) { return 1; }\n"),
+            x("b/z.c", "int twice(void) { return 2; }\n"),
+            x("a/m.h", "#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"),
+        ];
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        to_triples("p", &files, &ix, &mut out);
+        let before = out.to_ntriples();
+        oc_call_triples("p", &files, &ix, &mut out);
+        let nt = out.to_ntriples();
+        let run = fn_iri("p", "a/x.c", "run");
+        let calls = "<https://ontosys.io/ns/code#calls>";
+        let to: Vec<&str> = nt
+            .lines()
+            .filter(|l| l.starts_with(&format!("<{}> {calls} ", run.as_str())))
+            .map(|l| l.split(calls).nth(1).unwrap().trim().trim_end_matches(" ."))
+            .collect();
+        let has = |t: &str| to.iter().any(|x| *x == t);
+        assert!(has(&format!("<{}>", fn_iri("p", "a/x.c", "helper").as_str())), "same file: {to:?}");
+        assert!(has(&format!("<{}>", fn_iri("p", "a/y.c", "shared").as_str())), "the only definition: {to:?}");
+        assert!(!to.iter().any(|t| t.contains("/fn/") && t.contains("/twice")), "two definitions are no link: {to:?}");
+        let cand = "<https://ontosys.io/ns/code#candidates>";
+        let twice_syms: Vec<&str> = nt.lines().filter(|l| l.contains(cand) && l.contains("twice")).collect();
+        assert_eq!(twice_syms.len(), 2, "both definitions are candidates: {twice_syms:?}");
+        assert!(to.iter().any(|t| t.contains("/macro/") && t.contains("MAX")), "a function-like macro: {to:?}");
+        assert!(to.iter().any(|t| t.contains("/xsym/printf")), "outside the repository: {to:?}");
+        assert_eq!(to.len(), 5, "the callback is a call through a value: {to:?}");
+        // cx:calls is what it was
+        assert!(nt.lines().filter(|l| l.contains("ns/c#calls")).eq(before.lines().filter(|l| l.contains("ns/c#calls"))));
+    }
+
+    /// `#include "dict.c"` makes that file's functions, static ones too, part of
+    /// the including file's translation unit: they come before a global elsewhere.
+    #[test]
+    fn an_included_c_file_is_part_of_the_translation_unit() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("deps/h/async.c", "#include \"dict.c\"\nint run(void) { return dictFind(); }\n"),
+            x("deps/h/dict.c", "static int dictFind(void) { return 1; }\n"),
+            x("src/dict.c", "int dictFind(void) { return 2; }\n"),
+        ];
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        oc_call_triples("p", &files, &ix, &mut out);
+        let nt = out.to_ntriples();
+        let run = fn_iri("p", "deps/h/async.c", "run");
+        let want = fn_iri("p", "deps/h/dict.c", "dictFind");
+        assert!(nt.contains(&format!("<{}> <https://ontosys.io/ns/code#calls> <{}>", run.as_str(), want.as_str())), "{nt}");
+    }
+
+    /// A header's `static inline` is visible where the header is included: of two
+    /// headers that define one, the one the file includes (through another
+    /// header too) is the one it calls.
+    #[test]
+    fn a_header_static_inline_is_the_one_the_file_includes() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("a/use.c", "#include \"wrap.h\"\nint run(void) { return fast(); }\n"),
+            x("a/wrap.h", "#include \"one.h\"\n"),
+            x("a/one.h", "static inline int fast(void) { return 1; }\n"),
+            x("b/two.h", "static inline int fast(void) { return 2; }\n"),
+        ];
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        oc_call_triples("p", &files, &ix, &mut out);
+        let nt = out.to_ntriples();
+        let run = fn_iri("p", "a/use.c", "run");
+        let want = fn_iri("p", "a/one.h", "fast");
+        assert!(nt.contains(&format!("<{}> <https://ontosys.io/ns/code#calls> <{}>", run.as_str(), want.as_str())), "{nt}");
+    }
+
+    /// A definition under `#ifdef` is one of the build's choices: with another
+    /// definition the unit may link to instead, both are candidates. An include
+    /// guard is no choice.
+    #[test]
+    fn a_definition_under_ifdef_is_a_choice_not_a_certainty() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("use.c", "#include \"fp.h\"\nint run(void) { init(); guarded(); return 0; }\n"),
+            x("fp.h", "#ifndef FP_H\n#define FP_H\nstatic inline int guarded(void) { return 1; }\n#ifdef INTERNAL\nstatic inline void init(void) {}\n#else\nextern void init(void);\n#endif\n#endif\n"),
+            x("fp.c", "void init(void) {}\nint guarded(void) { return 2; }\n"),
+        ];
+        assert!(files[1].functions.iter().find(|f| f.name == "init").unwrap().conditional);
+        assert!(!files[1].functions.iter().find(|f| f.name == "guarded").unwrap().conditional, "an include guard is no choice");
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        oc_call_triples("p", &files, &ix, &mut out);
+        let nt = out.to_ntriples();
+        let run = fn_iri("p", "use.c", "run");
+        let calls = |t: &Iri| nt.contains(&format!("<{}> <https://ontosys.io/ns/code#calls> <{}>", run.as_str(), t.as_str()));
+        assert!(calls(&fn_iri("p", "fp.h", "guarded")), "the unit's static inline wins: {nt}");
+        assert!(!calls(&fn_iri("p", "fp.h", "init")) && !calls(&fn_iri("p", "fp.c", "init")), "init is a choice: {nt}");
+        assert_eq!(nt.lines().filter(|l| l.contains("code#candidates") && l.contains("/init")).count(), 2);
     }
 }

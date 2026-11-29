@@ -54,6 +54,8 @@ pub struct CParam {
 pub struct CFunction {
     pub name: String,
     pub is_static: bool,
+    /// Defined under `#if`/`#ifdef` (not an include guard): one of the build's choices.
+    pub conditional: bool,
     pub is_inline: bool,
     pub return_type: String,
     pub params: Vec<CParam>,
@@ -215,6 +217,10 @@ pub fn extract_with(parser: &mut Parser, rel_path: &str, raw: &str, macros: Opti
     }
 
     walk_top(root, b, original, &mut file);
+    let regions = conditional_regions(raw);
+    for f in &mut file.functions {
+        f.conditional = regions.iter().any(|(a, z)| *a <= f.start_line && f.start_line <= *z);
+    }
     collect_types(root, b, &mut file);
     if let Some(lists) = macros {
         reclassify_macro_loops(&mut file, raw.as_bytes(), b, lists);
@@ -734,6 +740,42 @@ pub fn clean_comment(raw: &str) -> Option<String> {
 // ----------------------------------------------------------------------------
 // Macro erasure
 // ----------------------------------------------------------------------------
+
+/// The line ranges (1-based, inclusive) of `#if`/`#ifdef`/`#ifndef` blocks that
+/// are a build's choice: not an include guard (`#ifndef X` then `#define X`),
+/// not `#ifdef __cplusplus`.
+pub fn conditional_regions(src: &str) -> Vec<(usize, usize)> {
+    let lines: Vec<&str> = src.lines().collect();
+    let directive = |l: &str| -> Option<(String, String)> {
+        let t = l.trim_start().strip_prefix('#')?.trim_start();
+        let word: String = t.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let rest = t[word.len()..].trim().to_string();
+        Some((word, rest))
+    };
+    let mut stack: Vec<(usize, bool)> = Vec::new(); // (start line, a choice)
+    let mut out = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let Some((word, rest)) = directive(l) else { continue };
+        match word.as_str() {
+            "if" | "ifdef" | "ifndef" => {
+                let name = rest.split_whitespace().next().unwrap_or("").to_string();
+                let guard = word == "ifndef"
+                    && lines[i + 1..].iter().find_map(|n| directive(n)).is_some_and(|(w, r)| w == "define" && r.split_whitespace().next() == Some(name.as_str()));
+                let neutral = guard || name == "__cplusplus" || rest.contains("defined(__cplusplus)");
+                stack.push((i + 1, !neutral));
+            }
+            "endif" => {
+                if let Some((start, choice)) = stack.pop() {
+                    if choice {
+                        out.push((start, i + 1));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
 
 /// Blank conditional-compilation lines and bare column-0 `MACRO(args)` lines.
 ///

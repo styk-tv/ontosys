@@ -546,6 +546,7 @@ impl Loaded {
         let (mut label, mut file, mut line, mut doc, mut ret, mut selfc) =
             (HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new());
         let mut calls: Vec<(&str, &str)> = Vec::new();
+        let mut cx_calls: Vec<(&str, &str)> = Vec::new();
         for l in graph_nt.lines() {
             let Some((s, p, o)) = split3(l) else { continue };
             match p {
@@ -575,9 +576,19 @@ impl Loaded {
                 SELF_CALLS => {
                     selfc.insert(s, int(o).unwrap_or(0));
                 }
-                CALLS_OC | CALLS_CX => calls.push((s, o)),
+                CALLS_OC => calls.push((s, o)),
+                CALLS_CX => cx_calls.push((s, o)),
                 _ => {}
             }
+        }
+        // C states cx:calls (with a nearest-directory guess) and, since it states
+        // oc:calls too, is read through those; an older C graph through cx:calls.
+        let c_states_oc = {
+            let callers_oc: BTreeSet<&str> = calls.iter().map(|(s, _)| *s).collect();
+            cx_calls.iter().any(|(s, _)| callers_oc.contains(s))
+        };
+        if !c_states_oc {
+            calls.extend(cx_calls.iter().copied());
         }
         // Who calls whom, and whether the language states call edges at all.
         let mut callers: HashMap<&str, BTreeSet<&str>> = HashMap::new();

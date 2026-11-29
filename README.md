@@ -174,6 +174,36 @@ targets, nor anything nested in a block. Measured against `ast` on three
 repositories (2,500 to 17,000 entities each) every definition, span, import and
 binding matches.
 
+### C calls
+
+C states its calls twice. `cx:calls` is what it always was: the same file, then a
+header's `static inline`, then the one non-static definition whose directory
+shares the most with the caller's (a guess between two programs' functions of one
+name). `code:calls`, the predicate every language shares, states only what C's
+linking makes certain:
+
+- a definition in the caller's translation unit: the file itself, a `.c` file it
+  `#include`s, a header's `static inline` that it includes (through other headers
+  too); unless that definition is under `#if`/`#ifdef` (an include guard is not)
+  and a definition with external linkage elsewhere could be linked instead;
+- otherwise the one definition with external linkage in the repository.
+
+Two or more are what the build picks between (two programs, two `#ifdef` builds):
+the call points at a `code:ExternalSymbol` listing them as `code:candidates`, and
+links to none. A call through a parameter (a callback) is no edge; a function-like
+macro is a definition like a function; a name nothing defines is external.
+`impact` and `claims` read a C graph through `code:calls` when it states them.
+
+Measured against clang (its AST of every translation unit: each call's
+declaration, and whether its definition is in the unit) on two repositories, Lua
+and Redis with its vendored libraries: of 14,206 edges to a definition in the
+caller's unit none is wrong; 13,628 more link to the only definition with external
+linkage, which clang leaves to the linker. 99.5% (Redis) and 100% (Lua) of the
+certain edges are `code:calls` edges; the rest are candidates (a header function
+under `#if`) or functions a macro defines. Of the calls where `cx:calls` guesses
+among several definitions, clang confirms 76, refutes 12 (a `.c` file included
+by another) and cannot judge 12, on Redis.
+
 ### Go
 
 A Go file maps onto the same classes as the other languages:
@@ -630,14 +660,13 @@ reachability outside the store.
 
 ## Known Limitations
 
-- **Call resolution across link units.** Resolution sees paths, not build
-  targets: the nearest-directory and last-resort rules ignore which binary the
-  caller links into, and that a callee may be a function-like macro visible
-  through the caller's includes, so a call can link to a same-named function
-  of another program. Planned fix: no cross-link-unit fallback (unresolved →
-  `cx:ExternalSymbol`), macro calls on their own predicate, link units from
-  build introspection when available, and `cx:callsExternal` for external
-  symbols so `cx:calls` is function→function only.
+- **Call resolution across link units.** `cx:calls` sees paths, not build
+  targets: its nearest-directory rule ignores which binary the caller links into,
+  so a call can link to a same-named function of another program. `code:calls`
+  does not guess (see *C calls*): two definitions are candidates. Neither reads
+  the build: which `#if` branch is compiled, which objects link together, or that
+  a function-like macro in an include shadows a function of the same name. The
+  complexity estimates read `cx:calls`'s answer.
 - **Macro-generated and `#ifdef`-split definitions** are not seen (≈0.08% of
   function definitions on PostgreSQL 19, measured against an independent
   count).

@@ -180,6 +180,7 @@ impl Graph {
     pub fn load(text: &str) -> Graph {
         let mut g = Graph::default();
         let mut files: BTreeMap<String, String> = BTreeMap::new();
+        let mut cx_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for line in text.lines() {
             let Some(l) = split(line) else { continue };
             g.triples += 1;
@@ -204,7 +205,10 @@ impl Graph {
                                 files.insert(l.s.to_string(), path);
                             }
                         }
-                        "cx:calls" | "https://ontosys.io/ns/code#calls" => {
+                        "cx:calls" => {
+                            cx_calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                        }
+                        "https://ontosys.io/ns/code#calls" => {
                             g.calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
                         }
                         "https://ontosys.io/ns/code#candidates" => {
@@ -237,6 +241,7 @@ impl Graph {
                 }
             }
         }
+        g.calls = prefer_shared_calls(cx_calls, std::mem::take(&mut g.calls));
         // A file is named by its path; `cx:definedIn` names it by entity.
         for (s, path) in files {
             if !g.defined_in.contains_key(&s) {
@@ -800,5 +805,40 @@ pub fn resolve_graph(p: &Path) -> anyhow::Result<PathBuf> {
         Ok(nt)
     } else {
         Err(anyhow::anyhow!("No graph at {} (run 'ontosys build' there first)", nt.display()))
+    }
+}
+
+/// The calls of a graph: `oc:calls`, and `cx:calls` only for a graph whose C
+/// functions do not state `oc:calls` (one built before C did). `cx:calls` adds a
+/// nearest-directory guess between two definitions; `oc:calls` names those as
+/// candidates.
+pub fn prefer_shared_calls(cx: BTreeMap<String, BTreeSet<String>>, mut oc: BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, BTreeSet<String>> {
+    let c_states_oc = cx.keys().any(|s| oc.contains_key(s));
+    if !c_states_oc {
+        for (s, v) in cx {
+            oc.entry(s).or_default().extend(v);
+        }
+    }
+    oc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A graph that states `code:calls` for its C functions is read through
+    /// them (certain edges, candidates for the rest); `cx:calls` adds a
+    /// nearest-directory guess an older graph is read through alone.
+    #[test]
+    fn c_callers_are_read_from_code_calls_when_the_graph_states_them() {
+        let cx = "<https://ontosys.io/ns/c#calls>";
+        let oc = "<https://ontosys.io/ns/code#calls>";
+        let new = format!("<u:run> {cx} <u:guess> .\n<u:run> {oc} <u:sym> .\n<u:go> {oc} <u:other> .\n");
+        let g = Graph::load(&new);
+        assert_eq!(g.calls.get("<u:run>").map(|s| s.iter().cloned().collect::<Vec<_>>()), Some(vec!["<u:sym>".to_string()]));
+        assert!(g.calls.contains_key("<u:go>"));
+        let old = format!("<u:run> {cx} <u:guess> .\n<u:go> {oc} <u:other> .\n");
+        let g = Graph::load(&old);
+        assert_eq!(g.calls.get("<u:run>").map(|s| s.len()), Some(1), "an older C graph has cx:calls only");
     }
 }

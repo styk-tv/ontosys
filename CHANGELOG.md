@@ -84,6 +84,15 @@
   string, 3 are in a DSL (`quote!`, `proptest!`), 3 are methods of a type a template
   names by a fragment. New: fields, variants, statics, type aliases, macros,
   associated types, and every declaration in a multi-line construct.
+- **C states `code:calls`** beside `cx:calls` (which is unchanged), so one query
+  traces calls across every language. A call links only where C's linking makes
+  the definition certain: the caller's translation unit (the file, a `.c` file it
+  includes, a header's `static inline` it includes through its headers, unless
+  under `#if` while another definition could be linked), else the one definition
+  with external linkage; two or more are candidates (`cx:calls` keeps its
+  nearest-directory guess). `impact` and `claims` read `code:calls` on a C graph
+  that states them. Measured against clang on Lua and Redis: of 14,206 edges
+  within a translation unit none is wrong.
 - **Rust call edges** (`code:calls`, as for Go): a call the source settles (a
   function of the module or nested in the caller, a name `use` brings through the
   module tree, globs, re-exports and workspace crates, `Type::f()` and `Self::f()`
