@@ -1,10 +1,19 @@
 //! # Python Parser
 //!
-//! Tree-sitter based parser for Python source code.
+//! A tree-sitter reading of Python source: classes, functions and methods with
+//! their real spans, docstrings, decorators and parameters, every import, and
+//! the names a module binds at its top level.
+//!
+//! Names and kinds are those the line-based reader this replaced produced, so
+//! an entity keeps its IRI: a class is a `Struct`, a `def` anywhere (a method, a
+//! nested function) is a `Function` named for itself, an import anywhere is a
+//! `Use`, and a top-level `NAME = …` is a `Constant` or, when the name is not
+//! upper case, a `Variable`.
 
 use super::ast_node::*;
 use crate::pipeline::PipelineError;
 use std::path::Path;
+use tree_sitter::{Node, Parser};
 
 /// Parser for Python source code
 pub struct PythonParser {
@@ -17,502 +26,370 @@ impl PythonParser {
     }
 
     pub fn parse_file(&self, path: &Path, source: &str) -> Result<Vec<AstNode>, PipelineError> {
-        let mut nodes = Vec::new();
-        self.extract_items(source, path, &mut nodes)?;
-        Ok(nodes)
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_python::LANGUAGE.into())
+            .map_err(|e| PipelineError::ParseError(format!("Python grammar: {e}")))?;
+        let tree = parser
+            .parse(source, None)
+            .ok_or_else(|| PipelineError::ParseError(format!("Python parse failed: {}", path.display())))?;
+        let mut file = PyFile { src: source.as_bytes(), path, out: Vec::new() };
+        let root = tree.root_node();
+        // Module-level names are the direct children of the module.
+        let mut c = root.walk();
+        for stmt in root.named_children(&mut c) {
+            file.module_binding(stmt);
+        }
+        file.walk(root);
+        Ok(file.out)
+    }
+}
+
+struct PyFile<'a> {
+    src: &'a [u8],
+    path: &'a Path,
+    out: Vec<AstNode>,
+}
+
+fn is_upper(name: &str) -> bool {
+    name.chars().any(|c| c.is_uppercase()) && !name.chars().any(|c| c.is_lowercase())
+}
+
+impl<'a> PyFile<'a> {
+    fn text(&self, n: Node) -> &'a str {
+        n.utf8_text(self.src).unwrap_or("")
     }
 
-    fn extract_items(&self, source: &str, path: &Path, nodes: &mut Vec<AstNode>) -> Result<(), PipelineError> {
-        let lines: Vec<&str> = source.lines().collect();
-        let starts = statement_starts(&lines);
-        let mut current_doc: Option<String> = None;
-        let mut current_decorators: Vec<String> = Vec::new();
-        let mut in_class: Option<(String, usize)> = None; // (name, indent)
+    fn loc(&self, n: Node) -> SourceLocation {
+        let s = n.start_position();
+        let e = last_statement_end(n);
+        SourceLocation::new(self.path, s.row + 1, s.column, e.row + 1, e.column)
+    }
 
-        for (line_num, line) in lines.iter().enumerate() {
-            // Lines inside a string, brackets or a backslash continuation are
-            // part of an earlier statement, never a definition of their own.
-            if !starts[line_num] {
-                continue;
-            }
-            let trimmed = line.trim();
-            let indent = line.len() - line.trim_start().len();
-
-            // Reset class context if we're back at module level
-            if let Some((_, class_indent)) = &in_class {
-                if indent <= *class_indent && !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    in_class = None;
-                }
-            }
-
-            // Collect docstrings (triple-quoted at start)
-            if trimmed.starts_with(r#"""""#) || trimmed.starts_with("'''") {
-                let quote = if trimmed.starts_with(r#"""""#) { r#"""""# } else { "'''" };
-                if trimmed.len() > 3 && trimmed[3..].contains(quote) {
-                    // Single-line docstring
-                    let doc = trimmed[3..].trim_end_matches(quote).trim();
-                    current_doc = Some(doc.to_string());
-                } else {
-                    // Multi-line docstring - collect until closing quotes
-                    let mut doc_lines = vec![trimmed[3..].to_string()];
-                    for subsequent in lines[line_num + 1..].iter() {
-                        if subsequent.contains(quote) {
-                            let end_idx = subsequent.find(quote).unwrap();
-                            doc_lines.push(subsequent[..end_idx].to_string());
-                            break;
-                        }
-                        doc_lines.push(subsequent.to_string());
+    /// Visit every node once, in source order: definitions and imports are
+    /// found wherever they are (inside a class, a function, an `if`).
+    fn walk(&mut self, n: Node<'a>) {
+        let mut c = n.walk();
+        for child in n.named_children(&mut c) {
+            match child.kind() {
+                "function_definition" => self.function(child, &[]),
+                "class_definition" => self.class(child, &[]),
+                "decorated_definition" => {
+                    let decorators = self.decorators(child);
+                    match child.child_by_field_name("definition") {
+                        Some(d) if d.kind() == "function_definition" => self.function(d, &decorators),
+                        Some(d) if d.kind() == "class_definition" => self.class(d, &decorators),
+                        _ => {}
                     }
-                    current_doc = Some(doc_lines.join("\n").trim().to_string());
-                }
-                continue;
-            }
-
-            // Collect decorators
-            if trimmed.starts_with('@') {
-                current_decorators.push(trimmed.to_string());
-                continue;
-            }
-
-            // Parse import statements
-            if let Some(import_node) = self.try_parse_import(trimmed, line_num, path) {
-                nodes.push(AstNode::Use(import_node));
-                current_doc = None;
-                current_decorators.clear();
-                continue;
-            }
-
-            // Parse class definitions
-            if let Some(class_node) = self.try_parse_class(trimmed, line_num, path, &current_doc, &current_decorators) {
-                in_class = Some((class_node.name.clone(), indent));
-                nodes.push(AstNode::Struct(class_node));
-                current_doc = None;
-                current_decorators.clear();
-                continue;
-            }
-
-            // Parse function/method definitions
-            if let Some(fn_node) = self.try_parse_function(trimmed, line_num, path, &current_doc, &current_decorators, &in_class) {
-                nodes.push(AstNode::Function(fn_node));
-                current_doc = None;
-                current_decorators.clear();
-                continue;
-            }
-
-            // Module-level assignments (constants and variables)
-            if indent == 0 {
-                let assigned = module_assignments(line, line_num, statement_end(&starts, line_num), path);
-                if !assigned.is_empty() {
-                    nodes.extend(assigned.into_iter().map(AstNode::Const));
-                    current_doc = None;
-                    current_decorators.clear();
+                    // The definition's own body is walked by `function`/`class`.
                     continue;
                 }
+                "import_statement" => self.import(child),
+                "import_from_statement" | "future_import_statement" => self.import_from(child),
+                _ => {}
             }
-
-            // Reset doc/decorators on other content
-            if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                current_doc = None;
-                current_decorators.clear();
+            // A function's or class's body is walked by its own handler; any
+            // other statement is searched for definitions and imports.
+            if !matches!(child.kind(), "function_definition" | "class_definition") {
+                self.walk(child);
             }
         }
-
-        Ok(())
     }
 
-    fn try_parse_import(&self, line: &str, line_num: usize, path: &Path) -> Option<UseNode> {
-        if line.starts_with("import ") {
-            let module = line.trim_start_matches("import ").trim();
+    fn decorators(&self, decorated: Node<'a>) -> Vec<String> {
+        let mut c = decorated.walk();
+        decorated
+            .named_children(&mut c)
+            .filter(|d| d.kind() == "decorator")
+            .map(|d| self.text(d).trim().to_string())
+            .collect()
+    }
 
-            // Handle "import x as y"
-            let (path_str, alias) = if module.contains(" as ") {
-                let parts: Vec<&str> = module.split(" as ").collect();
-                (parts[0].trim().to_string(), Some(parts[1].trim().to_string()))
-            } else {
-                (module.to_string(), None)
-            };
-
-            return Some(UseNode {
-                path: path_str,
-                alias,
-                is_glob: false,
-                visibility: Visibility::Private,
-                location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-            });
+    /// The docstring of a function, class or module body: its first statement,
+    /// when that is a string, cleaned as `inspect.cleandoc` does.
+    fn docstring(&self, body: Node<'a>) -> Option<String> {
+        let mut c = body.walk();
+        let first = body.named_children(&mut c).next()?;
+        if first.kind() != "expression_statement" {
+            return None;
         }
+        let mut k = first.walk();
+        let string = first.named_children(&mut k).next()?;
+        if string.kind() != "string" {
+            return None;
+        }
+        let mut raw = String::new();
+        let mut sc = string.walk();
+        for part in string.named_children(&mut sc).filter(|p| p.kind() == "string_content") {
+            raw.push_str(self.text(part));
+        }
+        Some(clean_doc(&raw)).filter(|d| !d.is_empty())
+    }
 
-        if line.starts_with("from ") {
-            // "from x import y" or "from x import *"
-            let rest = line.trim_start_matches("from ");
-            if let Some(import_idx) = rest.find(" import ") {
-                let module = rest[..import_idx].trim();
-                let imports = rest[import_idx + 8..].trim();
-
-                let is_glob = imports == "*";
-                let full_path = if is_glob {
-                    format!("{}.*", module)
-                } else {
-                    format!("{}.{}", module, imports.split(',').next().unwrap_or("").trim())
-                };
-
-                return Some(UseNode {
-                    path: full_path,
-                    alias: None,
-                    is_glob,
-                    visibility: Visibility::Private,
-                    location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
+    fn class(&mut self, n: Node<'a>, decorators: &[String]) {
+        let Some(name) = n.child_by_field_name("name") else { return };
+        let name = self.text(name).to_string();
+        // Bases, as the graph has always carried them: one entry per positional
+        // base; a keyword (`metaclass=M`) is not a base.
+        let mut generics = Vec::new();
+        if let Some(args) = n.child_by_field_name("superclasses") {
+            let mut c = args.walk();
+            for base in args.named_children(&mut c) {
+                if matches!(base.kind(), "keyword_argument" | "comment") {
+                    continue;
+                }
+                generics.push(GenericParam {
+                    name: self.text(base).split_whitespace().collect::<Vec<_>>().join(" "),
+                    kind: GenericKind::Type,
+                    bounds: vec![],
+                    default: None,
                 });
             }
         }
-
-        None
-    }
-
-    fn try_parse_class(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        decorators: &[String],
-    ) -> Option<StructNode> {
-        if !line.starts_with("class ") {
-            return None;
-        }
-
-        let after_class = line.trim_start_matches("class ");
-
-        // Extract name and bases
-        let name_end = after_class.find(|c: char| c == '(' || c == ':').unwrap_or(after_class.len());
-        let name = after_class[..name_end].trim().to_string();
-
-        // Check for bases (inheritance)
-        let generics = if let Some(paren_start) = after_class.find('(') {
-            if let Some(paren_end) = after_class[paren_start..].find(')').map(|i| paren_start + i) {
-                after_class[paren_start + 1..paren_end]
-                    .split(',')
-                    .map(|b| GenericParam {
-                        name: b.trim().to_string(),
-                        kind: GenericKind::Type,  // Treat bases as type params for now
-                        bounds: vec![],
-                        default: None,
-                    })
-                    .collect()
-            } else {
-                vec![]
-            }
-        } else {
-            vec![]
-        };
-
-        // Check for dataclass decorator
-        let is_dataclass = decorators.iter().any(|d| d.contains("dataclass"));
-
-        Some(StructNode {
+        let body = n.child_by_field_name("body");
+        self.out.push(AstNode::Struct(StructNode {
             name,
-            visibility: Visibility::Public,  // Python classes are public by default
+            visibility: Visibility::Public,
             generics,
             fields: vec![],
             is_tuple: false,
             is_unit: false,
-            doc_comment: doc.clone(),
+            doc_comment: body.and_then(|b| self.docstring(b)),
             attributes: decorators.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
+            location: Some(self.loc(n)),
+        }));
+        if let Some(b) = body {
+            self.walk(b);
+        }
     }
 
-    fn try_parse_function(
-        &self,
-        line: &str,
-        line_num: usize,
-        path: &Path,
-        doc: &Option<String>,
-        decorators: &[String],
-        in_class: &Option<(String, usize)>,
-    ) -> Option<FunctionNode> {
-        let is_async = line.starts_with("async ");
-        let line = if is_async {
-            line.trim_start_matches("async ")
-        } else {
-            line
-        };
-
-        if !line.starts_with("def ") {
-            return None;
-        }
-
-        let after_def = line.trim_start_matches("def ");
-
-        // Extract name
-        let name_end = after_def.find('(').unwrap_or(after_def.len());
-        let name = after_def[..name_end].trim().to_string();
-
-        // Determine visibility
+    fn function(&mut self, n: Node<'a>, decorators: &[String]) {
+        let Some(name) = n.child_by_field_name("name") else { return };
+        let name = self.text(name).to_string();
+        let mut c = n.walk();
+        let is_async = n.children(&mut c).any(|k| k.kind() == "async");
         let visibility = if name.starts_with("__") && name.ends_with("__") {
-            Visibility::Public  // Dunder methods are special
+            Visibility::Public // dunder methods are part of the protocol
         } else if name.starts_with("__") {
-            Visibility::Private  // Name mangling
+            Visibility::Private // name mangling
         } else if name.starts_with('_') {
-            Visibility::Crate   // Convention for internal
+            Visibility::Crate // internal by convention
         } else {
             Visibility::Public
         };
-
-        // Extract parameters
-        let params = self.extract_python_params(after_def);
-
-        // Extract return type
-        let return_type = if after_def.contains("->") {
-            after_def
-                .split("->")
-                .nth(1)
-                .map(|s| s.trim_end_matches(':').trim().to_string())
-        } else {
-            None
-        };
-
-        // Check decorators for special markers
-        let is_static = decorators.iter().any(|d| d.contains("staticmethod"));
-        let is_classmethod = decorators.iter().any(|d| d.contains("classmethod"));
-        let is_property = decorators.iter().any(|d| d.contains("property"));
-
-        Some(FunctionNode {
+        let body = n.child_by_field_name("body");
+        self.out.push(AstNode::Function(FunctionNode {
+            parameters: n.child_by_field_name("parameters").map(|p| self.parameters(p)).unwrap_or_default(),
+            return_type: n.child_by_field_name("return_type").map(|t| self.text(t).trim().to_string()),
             name,
             visibility,
             generics: vec![],
-            parameters: params,
-            return_type,
             is_async,
             is_const: false,
             is_unsafe: false,
             is_extern: false,
             abi: None,
             body_calls: vec![],
-            doc_comment: doc.clone(),
+            doc_comment: body.and_then(|b| self.docstring(b)),
             attributes: decorators.to_vec(),
-            location: Some(SourceLocation::start_only(path, line_num + 1, 0, line.len())),
-        })
-    }
-
-    fn extract_python_params(&self, text: &str) -> Vec<ParameterNode> {
-        let mut params = Vec::new();
-
-        if let Some(start) = text.find('(') {
-            if let Some(end) = text.find(')') {
-                let params_str = &text[start + 1..end];
-
-                for (idx, param) in params_str.split(',').enumerate() {
-                    let param = param.trim();
-                    if param.is_empty() {
-                        continue;
-                    }
-
-                    // Handle default values
-                    let (param, _default) = if param.contains('=') {
-                        let parts: Vec<&str> = param.splitn(2, '=').collect();
-                        (parts[0].trim(), Some(parts[1].trim()))
-                    } else {
-                        (param, None)
-                    };
-
-                    // Handle type annotations
-                    let (name, type_annotation) = if param.contains(':') {
-                        let parts: Vec<&str> = param.splitn(2, ':').collect();
-                        (parts[0].trim().to_string(), Some(parts[1].trim().to_string()))
-                    } else {
-                        (param.to_string(), None)
-                    };
-
-                    // Check for *args and **kwargs
-                    let is_variadic = name.starts_with('*');
-
-                    // Check for self/cls
-                    let is_self = name == "self" || name == "cls";
-
-                    if !name.is_empty() {
-                        params.push(ParameterNode {
-                            name: name.trim_start_matches('*').to_string(),
-                            type_annotation,
-                            is_self,
-                            is_mutable: false,
-                            is_reference: false,
-                        });
-                    }
-                }
-            }
-        }
-
-        params
-    }
-}
-
-/// For each line, whether it begins a new statement: not inside a string,
-/// open brackets or a backslash continuation of the line before.
-fn statement_starts(lines: &[&str]) -> Vec<bool> {
-    const TRIPLE_DOUBLE: &str = "\"\"\"";
-    const TRIPLE_SINGLE: &str = "'''";
-    let mut starts = Vec::with_capacity(lines.len());
-    let mut quote: Option<&str> = None; // open string delimiter
-    let mut depth: usize = 0;
-    let mut continued = false;
-    for line in lines {
-        starts.push(quote.is_none() && depth == 0 && !continued);
-        continued = false;
-        let b = line.as_bytes();
-        let mut i = 0;
-        while i < b.len() {
-            if let Some(q) = quote {
-                if b[i] == b'\\' {
-                    if i + 1 == b.len() {
-                        continued = true;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if b[i..].starts_with(q.as_bytes()) {
-                    i += q.len();
-                    quote = None;
-                    continue;
-                }
-                i += 1;
-                continue;
-            }
-            match b[i] {
-                b'#' => break,
-                b'"' | b'\'' => {
-                    let triple = if b[i] == b'"' { TRIPLE_DOUBLE } else { TRIPLE_SINGLE };
-                    let q = if b[i..].starts_with(triple.as_bytes()) {
-                        triple
-                    } else if b[i] == b'"' {
-                        "\""
-                    } else {
-                        "'"
-                    };
-                    quote = Some(q);
-                    i += q.len();
-                    continue;
-                }
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-                b'\\' if i + 1 == b.len() => continued = true,
-                _ => {}
-            }
-            i += 1;
-        }
-        // A single-quoted string ends with its line unless the line continues.
-        if matches!(quote, Some("\"") | Some("'")) && !continued {
-            quote = None;
+            location: Some(self.loc(n)),
+        }));
+        if let Some(b) = body {
+            self.walk(b);
         }
     }
-    starts
-}
 
-/// Last line (1-based) of the statement that starts at `line_num` (0-based).
-fn statement_end(starts: &[bool], line_num: usize) -> usize {
-    let mut end = line_num;
-    while end + 1 < starts.len() && !starts[end + 1] {
-        end += 1;
-    }
-    end + 1
-}
-
-/// Python's `str.isupper()`: at least one cased character, none lowercase.
-fn python_is_upper(name: &str) -> bool {
-    name.chars().any(|c| c.is_uppercase()) && !name.chars().any(|c| c.is_lowercase())
-}
-
-fn is_identifier(s: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
-        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal",
-        "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
-    ];
-    let mut chars = s.chars();
-    matches!(chars.next(), Some(c) if c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || c == '_')
-        && !KEYWORDS.contains(&s)
-}
-
-/// The names a module-level statement assigns: each target of `A = B = …`,
-/// or `NAME: T = …`. Tuple, attribute and subscript targets, augmented
-/// assignment, comparisons and bare annotations assign nothing here.
-fn module_assignments(line: &str, line_num: usize, end_line: usize, path: &Path) -> Vec<ConstNode> {
-    // Split the first line at top-level `=` signs (not `==`, `<=`, `+=`, `:=`, …).
-    let b = line.as_bytes();
-    let mut parts: Vec<&str> = Vec::new();
-    let (mut start, mut depth, mut i) = (0, 0usize, 0);
-    let mut quote: Option<u8> = None;
-    let mut code_end = b.len();
-    while i < b.len() {
-        let c = b[i];
-        if let Some(q) = quote {
-            if c == b'\\' {
-                i += 2;
-                continue;
-            }
-            if c == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'#' => {
-                code_end = i;
-                break;
-            }
-            b'"' | b'\'' => quote = Some(c),
-            b'(' | b'[' | b'{' => depth += 1,
-            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
-            b'=' if depth == 0 => {
-                if b.get(i + 1) == Some(&b'=') {
-                    i += 2; // comparison
-                    continue;
+    fn parameters(&self, list: Node<'a>) -> Vec<ParameterNode> {
+        let mut out = Vec::new();
+        let mut c = list.walk();
+        for p in list.named_children(&mut c) {
+            let (name_node, ty) = match p.kind() {
+                "identifier" => (Some(p), None),
+                "typed_parameter" => {
+                    let mut k = p.walk();
+                    let inner = p.named_children(&mut k).find(|x| x.kind() != "type");
+                    (inner, p.child_by_field_name("type"))
                 }
-                if i > 0 && b"=!<>:+-*/%&|^@".contains(&b[i - 1]) {
-                    if parts.is_empty() {
-                        return Vec::new(); // augmented assignment, walrus or comparison first
-                    }
-                    i += 1;
-                    continue;
-                }
-                parts.push(&line[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    if parts.is_empty() {
-        return Vec::new();
-    }
-    let value = line[start.min(code_end)..code_end].trim();
-    let single = parts.len() == 1;
-    parts
-        .into_iter()
-        .filter_map(|target| {
-            let target = target.trim();
-            let (name, annotation) = match target.split_once(':') {
-                Some((n, t)) if single => (n.trim(), Some(t.trim().to_string())),
-                Some(_) => return None,
-                None => (target, None),
+                "default_parameter" => (p.child_by_field_name("name"), None),
+                "typed_default_parameter" => (p.child_by_field_name("name"), p.child_by_field_name("type")),
+                "list_splat_pattern" | "dictionary_splat_pattern" => (Some(p), None),
+                // `*` and `/` separate; they are not parameters.
+                _ => (None, None),
             };
-            is_identifier(name).then(|| ConstNode {
-                name: name.to_string(),
+            let Some(mut name_node) = name_node else { continue };
+            // `*args`, `**kwargs`: the name is the identifier inside.
+            if matches!(name_node.kind(), "list_splat_pattern" | "dictionary_splat_pattern") {
+                let mut k = name_node.walk();
+                let Some(inner) = name_node.named_children(&mut k).next() else { continue };
+                name_node = inner;
+            }
+            let name = self.text(name_node).to_string();
+            if name.is_empty() {
+                continue;
+            }
+            out.push(ParameterNode {
+                is_self: name == "self" || name == "cls",
+                name,
+                type_annotation: ty.map(|t| self.text(t).trim().to_string()),
+                is_mutable: false,
+                is_reference: false,
+            });
+        }
+        out
+    }
+
+    fn use_node(&mut self, n: Node<'a>, path: String, alias: Option<String>, is_glob: bool) {
+        self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n)) }));
+    }
+
+    /// `import a.b`, `import a.b as c`, `import a, b`: one `Use` per name.
+    fn import(&mut self, n: Node<'a>) {
+        let mut c = n.walk();
+        for name in n.children_by_field_name("name", &mut c) {
+            match name.kind() {
+                "aliased_import" => {
+                    let path = name.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default();
+                    let alias = name.child_by_field_name("alias").map(|x| self.text(x).to_string());
+                    self.use_node(n, path, alias, false);
+                }
+                _ => self.use_node(n, self.text(name).to_string(), None, false),
+            }
+        }
+    }
+
+    /// `from x import y`, `from x import y as z, w`, `from x import *`,
+    /// `from . import y`: one `Use` per name, its path `x.y`.
+    fn import_from(&mut self, n: Node<'a>) {
+        let module = if n.kind() == "future_import_statement" {
+            "__future__".to_string()
+        } else {
+            n.child_by_field_name("module_name").map(|m| self.text(m).split_whitespace().collect::<String>()).unwrap_or_default()
+        };
+        let dotted = |name: &str| if module.ends_with('.') { format!("{module}{name}") } else { format!("{module}.{name}") };
+        let mut c = n.walk();
+        if n.children(&mut c).any(|k| k.kind() == "wildcard_import") {
+            self.use_node(n, format!("{module}.*"), None, true);
+            return;
+        }
+        let mut k = n.walk();
+        let names: Vec<Node> = n.children_by_field_name("name", &mut k).collect();
+        for name in names {
+            match name.kind() {
+                "aliased_import" => {
+                    let inner = name.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default();
+                    let alias = name.child_by_field_name("alias").map(|x| self.text(x).to_string());
+                    self.use_node(n, dotted(&inner), alias, false);
+                }
+                _ => self.use_node(n, dotted(self.text(name)), None, false),
+            }
+        }
+    }
+
+    /// The names a top-level statement binds: each target of `A = B = …` and
+    /// `NAME: T = …`. Tuple, attribute and subscript targets, augmented
+    /// assignment and a bare `NAME: T` bind nothing here.
+    fn module_binding(&mut self, stmt: Node<'a>) {
+        if stmt.kind() != "expression_statement" {
+            return;
+        }
+        let mut c = stmt.walk();
+        let Some(assign) = stmt.named_children(&mut c).find(|x| x.kind() == "assignment") else { return };
+        let annotation = assign.child_by_field_name("type").map(|t| self.text(t).trim().to_string()).filter(|t| !t.is_empty());
+        let mut targets: Vec<Node> = Vec::new();
+        let mut cur = assign;
+        let value = loop {
+            let Some(left) = cur.child_by_field_name("left") else { return };
+            targets.push(left);
+            match cur.child_by_field_name("right") {
+                Some(r) if r.kind() == "assignment" => cur = r,
+                Some(r) => break Some(r),
+                None => break None,
+            }
+        };
+        // `NAME: T` with no value declares and binds nothing.
+        let Some(value) = value else { return };
+        let text: String = self.text(value).chars().take(200).collect();
+        let single = targets.len() == 1;
+        for t in targets {
+            if t.kind() != "identifier" {
+                continue;
+            }
+            let name = self.text(t).to_string();
+            self.out.push(AstNode::Const(ConstNode {
                 visibility: Visibility::Public,
-                type_annotation: annotation.filter(|t| !t.is_empty()),
-                value: (!value.is_empty()).then(|| value.chars().take(200).collect()),
-                is_variable: !python_is_upper(name),
+                type_annotation: if single { annotation.clone() } else { None },
+                value: (!text.is_empty()).then(|| text.clone()),
+                is_variable: !is_upper(&name),
                 doc_comment: None,
-                location: Some(SourceLocation::new(path, line_num + 1, 0, end_line, line.len())),
-            })
-        })
-        .collect()
+                location: Some(self.loc(stmt)),
+                name,
+            }));
+        }
+    }
+}
+
+/// Where a definition's last statement ends. tree-sitter puts the comments
+/// that follow it inside the block, so the node's end is later than Python's
+/// own `end_lineno`; a block-structured node ends where its last
+/// non-comment child does. Anything else (an expression, a call with its
+/// closing bracket) ends where its node does.
+fn last_statement_end(n: Node) -> tree_sitter::Point {
+    const BLOCKS: &[&str] = &[
+        "function_definition", "class_definition", "decorated_definition", "block", "if_statement", "elif_clause", "else_clause",
+        "for_statement", "while_statement", "try_statement", "except_clause", "except_group_clause", "finally_clause",
+        "with_statement", "match_statement", "case_clause",
+    ];
+    if !BLOCKS.contains(&n.kind()) {
+        return n.end_position();
+    }
+    let mut c = n.walk();
+    let last = n.named_children(&mut c).filter(|x| x.kind() != "comment").last();
+    match last {
+        Some(x) => last_statement_end(x),
+        None => n.end_position(),
+    }
+}
+
+/// `inspect.cleandoc`: the first line stripped, the others dedented by their
+/// common margin, blank lines at both ends removed.
+pub fn clean_doc(raw: &str) -> String {
+    let mut lines: Vec<&str> = raw.lines().collect();
+    let margin = lines
+        .iter()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.drain(..).enumerate() {
+        out.push(if i == 0 { l.trim_start().to_string() } else { l.get(margin.min(l.len())..).unwrap_or("").to_string() });
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    out.iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(src: &str) -> Vec<AstNode> {
+        PythonParser::new().unwrap().parse_file(Path::new("pkg/mod.py"), src).unwrap()
+    }
+
+    fn functions(nodes: &[AstNode]) -> Vec<&FunctionNode> {
+        nodes.iter().filter_map(|n| if let AstNode::Function(f) = n { Some(f) } else { None }).collect()
+    }
+
+    fn lines(loc: &Option<SourceLocation>) -> (usize, Option<usize>) {
+        let l = loc.as_ref().unwrap();
+        (l.start_line, l.end_line)
+    }
 
     /// Module-level assignments, by the rule Python's own `ast` gives: direct
     /// module children only; each target of `A = B = …`; `NAME: T = …` but not a
@@ -552,8 +429,7 @@ LAMBDA = lambda v: v == 1
 def f():
     INNER = 1
 "#;
-        let parser = PythonParser::new().unwrap();
-        let nodes = parser.parse_file(Path::new("pkg/mod.py"), source).unwrap();
+        let nodes = parse(source);
         let found: Vec<(String, bool, usize)> = nodes
             .iter()
             .filter_map(|n| match n {
@@ -573,71 +449,151 @@ def f():
         assert!(nodes.iter().any(|n| matches!(n, AstNode::Function(f) if f.name == "f")), "definitions after strings are still found");
     }
 
+    /// A multi-line value is read whole, and a binding spans its statement.
     #[test]
-    fn non_ascii_text_in_strings_is_scanned_by_byte_safely() {
-        let source = "MSG = \"\u{2713} done\"\nDOC = \"\"\"\n\u{2713}\u{2713}\"\"\"\nNEXT = '\u{e9}'\n";
-        let parser = PythonParser::new().unwrap();
-        let nodes = parser.parse_file(Path::new("m.py"), source).unwrap();
+    fn a_module_binding_spans_its_statement_and_keeps_its_whole_value() {
+        let nodes = parse("LEVELS = (\n    \"a\",\n    \"b\",\n)\n");
+        let AstNode::Const(c) = &nodes[0] else { panic!("{nodes:?}") };
+        assert_eq!(lines(&c.location), (1, Some(4)));
+        assert_eq!(c.value.as_deref(), Some("(\n    \"a\",\n    \"b\",\n)"));
+    }
+
+    #[test]
+    fn non_ascii_text_in_strings_is_read_byte_safely() {
+        let nodes = parse("MSG = \"\u{2713} done\"\nDOC = \"\"\"\n\u{2713}\u{2713}\"\"\"\nNEXT = '\u{e9}'\n");
         let names: Vec<&str> = nodes.iter().filter_map(|n| match n { AstNode::Const(c) => Some(c.name.as_str()), _ => None }).collect();
         assert_eq!(names, vec!["MSG", "DOC", "NEXT"]);
+    }
+
+    #[test]
+    fn prose_that_looks_like_a_class_is_not_one() {
+        let nodes = parse("\"\"\"\nclass with the same cache). Per panel: prompts (canonical)\n\"\"\"\n");
+        assert!(nodes.is_empty(), "{nodes:?}");
+    }
+
+    #[test]
+    fn a_class_and_its_methods_have_real_spans_docstrings_and_decorators() {
+        let src = "@dataclass\nclass MyClass(Base, metaclass=Meta):\n    \"\"\"A sample class.\n\n    More.\n    \"\"\"\n\n    def __init__(self, name: str) -> None:\n        self.name = name\n\n    @property\n    def greet(self) -> str:\n        \"\"\"Say hello.\"\"\"\n        return f\"Hello, {self.name}\"\n\n    async def fetch(self, url: str, *, retries: int = 3, **kw) -> dict:\n        pass\n";
+        let nodes = parse(src);
+        let AstNode::Struct(c) = &nodes[0] else { panic!() };
+        assert_eq!(c.name, "MyClass");
+        assert_eq!(lines(&c.location), (2, Some(17)), "from the `class` line, not the decorator, to its last line");
+        assert_eq!(c.attributes, vec!["@dataclass"]);
+        assert_eq!(c.doc_comment.as_deref(), Some("A sample class.\n\nMore."));
+        let bases: Vec<&str> = c.generics.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(bases, vec!["Base"], "a keyword argument is not a base");
+        let f = functions(&nodes);
+        assert_eq!(f.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["__init__", "greet", "fetch"]);
+        assert_eq!(lines(&f[0].location), (8, Some(9)));
+        assert_eq!(lines(&f[1].location), (12, Some(14)), "the `def` line, not the decorator");
+        assert_eq!(f[1].attributes, vec!["@property"]);
+        assert_eq!(f[1].doc_comment.as_deref(), Some("Say hello."), "its own docstring");
+        assert!(f[2].is_async);
+        assert_eq!(f[0].return_type.as_deref(), Some("None"));
+        let names = |f: &FunctionNode| f.parameters.iter().map(|p| (p.name.clone(), p.type_annotation.clone(), p.is_self)).collect::<Vec<_>>();
+        assert_eq!(names(f[0]), vec![("self".to_string(), None, true), ("name".to_string(), Some("str".to_string()), false)]);
+        assert_eq!(
+            names(f[2]).iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            vec!["self", "url", "retries", "kw"],
+            "a bare `*` is not a parameter and a star is not part of a name"
+        );
+    }
+
+    /// The docstring that follows a `def` belongs to it, and not to the next
+    /// definition (the line reader attached it to the next).
+    #[test]
+    fn a_docstring_belongs_to_the_definition_it_is_in() {
+        let nodes = parse("def a():\n    \"\"\"About a.\"\"\"\n\ndef b():\n    return 1\n");
+        let f = functions(&nodes);
+        assert_eq!(f[0].doc_comment.as_deref(), Some("About a."));
+        assert_eq!(f[1].doc_comment, None);
+    }
+
+    #[test]
+    fn nested_and_conditional_definitions_are_found_wherever_they_are() {
+        let src = "def outer():\n    def inner():\n        return 1\n    return inner\n\nif True:\n    def cond():\n        pass\n    class K:\n        def m(self):\n            pass\ntry:\n    import fast\nexcept ImportError:\n    import slow as fast\n";
+        let nodes = parse(src);
+        let names: Vec<&str> = functions(&nodes).iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["outer", "inner", "cond", "m"]);
+        assert!(nodes.iter().any(|n| matches!(n, AstNode::Struct(s) if s.name == "K")));
+        let uses: Vec<(String, Option<String>)> =
+            nodes.iter().filter_map(|n| if let AstNode::Use(u) = n { Some((u.path.clone(), u.alias.clone())) } else { None }).collect();
+        assert_eq!(uses, vec![("fast".to_string(), None), ("slow".to_string(), Some("fast".to_string()))]);
+    }
+
+    #[test]
+    fn every_name_an_import_binds_is_its_own_use() {
+        let nodes = parse("import os, sys as system\nimport a.b.c\nfrom typing import List, Dict as D\nfrom . import sibling\nfrom .. import up\nfrom .pkg import thing\nfrom collections import *\nfrom m import (\n    p,\n    q,\n)\n");
+        let uses: Vec<(String, Option<String>, bool)> = nodes
+            .iter()
+            .filter_map(|n| if let AstNode::Use(u) = n { Some((u.path.clone(), u.alias.clone(), u.is_glob)) } else { None })
+            .collect();
+        let want = |p: &str, a: Option<&str>, g: bool| (p.to_string(), a.map(str::to_string), g);
+        assert_eq!(
+            uses,
+            vec![
+                want("os", None, false),
+                want("sys", Some("system"), false),
+                want("a.b.c", None, false),
+                want("typing.List", None, false),
+                want("typing.Dict", Some("D"), false),
+                want(".sibling", None, false),
+                want("..up", None, false),
+                want(".pkg.thing", None, false),
+                want("collections.*", None, true),
+                want("m.p", None, false),
+                want("m.q", None, false),
+            ]
+        );
+    }
+
+    /// `from __future__ import annotations` has a node kind of its own.
+    #[test]
+    fn a_future_import_is_an_import() {
+        let nodes = parse("from __future__ import annotations, division\n");
+        let uses: Vec<String> = nodes.iter().filter_map(|n| if let AstNode::Use(u) = n { Some(u.path.clone()) } else { None }).collect();
+        assert_eq!(uses, vec!["__future__.annotations", "__future__.division"]);
+    }
+
+    /// Python's `ast` ends a definition at its last statement; tree-sitter
+    /// counts the comments after it. The span is the statement's.
+    #[test]
+    fn a_definition_ends_at_its_last_statement_not_at_a_trailing_comment() {
+        let src = "class K:\n    def a(self):\n        if x:\n            return 1\n            # inner trailing\n        # trailing\n\n    # between\n    def b(self):\n        pass\n\n    # after b\n\n# at the end\n";
+        let nodes = parse(src);
+        let AstNode::Struct(k) = &nodes[0] else { panic!() };
+        assert_eq!(lines(&k.location), (1, Some(10)), "the class ends at `pass`");
+        let f = functions(&nodes);
+        assert_eq!(lines(&f[0].location), (2, Some(4)), "a ends at `return 1`");
+        assert_eq!(lines(&f[1].location), (9, Some(10)));
+    }
+
+    #[test]
+    fn visibility_follows_the_leading_underscores() {
+        let nodes = parse("def pub(): pass\ndef _internal(): pass\ndef __mangled(): pass\ndef __dunder__(): pass\n");
+        let v: Vec<Visibility> = functions(&nodes).iter().map(|f| f.visibility.clone()).collect();
+        assert_eq!(v, vec![Visibility::Public, Visibility::Crate, Visibility::Private, Visibility::Public]);
+    }
+
+    #[test]
+    fn a_syntax_error_costs_only_the_broken_part() {
+        let nodes = parse("def good():\n    return 1\n\ndef broken(:\n    pass\n\ndef also_good():\n    return 2\n");
+        let names: Vec<&str> = functions(&nodes).iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"good") && names.contains(&"also_good"), "{names:?}");
     }
 
     #[test]
     fn python_is_upper_matches_str_isupper() {
         for (name, upper) in [("TAXONOMY_VERSION", true), ("_PRIVATE", true), ("T1", true), ("__all__", false),
                               ("logger", false), ("Mixed", false), ("_1", false)] {
-            assert_eq!(python_is_upper(name), upper, "{}", name);
+            assert_eq!(is_upper(name), upper, "{}", name);
         }
     }
 
     #[test]
-    fn prose_line_starting_with_class_does_not_panic() {
-        // A docstring line beginning with "class " whose ")" precedes its "(".
-        let parser = PythonParser::new().unwrap();
-        let source = "\"\"\"\nclass with the same cache). Per panel: prompts (canonical)\n\"\"\"\n";
-        assert!(parser.parse_file(Path::new("test.py"), source).is_ok());
-    }
-
-    #[test]
-    fn parse_python_class() {
-        let parser = PythonParser::new().unwrap();
-        let source = r#"
-class MyClass(BaseClass):
-    """A sample class."""
-
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def greet(self) -> str:
-        return f"Hello, {self.name}"
-
-    async def fetch_data(self, url: str) -> dict:
-        pass
-"#;
-
-        let nodes = parser.parse_file(Path::new("test.py"), source).unwrap();
-
-        let class_node = nodes.iter().find(|n| matches!(n, AstNode::Struct(_)));
-        assert!(class_node.is_some());
-
-        let fn_nodes: Vec<_> = nodes.iter().filter(|n| matches!(n, AstNode::Function(_))).collect();
-        assert_eq!(fn_nodes.len(), 3);
-    }
-
-    #[test]
-    fn parse_python_imports() {
-        let parser = PythonParser::new().unwrap();
-        let source = r#"
-import os
-import json as j
-from typing import List, Dict
-from pathlib import Path
-from collections import *
-"#;
-
-        let nodes = parser.parse_file(Path::new("test.py"), source).unwrap();
-
-        let imports: Vec<_> = nodes.iter().filter(|n| matches!(n, AstNode::Use(_))).collect();
-        assert_eq!(imports.len(), 5);
+    fn clean_doc_dedents_like_inspect_cleandoc() {
+        assert_eq!(clean_doc("  First.\n\n    Indented.\n      More.\n    "), "First.\n\nIndented.\n  More.");
+        assert_eq!(clean_doc("One line"), "One line");
+        assert_eq!(clean_doc("\n\n  x\n  "), "x");
     }
 }

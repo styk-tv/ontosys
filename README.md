@@ -119,22 +119,29 @@ ontosys stats
 | C | `.c`, `.h` | tree-sitter syntax tree: functions (signature, header comment, calls, identifiers, diagnostic messages, body hash), prototypes, structs/fields, enums, typedefs, macros, globals, includes |
 | Go | `.go` | tree-sitter syntax tree: package clause, imports, functions, methods grouped by receiver type, structs with fields (embedded fields, tags), interfaces (embedded interfaces), defined types and aliases, constants and variables, generics — each with its real span |
 | Rust | `.rs` | Declarations (line-based) |
-| Python | `.py` | Declarations (line-based), including module-level assignments: `UPPER_CASE` names as constants, others as variables |
+| Python | `.py` | tree-sitter syntax tree: classes, functions and methods (decorators, parameters, return type, docstring), every name an import binds, module-level assignments: `UPPER_CASE` names as constants, others as variables |
 | TypeScript | `.ts`, `.tsx` | Declarations (line-based) |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Declarations (line-based) |
 | Markdown | `.md` | Docs layer: ATX-heading outline + verbatim content into `docs.json` |
 
-C and Go are parsed into real syntax trees (tree-sitter-c, tree-sitter-go).
-The other languages use line-based heuristic extraction of declarations
-(functions, structs/classes, traits, enums, constants, imports, …) — not a
-full syntax tree. Every declaration carries its location: `filePath` relative
-to the repository and start line. The end line is written only where the
-parser knows it (C, Go, and multi-line Python module assignments); a
-line-based parser never guesses a one-line span. Python lines inside strings, brackets or
-backslash continuations are never read as declarations; module-level
-assignments follow the rule of Python's own `ast` (each target of `A = B = …`
-and `NAME: T = …`; not tuple, attribute or augmented targets, nor anything
-nested in a block).
+C, Go and Python are parsed into real syntax trees (tree-sitter-c,
+tree-sitter-go, tree-sitter-python). The other languages use line-based
+heuristic extraction of declarations (functions, structs/classes, traits,
+enums, constants, imports, …) — not a full syntax tree. Every declaration
+carries its location: `filePath` relative to the repository and start line.
+The end line is written only where the parser knows it (C, Go, Python); a
+line-based parser never guesses a one-line span.
+
+Python follows Python's own `ast`. A class or function spans from its `def` or
+`class` line (not its decorators) to its last statement (not the comments
+after it); a `def` is a function wherever it is (a method, a nested or a
+conditional function); a docstring belongs to the definition it is in; each
+name an import binds is one import (`import a, b`, `from m import (p, q)`,
+`from __future__ import annotations`); module-level assignments are each
+target of `A = B = …` and `NAME: T = …`, not tuple, attribute or augmented
+targets, nor anything nested in a block. Measured against `ast` on three
+repositories (2,500 to 17,000 entities each) every definition, span, import and
+binding matches.
 
 ### Go
 

@@ -37,6 +37,19 @@
   ontosys owns print with prefixes (`co:`, `code:`, `oc:`): a C report shows
   `code changed` for `oc:definitionSha256` and `oc:statementCount` for the
   full IRI it used to print. Nothing else in a C report moves.
+- **Python is read with tree-sitter** (it was line-based). Classes, functions
+  and methods now have real end lines (to the last statement, as `ast` says)
+  and the docstring they contain (the line reader gave a docstring to the
+  *next* definition); parameters, return types and multi-line decorators are
+  whole; every name an import binds is its own import (`import a, b`,
+  `from m import (p, q)`, `from __future__ import …`); a keyword argument of a
+  class (`metaclass=M`) is no longer a base. Names, kinds and IRIs of
+  definitions and module-level bindings are unchanged: on four repositories
+  (21,000 functions in one) no function, class, constant or variable is lost,
+  and the entities lost are imports and parameters the line reader got
+  wrong (`import x  # comment`, `t.Any]`, `*`). Measured against Python's own
+  `ast`: every definition, span, import and binding matches on three
+  repositories.
 - **`ontosys claims`**: the claims doc comments make (complexity, recursion,
   deprecation; for Go, `returns an error` and `panics`), each checked against
   the graph: confirmed, contradicted (only when the facts prove the opposite),
