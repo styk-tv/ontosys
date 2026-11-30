@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.13 — unreleased
+## 0.13 — Go types on one line
 
 - **Go types written over several lines are stated on one line, as Go writes
   them.** An interface or struct type, wherever it is written (an interface's
