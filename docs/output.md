@@ -83,6 +83,11 @@ initializer too. Every named type keeps its doc comment as written, marker
 lines included. Each import is one node per imported name, with the name it
 takes from its module (`oc:importedName`).
 
+A Go type written over several lines is stated on one line, as Go would write
+it there: `interface{runtime.Object; Get(key string) *Thing}`,
+``struct{Host string `json:"host"`; Port int}``, `Set(a int, b string) error`.
+Members are separated by `; `, parameters by `, `, and comments are left out.
+
 Every member with a declared type also states its wrappers and the name inside
 them. The closed list of wrappers is optional, pointer, list and map; `code.ttl`
 says what each language's forms give. For Go:

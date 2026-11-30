@@ -649,3 +649,27 @@ fn a_go_interface_states_its_declared_type() {
     let t = one(&go, "/v1/reader.go/trait/Reader", &format!("{CODE}aliasedType"));
     assert_eq!(t.split_whitespace().collect::<String>(), "interface{Read(p[]byte)(nint,errerror)}");
 }
+
+#[test]
+fn a_go_interface_type_is_written_in_one_line_form_without_comments() {
+    let src = "package v1\n\n// Pkg is a package.\ntype Pkg interface { //nolint:interfacebloat // a note\n\truntime.Object\n\t// GetDeps gets the dependencies.\n\t// goverter:ignore X\n\tGetDeps() []Dependency\n\tSet(\n\t\ta int, // first\n\t\tb ...string,\n\t) error\n\n\tEmpty()\n\tGet(key string) /* nil when absent */ *Thing\n}\n\ntype Any interface{}\n";
+    let go = build("go", &[("v1/pkg.go", src)]);
+    assert_eq!(
+        one(&go, "/v1/pkg.go/trait/Pkg", &format!("{CODE}aliasedType")),
+        "interface{runtime.Object; GetDeps() []Dependency; Set(a int, b ...string) error; Empty(); Get(key string) *Thing}"
+    );
+    assert_eq!(one(&go, "/v1/pkg.go/trait/Any", &format!("{CODE}aliasedType")), "interface{}");
+}
+
+#[test]
+fn a_go_struct_type_written_in_place_is_in_one_line_form() {
+    let src = "package v1\n\ntype R struct {\n\tSpec struct {\n\t\tControllerClass string `json:\"controller\"`\n\t\t// B and C are counts.\n\t\tB, C int\n\t} `json:\"spec\"`\n\tDone chan struct{}\n}\n\ntype Handlers = map[string]interface {\n\tServe()\n\tClose()\n}\n";
+    let go = build("go", &[("v1/r.go", src)]);
+    let ty = |field: &str| one(&go, &format!("/v1/r.go/struct/R/field/{field}"), &format!("{CODE}typeAnnotation"));
+    assert_eq!(ty("Spec"), "struct{ControllerClass string `json:\"controller\"`; B, C int}");
+    assert_eq!(ty("Done"), "chan struct{}");
+    assert_eq!(
+        one(&go, "/v1/r.go/type/Handlers", &format!("{CODE}aliasedType")),
+        "map[string]interface{Serve(); Close()}"
+    );
+}

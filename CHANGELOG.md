@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.13 — unreleased
+
+- **Go types written over several lines are stated on one line, as Go writes
+  them.** An interface or struct type, wherever it is written (an interface's
+  `code:aliasedType`, a field's or parameter's `code:typeAnnotation`, an
+  alias), is its keyword and its members separated by `; `:
+  `interface{runtime.Object; GetDependencies() []Dependency}`. A parameter
+  list is its declarations separated by `, `. Comments inside the type are
+  left out; an interface method's doc is already that method's. Before, the
+  members were joined by spaces, so where one ended and the next began was
+  lost. On six Go repositories only these values change, and the text of 34
+  API interfaces matches an independent extractor's exactly.
+
 ## 0.12 — every language's record types, and their links
 
 - **Python class attributes are members.** A class body's `name: T = value`,

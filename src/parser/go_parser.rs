@@ -148,6 +148,56 @@ impl<'a> GoFile<'a> {
         n.utf8_text(self.src).unwrap_or("")
     }
 
+    /// A type as Go writes it on one line, wherever it is written: an interface
+    /// or struct type is its keyword, `{`, its members separated by `; `, and
+    /// `}`; a parameter list is `(`, its declarations separated by `, `, and
+    /// `)`. Comments are left out; every other run of whitespace is one space.
+    fn type_text(&self, n: Node) -> String {
+        let mut out = String::new();
+        self.render(n, &mut out);
+        compact(&out)
+    }
+
+    fn render(&self, n: Node, out: &mut String) {
+        let items = |list: Option<Node>| -> Vec<String> {
+            let Some(list) = list else { return Vec::new() };
+            let mut c = list.walk();
+            let kids: Vec<Node> = list
+                .named_children(&mut c)
+                .filter(|k| k.kind() != "comment")
+                .collect();
+            kids.into_iter().map(|k| self.type_text(k)).collect()
+        };
+        match n.kind() {
+            "comment" => out.push(' '),
+            "interface_type" => {
+                out.push_str(&format!("interface{{{}}}", items(Some(n)).join("; ")));
+            }
+            "struct_type" => {
+                let mut c = n.walk();
+                let list = n
+                    .children(&mut c)
+                    .find(|k| k.kind() == "field_declaration_list");
+                out.push_str(&format!("struct{{{}}}", items(list).join("; ")));
+            }
+            "parameter_list" => out.push_str(&format!("({})", items(Some(n)).join(", "))),
+            _ if n.child_count() == 0 => out.push_str(self.text(n)),
+            _ => {
+                // The text between children is whitespace; keep it, so tokens
+                // stay apart as written.
+                let gap = |a: usize, b: usize| std::str::from_utf8(&self.src[a..b]).unwrap_or(" ");
+                let mut pos = n.start_byte();
+                let mut c = n.walk();
+                for child in n.children(&mut c) {
+                    out.push_str(gap(pos, child.start_byte()));
+                    self.render(child, out);
+                    pos = child.end_byte();
+                }
+                out.push_str(gap(pos, n.end_byte()));
+            }
+        }
+    }
+
     fn loc(&self, n: Node) -> Option<SourceLocation> {
         let (s, e) = (n.start_position(), n.end_position());
         Some(SourceLocation::new(
@@ -432,7 +482,7 @@ impl<'a> GoFile<'a> {
             parameters,
             return_type: n
                 .child_by_field_name("result")
-                .map(|r| compact(self.text(r))),
+                .map(|r| self.type_text(r)),
             is_async: false,
             is_const: false,
             is_unsafe: false,
@@ -459,9 +509,9 @@ impl<'a> GoFile<'a> {
                 continue;
             };
             let type_text = if variadic {
-                format!("...{}", compact(self.text(ty)))
+                format!("...{}", self.type_text(ty))
             } else {
-                compact(self.text(ty))
+                self.type_text(ty)
             };
             let is_reference = !variadic && ty.kind() == "pointer_type";
             let mut c = decl.walk();
@@ -492,7 +542,7 @@ impl<'a> GoFile<'a> {
         {
             let bound = decl
                 .child_by_field_name("type")
-                .map(|t| compact(self.text(t)));
+                .map(|t| self.type_text(t));
             let mut c = decl.walk();
             for name in decl.children_by_field_name("name", &mut c) {
                 out.push(GenericParam {
@@ -575,7 +625,7 @@ impl<'a> GoFile<'a> {
                 let mut c = args.walk();
                 for arg in args.named_children(&mut c) {
                     generics.push(GenericParam {
-                        name: compact(self.text(arg)),
+                        name: self.type_text(arg),
                         kind: GenericKind::Type,
                         bounds: Vec::new(),
                         default: None,
@@ -585,7 +635,7 @@ impl<'a> GoFile<'a> {
             return (base, generics);
         }
         (
-            compact(self.text(ty)).trim_start_matches('*').to_string(),
+            self.type_text(ty).trim_start_matches('*').to_string(),
             Vec::new(),
         )
     }
@@ -635,7 +685,7 @@ impl<'a> GoFile<'a> {
                 "interface_type" if !is_alias_form => {
                     let (supertraits, items) = self.interface(ty);
                     self.push(AstNode::Trait(TraitNode {
-                        declared_type: Some(compact(self.text(ty))),
+                        declared_type: Some(self.type_text(ty)),
                         visibility: exported(&name),
                         generics,
                         supertraits,
@@ -651,7 +701,7 @@ impl<'a> GoFile<'a> {
                 _ => self.push(AstNode::TypeAlias(TypeAliasNode {
                     visibility: exported(&name),
                     generics,
-                    aliased_type: compact(self.text(ty)),
+                    aliased_type: self.type_text(ty),
                     doc_comment,
                     location,
                     name, fields: vec![] })),
@@ -676,7 +726,7 @@ impl<'a> GoFile<'a> {
             let Some(ty) = decl.child_by_field_name("type") else {
                 continue;
             };
-            let type_text = compact(self.text(ty));
+            let type_text = self.type_text(ty);
             let attributes: Vec<String> = decl
                 .child_by_field_name("tag")
                 .map(|t| unquote(self.text(t)).to_string())
@@ -747,7 +797,7 @@ impl<'a> GoFile<'a> {
                             .unwrap_or_default(),
                         return_type: elem
                             .child_by_field_name("result")
-                            .map(|r| compact(self.text(r))),
+                            .map(|r| self.type_text(r)),
                         is_async: false,
                         is_const: false,
                         is_unsafe: false,
@@ -806,7 +856,7 @@ impl<'a> GoFile<'a> {
             let location = self.with_comments(self.loc(span_node), doc_node, grouped.then_some(decl));
             let type_annotation = spec
                 .child_by_field_name("type")
-                .map(|t| compact(self.text(t)));
+                .map(|t| self.type_text(t));
             let mut nc = spec.walk();
             let names: Vec<Node> = spec
                 .children_by_field_name("name", &mut nc)
