@@ -82,6 +82,13 @@ pub struct PyResolver<'a> {
     by_idx: HashMap<usize, &'a PyFn>,
     /// Methods by name: model indices.
     methods_by_name: HashMap<&'a str, Vec<usize>>,
+    /// Every file under each tail of its path that starts the path or follows a
+    /// `/` (`a/b/c.py` under `a/b/c.py`, `b/c.py` and `c.py`), in path order:
+    /// the files a module path may name, in one lookup.
+    by_tail: HashMap<&'a str, Vec<&'a str>>,
+    /// Every run of whole directory names in a file's path (`a/b/c.py` gives
+    /// `a`, `a/b` and `b`): whether a dotted path is a directory, in one lookup.
+    dir_runs: std::collections::HashSet<&'a str>,
     /// How deep the type of a value is being worked out (a loop of bindings
     /// that refer to each other must end).
     depth: std::cell::Cell<usize>,
@@ -161,7 +168,29 @@ impl<'a> PyResolver<'a> {
         for f in fns {
             map.entry(f.file.as_str()).or_insert(&f.info.scope);
         }
-        let mut r = PyResolver { files: map, fns, defs: HashMap::new(), by_idx: HashMap::new(), methods_by_name: HashMap::new(), depth: std::cell::Cell::new(0), memo: Default::default(), working: Default::default() };
+        let mut by_tail: HashMap<&'a str, Vec<&'a str>> = HashMap::new();
+        let mut dir_runs = std::collections::HashSet::new();
+        for &f in map.keys() {
+            let slashes: Vec<usize> = f.match_indices('/').map(|(i, _)| i).collect();
+            for p in std::iter::once(0).chain(slashes.iter().map(|i| i + 1)) {
+                by_tail.entry(&f[p..]).or_default().push(f);
+                for &q in slashes.iter().filter(|&&q| q >= p) {
+                    dir_runs.insert(&f[p..q]);
+                }
+            }
+        }
+        let mut r = PyResolver {
+            files: map,
+            fns,
+            defs: HashMap::new(),
+            by_idx: HashMap::new(),
+            methods_by_name: HashMap::new(),
+            by_tail,
+            dir_runs,
+            depth: std::cell::Cell::new(0),
+            memo: Default::default(),
+            working: Default::default(),
+        };
         for f in fns {
             r.defs.entry((f.file.as_str(), f.info.qual.as_str())).or_default().push(f.idx);
             r.by_idx.insert(f.idx, f);
@@ -201,12 +230,11 @@ impl<'a> PyResolver<'a> {
             let prefix = f[..f.len() - tail.len()].trim_end_matches('/');
             prefix.is_empty() || !self.files.contains_key(format!("{prefix}/__init__.py").as_str())
         };
-        let hits: Vec<&str> = self
-            .files
-            .keys()
-            .copied()
-            .filter(|f| (*f == a || f.ends_with(&format!("/{a}")) || *f == b || f.ends_with(&format!("/{b}"))) && under_a_root(f))
-            .collect();
+        // The files that are `a` or `b`, or end in `/a` or `/b`, in path order.
+        let tail = |t: &str| self.by_tail.get(t).map(Vec::as_slice).unwrap_or(&[]);
+        let mut hits: Vec<&str> = tail(&a).iter().chain(tail(&b)).copied().filter(|f| under_a_root(f)).collect();
+        hits.sort_unstable();
+        hits.dedup();
         // The nearest root: the fewest path elements before the module.
         if let Some(min) = hits.iter().map(|f| f.len()).min() {
             found.extend(hits.into_iter().filter(|f| f.len() == min).map(str::to_string));
@@ -217,8 +245,8 @@ impl<'a> PyResolver<'a> {
     /// Whether a dotted path is a directory of the repository that is no package
     /// (the part of `opentelemetry.*` that is shared by many distributions).
     fn is_namespace(&self, dotted_path: &str) -> bool {
-        let seg = dotted_path.replace('.', "/");
-        self.files.keys().any(|f| f.starts_with(&format!("{seg}/")) || f.contains(&format!("/{seg}/")))
+        // A path that begins `seg/` or holds `/seg/`.
+        self.dir_runs.contains(dotted_path.replace('.', "/").as_str())
     }
 
     /// What `name` is inside a namespace package: a module, or a deeper namespace.
@@ -1223,6 +1251,99 @@ mod tests {
             ("pkg/compat.py", "if WIN:\n    from .win import stream\nelse:\n    def stream():\n        pass\n\ndef run():\n    stream()\n"),
         ]);
         assert_eq!(calls(&m, "pkg/compat.py#run"), vec!["one of [pkg/compat.py#stream, pkg/win.py#stream]"]);
+    }
+
+    /// The rule `find_module` keeps for an absolute module, written as a scan of
+    /// every file: the reference the resolver's lookups are checked against.
+    fn find_module_by_scan(files: &[&str], module: &str) -> Vec<String> {
+        let seg = module.replace('.', "/");
+        if seg.is_empty() {
+            return Vec::new();
+        }
+        let (a, b) = (format!("{seg}.py"), format!("{seg}/__init__.py"));
+        let under_a_root = |f: &str| -> bool {
+            let tail = if f.ends_with(&a) { &a } else { &b };
+            let prefix = f[..f.len() - tail.len()].trim_end_matches('/');
+            prefix.is_empty() || !files.contains(&format!("{prefix}/__init__.py").as_str())
+        };
+        let mut sorted: Vec<&str> = files.to_vec();
+        sorted.sort();
+        let hits: Vec<&str> = sorted
+            .into_iter()
+            .filter(|f| (*f == a || f.ends_with(&format!("/{a}")) || *f == b || f.ends_with(&format!("/{b}"))) && under_a_root(f))
+            .collect();
+        let min = hits.iter().map(|f| f.len()).min();
+        hits.into_iter().filter(|f| Some(f.len()) == min).map(str::to_string).collect()
+    }
+
+    /// The rule `is_namespace` keeps, written as a scan of every file.
+    fn is_namespace_by_scan(files: &[&str], dotted: &str) -> bool {
+        let seg = dotted.replace('.', "/");
+        files.iter().any(|f| f.starts_with(&format!("{seg}/")) || f.contains(&format!("/{seg}/")))
+    }
+
+    /// Finding a module and telling a namespace directory are lookups, not scans
+    /// of every file, and they answer exactly as the scans do: every root, the
+    /// nearest root, a package that is not a root, `x.py` beside `x/__init__.py`,
+    /// a module named `__init__`, namespace directories at any depth.
+    #[test]
+    fn module_and_namespace_lookups_answer_as_a_scan_of_every_file_does() {
+        let files = [
+            "a.py",
+            "__init__.py",
+            "__init__/__init__.py",
+            "x/__init__/__init__.py",
+            "util.py",
+            "pkg/__init__.py",
+            "pkg/util.py",
+            "pkg/util/__init__.py",
+            "pkg/sub/__init__.py",
+            "pkg/sub/deep.py",
+            "src/pkg/__init__.py",
+            "src/pkg/util.py",
+            "src/other/util.py",
+            "src/flask/__init__.py",
+            "src/flask/json/__init__.py",
+            "lib/json/__init__.py",
+            "dist-a/src/ns/a/mod.py",
+            "dist-b/src/ns/b/user.py",
+            "deep/a/b/__init__.py",
+            "deep/a/b/c/d.py",
+            "a/b.py",
+            "c/a/b.py",
+            // `m` is a package under one root and a module under another, at
+            // paths of one length: both are found, in path order.
+            "a/m/__init__.py",
+            "zzzzzzzzzz/m.py",
+            "tests/t.py",
+        ];
+        let scopes = PyFiles(files.iter().map(|f| (f.to_string(), Arc::new(PyScope::default()))).collect());
+        let r = PyResolver::new(&[], &scopes);
+        // Every dotted tail of every path, as a module and as a namespace, and
+        // names no file has.
+        let mut names: Set<String> = ["", "nope", "pkg.nope", "__init__", "a.b.c.d", "ns.c", "src", "json"].iter().map(|s| s.to_string()).collect();
+        for f in files {
+            let stem = f.strip_suffix("/__init__.py").or_else(|| f.strip_suffix(".py")).unwrap_or(f);
+            let parts: Vec<&str> = stem.split('/').collect();
+            for i in 0..parts.len() {
+                for j in i + 1..=parts.len() {
+                    names.insert(parts[i..j].join("."));
+                }
+            }
+        }
+        let mut found_some = 0;
+        let mut namespaces = 0;
+        for n in &names {
+            let want = find_module_by_scan(&files, n);
+            found_some += usize::from(!want.is_empty());
+            assert_eq!(r.find_module("", n), want, "find_module({n:?})");
+            let ns = is_namespace_by_scan(&files, n);
+            namespaces += usize::from(ns);
+            assert_eq!(r.is_namespace(n), ns, "is_namespace({n:?})");
+        }
+        // The fixture reaches both answers of both lookups.
+        assert!(found_some > 10 && found_some < names.len(), "{found_some} of {}", names.len());
+        assert!(namespaces > 10 && namespaces < names.len(), "{namespaces} of {}", names.len());
     }
 
     /// `opentelemetry` is a directory shared by many distributions, with no
