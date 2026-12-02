@@ -236,6 +236,7 @@ pub fn model_add_scanned_all(
     js_files: &super::js_calls::JsFiles,
     rs_files: &super::rs_calls::RsFiles,
 ) {
+    crate::journal::begin("resolve calls");
     let unattached: std::collections::HashSet<(u8, &str)> = unattached
         .iter()
         .map(|(g, n)| (family(*g), n.as_str()))
@@ -329,15 +330,38 @@ pub fn model_add_scanned_all(
             .or_default()
             .push(i);
     }
+    // What is about to be resolved, per language: the journal's first answer to
+    // "why is this slow".
+    let calls_of = |f: &FnRec| f.defs.iter().map(|d| d.tier_a.calls.len()).sum::<usize>();
+    let mut per_language: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
+    for f in &m.fns[first..] {
+        let e = per_language.entry(f.grammar.name()).or_default();
+        e.0 += 1;
+        e.1 += calls_of(f);
+    }
+    let (all_fns, all_calls) = per_language.values().fold((0, 0), |(a, b), (f, c)| (a + f, b + c));
+    crate::journal::line(&format!(
+        "resolve calls: {}, {} ({})",
+        crate::journal::count(all_fns, "function"),
+        crate::journal::count(all_calls, "call"),
+        per_language
+            .iter()
+            .map(|(l, (f, c))| format!("{l} {} {}", crate::journal::count(*f, "function"), crate::journal::count(*c, "call")))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+    let mut progress = crate::journal::Progress::new(all_fns);
     let resolved: Vec<Vec<Vec<Target>>> = m.fns[first..]
         .iter()
         .enumerate()
         .map(|(k, f)| {
+            progress.start(&f.file, &f.name, f.grammar.name(), calls_of(f));
+            let started = std::time::Instant::now();
             let go_caller = go_by_idx.get(&(first + k)).copied();
             let py_caller = py_by_idx.get(&(first + k)).copied();
             let js_caller = js_by_idx.get(&(first + k)).copied();
             let rs_caller = rs_by_idx.get(&(first + k)).copied();
-            f.defs
+            let targets: Vec<Vec<Target>> = f.defs
                 .iter()
                 .map(|d| {
                     d.tier_a
@@ -408,14 +432,18 @@ pub fn model_add_scanned_all(
                         })
                         .collect()
                 })
-                .collect()
+                .collect();
+            progress.step(&f.file, &f.name, f.grammar.name(), calls_of(f), started.elapsed());
+            targets
         })
         .collect();
+    progress.finish();
     for (f, defs) in m.fns[first..].iter_mut().zip(resolved) {
         for (d, targets) in f.defs.iter_mut().zip(defs) {
             d.targets = targets;
         }
     }
+    crate::journal::end("resolve calls");
 }
 
 #[cfg(test)]

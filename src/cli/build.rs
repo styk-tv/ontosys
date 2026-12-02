@@ -39,6 +39,11 @@ pub async fn run(
         error("Not initialized. Run 'ontosys init' first.");
         return Err(anyhow::anyhow!("Not initialized"));
     }
+    // What the build is doing, line by line as it does it (cache/, never data/).
+    if let Err(e) = crate::journal::open(&ontosys_path.join("cache").join("build.log")) {
+        warn(&format!("No build journal: {e}"));
+    }
+    crate::journal::line(&format!("ontosys {} build of {}", env!("CARGO_PKG_VERSION"), git_root.display()));
 
     // Load config
     let config: init::Config = serde_json::from_str(
@@ -77,6 +82,7 @@ pub async fn run(
     }
 
     println!("  Found {} files to process\n", style(files.len()).cyan());
+    crate::journal::line(&format!("found {} files to parse", files.len()));
 
     // C goes through tree-sitter; the other languages through their own parsers.
     let (c_paths, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
@@ -86,6 +92,7 @@ pub async fn run(
     // §7's cost budget: each phase is timed into build-meta. C's Tier A
     // runs inside its parse (the engine walks each body as it is extracted).
     let parse_started = std::time::Instant::now();
+    crate::journal::begin("parse");
     // Setup progress tracking
     let multi_progress = MultiProgress::new();
     let overall_pb = multi_progress.add(ProgressBar::new((files.len() + c_paths.len()) as u64));
@@ -291,7 +298,9 @@ pub async fn run(
     let mut triples = builder.build_from_ast(&all_ast_nodes)?;
 
     let parse_ms = parse_started.elapsed().as_millis() as u64;
+    crate::journal::end("parse");
     let tier_a_started = std::time::Instant::now();
+    crate::journal::begin("tier a");
     // Tier A for the line-parsed languages: a tree-sitter scan of each file,
     // attached to its declarations by the line of each function's name.
     let scanned: Vec<(String, complexity::scan::ScanOut, complexity::Grammar)> = files
@@ -345,6 +354,7 @@ pub async fn run(
         complexity::rdf::tier_a_triples(iri, &facts.tier_a, facts.definition_sha256.as_deref(), &mut triples);
     }
     let tier_a_ms = tier_a_started.elapsed().as_millis() as u64;
+    crate::journal::end("tier a");
 
     let c_index = (!c_files.is_empty()).then(|| lang_c::rdf::index(project_id, &c_files));
     if let Some(ix) = &c_index {
@@ -360,12 +370,16 @@ pub async fn run(
     let tier_b_started = std::time::Instant::now();
     let mut model = match &c_index {
         Some(ix) => {
+            crate::journal::begin("c model");
             complexity::rdf::macro_links(project_id, &c_files, ix, &mut complexity_triples);
-            complexity::model::model_from_c(project_id, &c_files, ix)
+            let m = complexity::model::model_from_c(project_id, &c_files, ix);
+            crate::journal::end("c model");
+            m
         }
         None => complexity::model::Model::default(),
     };
     complexity::model::model_add_scanned_all(&mut model, attached, &unattached_names, &go_modules, &py_files, &js_files, &rs_files);
+    crate::journal::begin("links and members");
     complexity::go_calls::call_triples(project_id, &model, &mut triples);
     // Go: what each struct field's type names, and each file's go.mod
     crate::graph::go_members::member_triples(project_id, &go_modules, &mut triples);
@@ -375,7 +389,11 @@ pub async fn run(
     crate::graph::js_members::member_triples(&js_files, &mut triples);
     // Rust: what each struct field's type names
     crate::graph::rs_members::member_triples(&rs_files, &mut triples);
+    crate::journal::end("links and members");
+    crate::journal::begin("sort graph");
     triples.canonicalize();
+    crate::journal::end("sort graph");
+    crate::journal::line(&format!("graph: {} triples", triples.len()));
 
     build_pb.finish_with_message("Graph built");
     println!();
@@ -392,6 +410,7 @@ pub async fn run(
 
     // Save outputs
     info("Saving outputs...");
+    crate::journal::begin("write graph");
     let data_path = ontosys_path.join("data");
 
     if config.redact_emails {
@@ -418,6 +437,8 @@ pub async fn run(
         fs::metadata(&nt_path)?.len()
     );
     let graph_sha256 = sha256_hex(nt_text.as_bytes());
+    crate::journal::end("write graph");
+    crate::journal::begin("complexity");
 
     // complexity.nt: facts that change when *other* code changes (links,
     // call graph, estimates), kept apart so graph.nt's sha stays about the code.
@@ -494,6 +515,7 @@ pub async fn run(
     let complexity_nt = data_path.join("complexity.nt");
     let complexity_sha256 = complexity::output::write_complexity(&complexity_nt, complexity_triples)?;
     println!("  {} complexity.nt ({} bytes)", style("→").dim(), fs::metadata(&complexity_nt)?.len());
+    crate::journal::end("complexity");
 
     // `sha256sum -c .ontosys/data/inputs.sha256` from the repository root names
     // every input that changed since this build.
@@ -527,6 +549,7 @@ pub async fn run(
 
     if extract_docs {
         info("Extracting documentation metadata...");
+        crate::journal::begin("docs");
 
         let mut docs_builder = DocsBuilder::new();
 
@@ -587,11 +610,15 @@ pub async fn run(
             Some(docs_metadata.summary.total_regular_comments),
             Some(docs_metadata.summary.total_todos + docs_metadata.summary.total_fixmes),
         );
+        crate::journal::end("docs");
     }
 
     // Save build metadata
     let (ontosys_commit, ontosys_dirty) = tool_commit();
+    let (phases_ms, slowest_functions) = crate::journal::summary();
     let metadata = BuildMetadata {
+        phases_ms,
+        slowest_functions,
         ontosys_version: env!("CARGO_PKG_VERSION"),
         ontosys_commit,
         ontosys_dirty,
@@ -679,6 +706,7 @@ pub async fn run(
     }
 
     println!();
+    crate::journal::line("build complete");
     success("Build complete!");
     println!();
     println!("  Run {} to visualize the graph", style("ontosys serve").green());
@@ -819,6 +847,12 @@ const MAX_VIZ_TRIPLES: usize = 250_000;
 
 #[derive(serde::Serialize)]
 struct BuildMetadata {
+    /// Each phase of this build and how long it took, in the order they ended
+    /// (the same lines as `.ontosys/cache/build.log`).
+    phases_ms: Vec<crate::journal::PhaseMs>,
+    /// The functions whose calls took longest to resolve, slowest first: where
+    /// to look when a build is slow.
+    slowest_functions: Vec<crate::journal::SlowFn>,
     ontosys_version: &'static str,
     /// The ontosys commit this binary was built from ("unknown" outside git).
     ontosys_commit: &'static str,

@@ -22,6 +22,7 @@ mod capabilities;
 mod complexity;
 mod graph;
 mod grounding;
+mod journal;
 mod lang_c;
 mod log;
 mod ontology;

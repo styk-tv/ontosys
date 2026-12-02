@@ -54,6 +54,7 @@ pub mod capabilities;
 pub mod complexity;
 pub mod graph;
 pub mod grounding;
+pub mod journal;
 pub mod lang_c;
 pub mod log;
 pub mod ontology;
