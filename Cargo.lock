@@ -904,6 +904,7 @@ dependencies = [
  "frunk",
  "ignore",
  "indicatif",
+ "libc",
  "open",
  "oxigraph",
  "pretty_assertions",

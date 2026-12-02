@@ -85,6 +85,10 @@ fn a_build_writes_its_journal_as_it_goes_and_keeps_phase_times() {
         assert!(phases.contains(&p), "{p} not in {phases:?}");
     }
     assert!(meta["phases_ms"].as_array().unwrap().iter().all(|p| p["ms"].is_u64()));
+    // Each phase carries the peak memory of the build so far, and it never falls.
+    let peaks: Vec<u64> = meta["phases_ms"].as_array().unwrap().iter().map(|p| p["peak_mb"].as_u64().expect("peak_mb")).collect();
+    assert!(peaks.iter().all(|&m| m > 0) && peaks.windows(2).all(|w| w[0] <= w[1]), "{peaks:?}");
+    assert!(lines.iter().filter(|l| l.contains(" end ")).all(|l| l.contains(" MB peak)")), "{log}");
     let slow = meta["slowest_functions"].as_array().expect("slowest_functions");
     assert_eq!(slow.len(), 4, "every function, when there are fewer than the cap: {slow:?}");
     for s in slow {

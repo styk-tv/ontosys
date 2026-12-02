@@ -43,6 +43,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = "0.4"
 rayon = "1.10"
+# the build journal's peak memory (getrusage)
+libc = "0.2"
 
 # Type-level programming utilities
 frunk = "0.4"

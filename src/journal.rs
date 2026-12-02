@@ -25,11 +25,28 @@ pub const SLOW: Duration = Duration::from_secs(1);
 /// How often a long phase reports how far it got.
 pub const EVERY: Duration = Duration::from_secs(10);
 
-/// One phase of a build and how long it took.
+/// One phase of a build, how long it took, and the build's peak memory when it
+/// ended.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PhaseMs {
     pub phase: String,
     pub ms: u64,
+    pub peak_mb: u64,
+}
+
+/// The most memory this process has held so far (resident set), in MiB; 0 where
+/// the system does not say.
+pub fn peak_mb() -> u64 {
+    #[cfg(unix)]
+    {
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) } == 0 {
+            let max = u.ru_maxrss.max(0) as u64;
+            // macOS reports bytes, Linux kibibytes.
+            return if cfg!(target_os = "macos") { max / (1024 * 1024) } else { max / 1024 };
+        }
+    }
+    0
 }
 
 /// A function and how long resolving its calls took.
@@ -138,8 +155,9 @@ pub fn end(phase: &str) {
         let Some(at) = s.open.iter().rposition(|(p, _)| p == phase) else { return };
         let (p, started) = s.open.remove(at);
         let ms = started.elapsed().as_millis() as u64;
-        s.write(&format!("end {p} ({:.1}s)", ms as f64 / 1000.0));
-        s.phases.push(PhaseMs { phase: p, ms });
+        let peak = peak_mb();
+        s.write(&format!("end {p} ({:.1}s, {peak} MB peak)", ms as f64 / 1000.0));
+        s.phases.push(PhaseMs { phase: p, ms, peak_mb: peak });
     });
 }
 
