@@ -6,6 +6,32 @@
 use std::fs;
 use std::process::Command;
 
+/// The C files that gave the most error nodes are named, in the journal and in
+/// build-meta, so a tree's error count says where it comes from.
+#[test]
+fn the_c_files_with_the_most_error_nodes_are_named() {
+    let root = std::env::temp_dir().join(format!("ontosys-journal-cerr-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/good.c"), "int twice(int n) { return 2 * n; }\n").unwrap();
+    fs::write(repo.join("src/bad.c"), "int broken(int n) { return n +* ; }}}\n@interface Thing : NSObject @end\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "one"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("init").current_dir(&repo).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let meta: serde_json::Value = serde_json::from_str(&fs::read_to_string(repo.join(".ontosys/data/build-meta.json")).unwrap()).unwrap();
+    let worst = meta["c_error_files"].as_array().expect("c_error_files");
+    assert_eq!(worst.len(), 1, "only files with error nodes: {worst:?}");
+    assert_eq!(worst[0]["file"], "src/bad.c");
+    assert!(worst[0]["error_nodes"].as_u64().unwrap() > 0);
+    let log = fs::read_to_string(repo.join(".ontosys/cache/build.log")).unwrap();
+    assert!(log.contains("most C error nodes: src/bad.c ("), "{log}");
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_build_writes_its_journal_as_it_goes_and_keeps_phase_times() {
     let root = std::env::temp_dir().join(format!("ontosys-journal-it-{}", std::process::id()));

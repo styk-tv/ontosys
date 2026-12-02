@@ -13,6 +13,7 @@
 //! is FNV-1a over the non-comment leaf tokens, so it ignores whitespace, comments
 //! and line moves but changes with any token of real code.
 
+pub mod headers;
 pub mod prepass;
 pub mod rdf;
 

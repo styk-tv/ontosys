@@ -88,6 +88,20 @@ pub async fn run(
     let (c_paths, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|p| {
         matches!(p.extension().and_then(|e| e.to_str()), Some("c" | "h"))
     });
+    // A `.h` that only C++, CUDA or HIP sources include is C++: it is not read
+    // as C (that gives only error nodes) and is counted as not read.
+    let (cpp_headers, c_paths): (Vec<_>, Vec<_>) = {
+        let skip = cpp_header_paths(&git_root, &c_paths);
+        c_paths.into_iter().partition(|p| skip.contains(p))
+    };
+    let h_files = cpp_headers.len() + c_paths.iter().filter(|p| p.extension().is_some_and(|e| e == "h")).count();
+    if h_files > 0 {
+        crate::journal::line(&format!(
+            "not read as C: {} of {} .h files",
+            crate::journal::count(cpp_headers.len(), "C++ header"),
+            h_files
+        ));
+    }
 
     // §7's cost budget: each phase is timed into build-meta. C's Tier A
     // runs inside its parse (the engine walks each body as it is extracted).
@@ -255,13 +269,33 @@ pub async fn run(
     let inputs_manifest_text = inputs_manifest(&git_root, &read_inputs)?;
     let read_extensions: std::collections::HashSet<&str> =
         target_languages.iter().flat_map(|l| l.extensions()).copied().collect();
-    let unparsed = unparsed_by_extension(&git_root, |ext| {
+    let mut unparsed = unparsed_by_extension(&git_root, |ext| {
         read_extensions.contains(ext) || (config.extract_docs && ext.eq_ignore_ascii_case("md"))
     });
+    if !cpp_headers.is_empty() {
+        unparsed.insert(".h (c++)".to_string(), cpp_headers.len());
+    }
 
     println!("  {} Parsed: {} files", style("✓").green(), parsed_count + c_files.len());
     let c_functions: usize = c_files.iter().map(|f| f.functions.len()).sum();
     let c_errors: usize = c_files.iter().map(|f| f.parse_errors).sum();
+    // Where the error nodes are: the files that gave the most.
+    let c_error_files: Vec<CErrorFile> = {
+        let mut v: Vec<CErrorFile> = c_files
+            .iter()
+            .filter(|f| f.parse_errors > 0)
+            .map(|f| CErrorFile { file: f.path.clone(), error_nodes: f.parse_errors })
+            .collect();
+        v.sort_by(|a, b| b.error_nodes.cmp(&a.error_nodes).then_with(|| a.file.cmp(&b.file)));
+        v.truncate(10);
+        v
+    };
+    if !c_error_files.is_empty() {
+        crate::journal::line(&format!(
+            "most C error nodes: {}",
+            c_error_files.iter().take(5).map(|f| format!("{} ({})", f.file, f.error_nodes)).collect::<Vec<_>>().join(", ")
+        ));
+    }
     let c_clean = c_files.iter().filter(|f| f.parse_errors == 0).count();
     if !c_files.is_empty() {
         println!(
@@ -630,6 +664,7 @@ pub async fn run(
         c_files: c_files.len(),
         c_functions,
         c_parse_error_nodes: c_errors,
+        c_error_files,
         complexity: ComplexityMeta {
             hash_skipped_invalid_utf8: c_files.iter().filter(|f| f.hash_skipped).count(),
             catalog_version: catalog.version.clone(),
@@ -788,6 +823,37 @@ fn inputs_manifest(root: &Path, files: &[std::path::PathBuf]) -> anyhow::Result<
     Ok(lines.into_iter().map(|(rel, hex)| format!("{}  {}\n", hex, rel)).collect())
 }
 
+/// The `.h` files among `c_paths` that are C++ (see `lang_c::headers`): read
+/// from every C, cgo, C++, CUDA and HIP source of the tree and what it includes.
+fn cpp_header_paths(root: &Path, c_paths: &[std::path::PathBuf]) -> std::collections::HashSet<std::path::PathBuf> {
+    use crate::lang_c::headers::{cpp_headers, includes, Includer, CPP_EXTENSIONS};
+    let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    let is_h = |p: &Path| p.extension().is_some_and(|e| e == "h");
+    let headers: std::collections::BTreeSet<String> = c_paths.iter().filter(|p| is_h(p)).map(|p| rel(p)).collect();
+    if headers.is_empty() {
+        return Default::default();
+    }
+    let mut files = Vec::new();
+    for p in walk_files(root) {
+        let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
+        let kind = match ext.as_str() {
+            "c" | "go" => Includer::C,
+            "h" => Includer::Header,
+            e if CPP_EXTENSIONS.contains(&e) => Includer::Cpp,
+            _ => continue,
+        };
+        let Ok(bytes) = fs::read(&p) else { continue };
+        let text = String::from_utf8_lossy(&bytes);
+        // Only a Go file with a cgo preamble includes C.
+        if ext == "go" && !text.contains("import \"C\"") {
+            continue;
+        }
+        files.push((rel(&p), kind, includes(&text, ext == "go")));
+    }
+    let cpp = cpp_headers(&files, &headers);
+    c_paths.iter().filter(|p| cpp.contains(&rel(p))).cloned().collect()
+}
+
 /// Files inside the repository boundary that the build does not read, counted
 /// by lower-cased extension (`(none)` for files without one).
 fn unparsed_by_extension(root: &Path, reads: impl Fn(&str) -> bool) -> std::collections::BTreeMap<String, usize> {
@@ -845,6 +911,13 @@ fn process_file(
 /// Above this many triples the full graph.json (browser visualization) is not written.
 const MAX_VIZ_TRIPLES: usize = 250_000;
 
+/// A C file and how many error nodes its parse gave.
+#[derive(serde::Serialize)]
+struct CErrorFile {
+    file: String,
+    error_nodes: usize,
+}
+
 #[derive(serde::Serialize)]
 struct BuildMetadata {
     /// Each phase of this build and how long it took, in the order they ended
@@ -870,6 +943,8 @@ struct BuildMetadata {
     c_files: usize,
     c_functions: usize,
     c_parse_error_nodes: usize,
+    /// The C files that gave the most error nodes (up to 10, most first).
+    c_error_files: Vec<CErrorFile>,
     complexity: ComplexityMeta,
     /// What the C prepass derived from the tree's own #defines (full lists in prepass.json).
     #[serde(skip_serializing_if = "Option::is_none")]
