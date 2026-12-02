@@ -104,11 +104,14 @@ impl TripleSet {
     /// Output order otherwise depends on parallel parse order; canonical order makes
     /// two builds of identical sources byte-identical, which the diff relies on.
     pub fn canonicalize(&mut self) {
+        use rayon::prelude::*;
+        // Lines are written on every core; the sort is stable, as `sort_by` is,
+        // so equal lines keep the order they came in and the first is kept.
         let mut keyed: Vec<(String, Triple)> = std::mem::take(&mut self.triples)
-            .into_iter()
+            .into_par_iter()
             .map(|t| (t.to_ntriples(), t))
             .collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.par_sort_by(|a, b| a.0.cmp(&b.0));
         keyed.dedup_by(|a, b| a.0 == b.0);
         self.triples = keyed.into_iter().map(|(_, t)| t).collect();
     }
@@ -257,6 +260,27 @@ impl Quad {
 mod tests {
     use super::*;
     use crate::ontology::namespaces::*;
+
+    /// The canonical form: every distinct statement once, in the byte order of
+    /// its N-Triples line, whatever order and repetition it was added in.
+    #[test]
+    fn canonical_order_is_the_byte_order_of_n_triples_lines_without_repeats() {
+        let mut set = TripleSet::new();
+        let mut want: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // 50,000 statements, added in a scrambled order, one in five twice.
+        for i in 0..50_000u64 {
+            let k = (i * 7_919) % 50_000;
+            let t = Triple::new(Iri::new(format!("http://example.org/s{}", k % 997)), Iri::new(format!("http://example.org/p{}", k % 13)), Literal::string(&format!("v{k}")));
+            want.insert(t.to_ntriples());
+            if k % 5 == 0 {
+                set.add(t.clone());
+            }
+            set.add(t);
+        }
+        set.canonicalize();
+        let got: Vec<String> = set.iter().map(|t| t.to_ntriples()).collect();
+        assert_eq!(got, want.into_iter().collect::<Vec<_>>());
+    }
 
     #[test]
     fn create_triple() {
