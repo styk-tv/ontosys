@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.14 — large Python repositories build in a minute
+
+- **Finding the module an import names is a lookup, not a scan of every
+  file.** Resolving a Python import walked every file path of the build, for
+  every import a call went through. On a 7,300-file Python repository the
+  build took 9 minutes 13 seconds; it now takes 48 seconds, and its
+  `graph.nt` and `complexity.nt` are byte-identical to before: nothing the
+  graph states changes, only how long it takes to state it.
+
 ## 0.13 — Go types on one line
 
 - **Go types written over several lines are stated on one line, as Go writes
