@@ -19,7 +19,7 @@ ringed in gold changed in the same release.*
 curl -fsSL https://raw.githubusercontent.com/styk-tv/ontosys/main/install.sh | sh
 
 # macOS and others: needs Rust and a C compiler
-cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.14
+cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.15
 ```
 
 ## Use

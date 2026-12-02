@@ -8,6 +8,8 @@
 ├── cost-catalog.ttl    # optional: costs of your own functions, for growth estimates
 ├── claims/
 │   └── complexity.ttl  # optional: your readings of functions' growth
+├── cache/
+│   └── build.log       # what the last build did, line by line (not committed)
 └── data/
     ├── graph.nt        # the graph: canonical N-Triples, sorted, one fact per line
     ├── graph.ttl       # the same graph as Turtle

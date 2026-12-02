@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.15 — builds that say what they are doing
+
+- **A build journal.** `.ontosys/cache/build.log` is written line by line as a
+  build runs: each phase's start and end with its time and the peak memory so
+  far, what call resolution is about to do per language, progress every 10
+  seconds, and the name of any function still being resolved after 10 seconds.
+  `build-meta.json` keeps `phases_ms`, `slowest_functions` and
+  `c_error_files`. A build that seems stuck says where.
+- **Rust workspaces whose modules re-export each other build in under a
+  minute.** Looking a name up through `pub use m::*` chains walked the same
+  chains again for every name, exponentially in their depth; a 2,078-file
+  workspace did not finish in 15 minutes. Each lookup is now worked out once.
+  It builds in 49 seconds, and other repositories' graphs are byte-identical.
+- **C++ headers are not read as C.** A `.h` file only C++, CUDA or HIP sources
+  include is counted as not read (`.h (c++)`) instead of being parsed as C
+  into error nodes. A Python and C++ framework went from 304,149 C error nodes
+  to 16,926; a C library's graph is unchanged.
+- **The graph is sorted on every core**, with the same bytes: the sort phase of
+  a 6.8M-statement graph went from 16 to 8 seconds.
+
 ## 0.14 — large Python repositories build in a minute
 
 - **Finding the module an import names is a lookup, not a scan of every

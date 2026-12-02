@@ -147,6 +147,16 @@ file does not include, `#define snprintf c99_snprintf`, had stood for
 
 ### C parsing
 
+- **Which `.h` files are C** — a header is C or C++ by who includes it. One
+  that a C source reaches (a `.c` file, or a Go file's cgo preamble), directly
+  or through other headers, is read as C. One that only C++, CUDA or HIP
+  sources reach (`.cpp`, `.cc`, `.hpp`, `.cu`, `.cuh`, `.hip`, `.mm`, …) is C++:
+  it is not read (as C it would give only error nodes) and is counted in
+  `unparsed_by_extension` as `.h (c++)`. A header nothing includes is C++ only
+  in a tree with C++ sources and no C ones. An include names a header of the
+  tree whose path ends in it: `"x.h"` looks next to the includer first, `<x.h>`
+  only by path, so a tree's own `<lib/x.h>` is followed and `<stdio.h>` matches
+  nothing. C++, CUDA and HIP themselves are not read yet.
 - **Body hash** — FNV-1a over the non-comment tokens of a function body: it
   changes when the code changes, not when comments, whitespace or line
   positions do.
@@ -370,6 +380,25 @@ and `complexity_method`, and a `complexity` summary (per language: functions
 analysed and attached; functions by estimate basis, by reason an upper bound
 is missing and by assumption; loops by bound class; findings; claims; and the
 unlock list).
+
+`build-meta.json` also says where a build spent its time and memory:
+`phases_ms` (each phase, in the order it ended, with its milliseconds and the
+build's peak memory so far, `peak_mb`), `slowest_functions` (the 20 functions
+whose calls took longest to resolve, with their file, language and number of
+calls) and `c_error_files` (the C files that gave the most error nodes).
+
+While a build runs, `.ontosys/cache/build.log` says what it is doing, one line
+at a time, each stamped with the seconds since the build began:
+
+```
+t=14.6s begin resolve calls
+t=14.9s resolve calls: 60829 functions, 890834 calls (python 534 functions 3741 calls, rust 60245 functions 886712 calls)
+t=17.8s end resolve calls (3.1s, 3054 MB peak)
+```
+
+Long phases report progress every 10 seconds, and a function whose calls are
+still being resolved after 10 seconds is named, and again every 10 seconds, so
+a build that seems stuck says where. `cache/` is not committed.
 
 ## Complexity
 

@@ -13,7 +13,7 @@ The installer picks your architecture, downloads the latest release, and puts
 directory. Two variables change what it does:
 
 ```bash
-VERSION=v0.14 sh install.sh              # a specific release
+VERSION=v0.15 sh install.sh              # a specific release
 PREFIX=$HOME/.local/bin sh install.sh    # a directory of your own
 ```
 
@@ -35,7 +35,7 @@ are C. On macOS the compiler comes with the Xcode Command Line Tools
 (`xcode-select --install`).
 
 ```bash
-cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.14
+cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.15
 ```
 
 This puts `ontosys` in `~/.cargo/bin`. To build from a clone instead:
@@ -49,7 +49,7 @@ cargo install --locked --path .
 ## Check
 
 ```bash
-ontosys --version      # ontosys 0.14.0
+ontosys --version      # ontosys 0.15.0
 ```
 
 If it prints something else, another program called `ontosys` comes first on
