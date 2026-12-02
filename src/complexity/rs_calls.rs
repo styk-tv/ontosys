@@ -140,6 +140,12 @@ pub struct RsResolver<'a> {
     /// Type → its impls, trait → the impls of it: (file, impl index). A type
     /// outside the repository is keyed by its last segment with an empty file.
     impls_of: std::cell::OnceCell<(ImplIndex, ImplIndex)>,
+    /// How many (module, name, depth) lookups were worked out, not answered
+    /// from memory.
+    lookups_computed: std::cell::Cell<usize>,
+    /// What `lookup` answered for (module, name, depth): the same question
+    /// gets the same answer, so it is worked out once.
+    lookup_memo: std::cell::RefCell<HashMap<(ModId, String, usize), Vec<Ent>>>,
 }
 
 type ImplIndex = HashMap<TypeRef, Vec<(String, usize)>>;
@@ -243,6 +249,8 @@ impl<'a> RsResolver<'a> {
             memo: Default::default(),
             working: Default::default(),
             impls_of: Default::default(),
+            lookups_computed: Default::default(),
+            lookup_memo: Default::default(),
         };
         for f in fns {
             r.defs.entry((f.file.as_str(), f.info.qual.as_str())).or_default().push(f.idx);
@@ -363,10 +371,24 @@ impl<'a> RsResolver<'a> {
     // ---- names -----------------------------------------------------------------------
 
     /// What `name` is in module `m`: what it declares, what it imports, its globs, the crates.
+    /// The answer depends only on (m, name, depth), so each is worked out once:
+    /// modules that glob-import each other otherwise walk the same chains again
+    /// for every name, exponentially in the depth.
     fn lookup(&self, m: ModId, name: &str, depth: usize) -> Vec<Ent> {
         if depth > 10 {
             return Vec::new();
         }
+        let key = (m, name.to_string(), depth);
+        if let Some(found) = self.lookup_memo.borrow().get(&key) {
+            return found.clone();
+        }
+        self.lookups_computed.set(self.lookups_computed.get() + 1);
+        let found = self.lookup_uncached(m, name, depth);
+        self.lookup_memo.borrow_mut().insert(key, found.clone());
+        found
+    }
+
+    fn lookup_uncached(&self, m: ModId, name: &str, depth: usize) -> Vec<Ent> {
         let module = &self.mods[m];
         let Some(scope) = self.scope(m) else { return Vec::new() };
         let mp = &module.mod_path;
@@ -1320,6 +1342,63 @@ mod tests {
     pub(super) fn calls(m: &Model, caller: &str) -> Vec<String> {
         let i = m.index_of(&format!("urn:t:{caller}")).unwrap_or_else(|| panic!("no function {caller}"));
         m.fns[i].defs[0].targets.iter().map(|t| show(m, t)).collect()
+    }
+
+    /// Modules that glob-import each other (`pub use crate::*` in each, the
+    /// crate root re-exporting them all) make every lookup of a name walk the
+    /// same chains again. Each (module, name, depth) is worked out once: the
+    /// answers are the same, the work is not exponential.
+    #[test]
+    fn modules_that_glob_import_each_other_are_looked_up_once_per_name_and_depth() {
+        let files: Vec<(&str, String)> = vec![
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub use a::*;\npub use b::*;\npub use c::*;\n".to_string()),
+            ("src/a.rs", "pub use crate::*;\npub use crate::b::*;\npub use crate::c::*;\n".to_string()),
+            ("src/b.rs", "pub use crate::*;\npub use crate::a::*;\npub use crate::c::*;\n".to_string()),
+            ("src/c.rs", "pub use crate::*;\npub use crate::a::*;\npub use crate::b::*;\npub struct Thing;\n".to_string()),
+        ];
+        let scopes: Vec<(String, Arc<RsScope>)> = files
+            .iter()
+            .filter_map(|(p, s)| scan_file_full(p, s.as_bytes(), Grammar::Rust).rs_scope.map(|sc| (p.to_string(), sc)))
+            .collect();
+        let crates = vec![crate_at("", "cyc", &files.iter().map(|(p, _)| *p).collect::<Vec<_>>())];
+        let rs = RsFiles { scopes, crates };
+        let r = RsResolver::new(&[], &rs);
+        assert_eq!(r.type_named("src/lib.rs", &[], "Thing"), Some(("src/c.rs".to_string(), Vec::new(), "Thing".to_string())));
+        assert_eq!(r.type_named("src/a.rs", &[], "Thing"), Some(("src/c.rs".to_string(), Vec::new(), "Thing".to_string())));
+        assert_eq!(r.type_named("src/lib.rs", &[], "Missing"), None);
+        assert_eq!(r.type_named("src/b.rs", &[], "Missing"), None);
+        // 4 modules × a handful of names × 11 depths, not 3^10 walks.
+        let computed = r.lookups_computed.get();
+        assert!(computed < 500, "{computed} lookups computed");
+    }
+
+    /// A glob chain longer than the lookup's depth is cut where it always was:
+    /// asked from the chain's start the name is out of reach, asked from its
+    /// middle it is found, in either order. Remembering an answer never carries a
+    /// cut made deep in one search into a shallower one.
+    #[test]
+    fn a_remembered_lookup_keeps_the_depth_it_was_asked_at() {
+        let mut files: Vec<(String, String)> = vec![(
+            "src/lib.rs".to_string(),
+            (0..12).map(|i| format!("pub mod m{i};\n")).collect::<String>(),
+        )];
+        for i in 0..12 {
+            let body = if i < 11 { format!("pub use crate::m{}::*;\n", i + 1) } else { "pub struct Thing;\n".to_string() };
+            files.push((format!("src/m{i}.rs"), body));
+        }
+        let scopes: Vec<(String, Arc<RsScope>)> = files
+            .iter()
+            .filter_map(|(p, s)| scan_file_full(p, s.as_bytes(), Grammar::Rust).rs_scope.map(|sc| (p.clone(), sc)))
+            .collect();
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        let rs = RsFiles { scopes, crates: vec![crate_at("", "chain", &paths)] };
+        let thing = Some(("src/m11.rs".to_string(), Vec::new(), "Thing".to_string()));
+        let r = RsResolver::new(&[], &rs);
+        assert_eq!(r.type_named("src/m0.rs", &[], "Thing"), None, "beyond the depth from the start");
+        assert_eq!(r.type_named("src/m5.rs", &[], "Thing"), thing, "within it from the middle");
+        let r = RsResolver::new(&[], &rs);
+        assert_eq!(r.type_named("src/m5.rs", &[], "Thing"), thing);
+        assert_eq!(r.type_named("src/m0.rs", &[], "Thing"), None);
     }
 
     #[test]
