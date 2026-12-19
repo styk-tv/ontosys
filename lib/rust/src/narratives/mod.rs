@@ -2,6 +2,9 @@
 //! the links that place it, written as JSON-LD lines against a context ontosys
 //! ships.
 
+#[allow(dead_code)] // wired by Task 13
+mod git;
+
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
 
 /// The IRI every narratives line names as its `@context`.
