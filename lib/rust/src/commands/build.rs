@@ -7,7 +7,7 @@ use crate::parser::{MultiLanguageParser, AstNode};
 use crate::parser::comment_extractor::extract_comments;
 use crate::parser::markdown_parser::parse_markdown;
 use crate::graph::GraphBuilder;
-use crate::graph::docs_builder::DocsBuilder;
+use crate::graph::docs_builder::{DocsBuilder, GraphEntities};
 use crate::ontology::TripleSet;
 use crate::complexity;
 use crate::lang_c::{self, CFile};
@@ -422,6 +422,9 @@ pub fn run(
     crate::journal::begin("write graph");
     let data_path = ontosys_path.join("data");
 
+    // The definitions docs.json links comments to, read before redaction
+    // so each file is found under the path it was read from.
+    let graph_entities = config.extract_docs.then(|| GraphEntities::from_triples(&triples)).unwrap_or_default();
     if config.redact_emails {
         triples = redact_triples(triples);
     }
@@ -550,7 +553,7 @@ pub fn run(
         let mut docs_builder = DocsBuilder::new();
 
         // Extract comments from all parsed source files
-        for (file_path, file_nodes) in &nodes {
+        for (file_path, _) in &nodes {
             let relative_path = file_path.strip_prefix(&git_root)
                 .unwrap_or(file_path)
                 .to_string_lossy()
@@ -570,7 +573,7 @@ pub fn run(
 
             if let Ok(source) = fs::read_to_string(file_path) {
                 let file_comments = extract_comments(&source, language);
-                docs_builder.add_source_file(&relative_path, file_comments, file_nodes, project_id);
+                docs_builder.add_source_file_at(&relative_path, file_comments, graph_entities.in_file(&relative_path));
             }
         }
 
@@ -1183,13 +1186,14 @@ fn redact_triples(triples: TripleSet) -> TripleSet {
         .collect()
 }
 
-/// `v` with every email address in any string replaced by `<email>`.
+/// `v` with every email address in any string replaced by `<email>`, but
+/// for an `entity_iri`: an IRI is left alone, as in the graph it names.
 fn redact_json(v: &mut serde_json::Value) {
     use serde_json::Value;
     match v {
         Value::String(s) => *s = crate::ontology::redact::emails(s),
         Value::Array(a) => a.iter_mut().for_each(redact_json),
-        Value::Object(o) => o.values_mut().for_each(redact_json),
+        Value::Object(o) => o.iter_mut().filter(|(k, _)| *k != "entity_iri").for_each(|(_, v)| redact_json(v)),
         _ => {}
     }
 }
@@ -1243,6 +1247,15 @@ mod tests {
         assert_eq!(v["files"][0]["text"], "mail <email> now");
         assert_eq!(v["files"][0]["n"], 3);
         assert_eq!(v["files"][0]["path"], "a.md");
+    }
+
+    #[test]
+    fn json_redaction_leaves_an_entity_iri_as_the_graph_has_it() {
+        let iri = "http://example.org/data/project/p/file/x@y.io/a.ts/fn/f";
+        let mut v = serde_json::json!({"comments": [{"text": "x@y.io", "entity_iri": iri}]});
+        redact_json(&mut v);
+        assert_eq!(v["comments"][0]["text"], "<email>");
+        assert_eq!(v["comments"][0]["entity_iri"], iri);
     }
 
     #[test]

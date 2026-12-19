@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.21 — doc links name graph nodes
+
+- **docs.json links to the graph's own nodes.** Each `entity_iri` is the IRI
+  `graph.nt` gives the definition. Before, it followed an older scheme that named
+  no node of the graph, so every `entity_iri` value changes.
+- **A doc comment inside a struct, an `impl` or a class names that
+  definition.** A field's, a method's or a variant's doc was linked to the
+  next top-level item below it, or to nothing.
+- An `entity_iri` is not email-redacted, as in the graph.
+- Library: `DocsBuilder::add_source_file_at` and `GraphEntities` link a file's
+  comments to a graph already built.
+
 ## 0.19.20 — whole comments, exact lines
 
 - **Comments reach the graph whole.** A C comment run is no longer cut. One
