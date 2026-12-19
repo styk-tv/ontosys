@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.19 — one connected graph
+
+- **Every node of a build's graph reaches the project.** Declarations link to
+  their file, blockers to their estimate, C files to the project, and a Rust
+  trait's methods and associated types to the trait. The build checks this and
+  records it in `build-meta.json`; `ontosys stats` prints it.
+- **The build is a node of the graph**, in `build.nt`: its commit, the ontosys
+  that built it, the files it read, and the checksums of its outputs.
+- **`query` and `serve` load the complexity data and the build with the
+  graph**, so one query can join them. Loading takes more memory: 6.4 GB
+  instead of 4.7 GB on a 7,274-file repository.
+- **Every term a build uses is declared**, in `code.ttl`, `c.ttl` and
+  `structure.ttl` beside the graph.
+- **Breaking:** a Rust trait's methods are named under the trait, each function
+  states only its own language's flags, and `ontosys::grounding` is removed.
+
 ## 0.18 — the explorer names what it compares
 
 - **The explorer names the two builds it compares** by the commits they were
