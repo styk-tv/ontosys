@@ -143,6 +143,10 @@ code:inModule a owl:ObjectProperty ;
     rdfs:comment "The go.mod that governs a Go file: the nearest one at or above its directory." ;
     rdfs:range code:GoModule .
 
+code:inFile a owl:ObjectProperty ;
+    rdfs:label "in file" ;
+    rdfs:comment "The file a declaration sits in, for every declaration of every language (its members, comments and C's fields too), whatever else holds it. The node is the one the project's hasFile names." .
+
 code:isGenerated a owl:DatatypeProperty ;
     rdfs:label "is generated" ;
     rdfs:comment "The file's header says it is generated: a line `// Code generated … DO NOT EDIT.` before its first non-comment text (https://go.dev/s/generatedcode)." ;

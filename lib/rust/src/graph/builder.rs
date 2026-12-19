@@ -1201,6 +1201,12 @@ impl GraphBuilder {
             Literal::string(loc.file.to_string_lossy()),
         ));
 
+        // The file it sits in, as a node: whatever holds the declaration, it
+        // is never cut off from the project.
+        let project_iri = Project::new(&self.project_id, &self.project_id).iri;
+        let file = self.file_scope(&project_iri, Some(loc));
+        self.triples.add(Triple::new(subject.clone(), containment::in_file(), file.clone()));
+
         // Where the doc comment itself sits
         if let Some((first, last)) = loc.doc_lines {
             self.triples.add(Triple::new(subject.clone(), OC.iri("docStartLine"), Literal::integer(first as i64)));
@@ -1216,7 +1222,8 @@ impl GraphBuilder {
             self.triples.add(Triple::new(c.clone(), OC.iri("text"), Literal::string(&g.text)));
             self.triples.add(Triple::new(c.clone(), metadata::start_line(), Literal::integer(g.start_line as i64)));
             self.triples.add(Triple::new(c.clone(), metadata::end_line(), Literal::integer(g.end_line as i64)));
-            self.triples.add(Triple::new(c, metadata::file_path(), Literal::string(loc.file.to_string_lossy())));
+            self.triples.add(Triple::new(c.clone(), metadata::file_path(), Literal::string(loc.file.to_string_lossy())));
+            self.triples.add(Triple::new(c, containment::in_file(), file.clone()));
         }
     }
 

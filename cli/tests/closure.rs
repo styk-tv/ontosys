@@ -39,7 +39,20 @@ fn typed(nt: &str, class: &str) -> Vec<String> {
     nt.lines().filter_map(|l| l.strip_suffix(&t)).map(str::to_string).collect()
 }
 
+/// `(subject, object)` of every triple with this predicate.
+fn pairs<'a>(nt: &'a str, predicate: &str) -> Vec<(&'a str, &'a str)> {
+    let p = format!(" {predicate} ");
+    nt.lines()
+        .filter_map(|l| {
+            let (s, rest) = l.split_once(&p)?;
+            Some((s, rest.strip_suffix(" .")?))
+        })
+        .collect()
+}
+
 const HAS_FILE: &str = "<http://example.org/code/hasFile>";
+const FILE_PATH: &str = "<http://example.org/code/filePath>";
+const IN_FILE: &str = "<https://ontosys.io/ns/code#inFile>";
 const CX: &str = "https://ontosys.io/ns/c#";
 
 #[test]
@@ -62,4 +75,72 @@ fn c_files_hang_on_the_project() {
     for class in ["SourceFile", "HeaderFile", "Function"] {
         assert!(!c.islands.keys().any(|k| k.contains(&format!("{CX}{class}"))), "{class} is cut off: {:?}", c.islands);
     }
+}
+
+#[test]
+fn every_declaration_links_to_its_file() {
+    let data = build("decls", &[
+        ("src/lib.rs", concat!(
+            "pub const LIMIT: u32 = 10;\n",
+            "pub static COUNT: u32 = 0;\n",
+            "pub type Id = u64;\n",
+            "macro_rules! twice { ($x:expr) => { $x * 2 }; }\n",
+            "pub trait Shape { fn area(&self) -> f64; }\n",
+            "pub struct Square<T> { side: T }\n",
+            "// a note above the impl\n",
+            "\n",
+            "/// The side.\n",
+            "impl<T: Copy> Square<T> {\n    pub fn side(&self) -> T { self.side }\n}\n",
+            "impl Shape for Square<f64> { fn area(&self) -> f64 { self.side * self.side } }\n",
+        )),
+        ("pkg/mod.py", "LIMIT = 10\ncounter = 0\n\nclass Box:\n    def size(self):\n        return 1\n"),
+        ("src/util.c", concat!(
+            "#define MAX 4\n",
+            "typedef int myint;\n",
+            "struct point { int x; int y; };\n",
+            "enum color { RED, GREEN };\n",
+            "static int counter = 0;\n",
+            "int helper(int x);\n",
+            "int helper(int x) { return x + MAX; }\n",
+        )),
+    ]);
+    let nt = read(&data, "graph.nt");
+    let files: Vec<&str> = pairs(&nt, HAS_FILE).into_iter().map(|(_, f)| f).collect();
+    let in_file = pairs(&nt, IN_FILE);
+    let links = |s: &str, f: &str| in_file.iter().any(|&(a, b)| a == s && b == f);
+
+    // Rust, Python and the rest: a declaration with a path links to the file of that path.
+    let path_of: std::collections::HashMap<&str, &str> = pairs(&nt, FILE_PATH).into_iter().collect();
+    let mut checked = 0;
+    for (s, path) in pairs(&nt, FILE_PATH) {
+        if files.contains(&s) || s.ends_with("/go.mod>") {
+            continue;
+        }
+        let file = files.iter().find(|f| path_of.get(*f) == Some(&path)).unwrap_or_else(|| panic!("no file for {path}"));
+        assert!(links(s, file), "missing: {s} {IN_FILE} {file} .");
+        checked += 1;
+    }
+    assert!(checked >= 12, "only {checked} declarations checked");
+
+    // C: what is defined or declared in a file links to it, its fields and members too.
+    for p in [format!("<{CX}definedIn>"), format!("<{CX}declaredIn>")] {
+        for (s, file) in pairs(&nt, &p) {
+            assert!(links(s, file), "missing: {s} {IN_FILE} {file} .");
+        }
+    }
+    let c_file = files.iter().find(|f| f.contains("util.c")).unwrap();
+    for class in ["Field", "EnumMember"] {
+        let nodes = typed(&nt, &format!("{CX}{class}"));
+        assert_eq!(nodes.len(), 2, "{class}");
+        for n in nodes {
+            assert!(links(&n, c_file), "missing: {n} {IN_FILE} {c_file} .");
+        }
+    }
+
+    // What is still cut off is what the later changes close: blockers, and
+    // the vocabulary declarations C's graph carries.
+    let later = ["Blocker", "http://www.w3.org/2002/07/owl#"];
+    let c = closure(&data);
+    let rest: Vec<&String> = c.islands.keys().filter(|k| !later.iter().any(|l| k.contains(l))).collect();
+    assert!(rest.is_empty(), "cut off: {rest:?}\n{:?}", c.islands);
 }

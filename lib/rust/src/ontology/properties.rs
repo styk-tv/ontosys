@@ -23,6 +23,12 @@ pub mod containment {
         CODE.iri("hasFile")
     }
 
+    /// Declaration sits in file: every declaration of every language, so one
+    /// predicate answers "which file" wherever the declaration hangs.
+    pub fn in_file() -> Iri {
+        OC.iri("inFile")
+    }
+
     /// File/module contains function
     pub fn has_function() -> Iri {
         CO.iri("hasMethod") // CodeOntology uses hasMethod for both

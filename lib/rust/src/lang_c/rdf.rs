@@ -213,6 +213,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(pi.clone(), cx("Prototype")));
             out.add(Triple::label(pi.clone(), &p.name));
             out.add(Triple::new(pi.clone(), cx("declaredIn"), fi.clone()));
+            out.add(Triple::new(pi.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(pi.clone(), cx("signature"), lit(&p.signature)));
             out.add(Triple::new(pi.clone(), cx("line"), int(p.line)));
             for d in ix.global_defs(&p.name, &f.path).into_iter().take(32) {
@@ -225,6 +226,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(si.clone(), cx(if s.is_union { "Union" } else { "Struct" })));
             out.add(Triple::label(si.clone(), &s.name));
             out.add(Triple::new(si.clone(), cx("definedIn"), fi.clone()));
+            out.add(Triple::new(si.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(si.clone(), cx("line"), int(s.line)));
             if let Some(c) = &s.comment {
                 out.add(Triple::new(si.clone(), rdfs::comment(), lit(c)));
@@ -233,6 +235,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
                 let fli = Iri::new(format!("{}/field/{}", si.as_str(), iri_segment(&fld.name)));
                 out.add(Triple::new(si.clone(), cx("hasField"), fli.clone()));
                 out.add(Triple::type_of(fli.clone(), cx("Field")));
+                out.add(Triple::new(fli.clone(), containment::in_file(), fi.clone()));
                 out.add(Triple::label(fli.clone(), &fld.name));
                 out.add(Triple::new(fli.clone(), cx("index"), int(i)));
                 out.add(Triple::new(fli.clone(), cx("typeText"), lit(&fld.type_text)));
@@ -250,6 +253,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(ei.clone(), cx("Enum")));
             out.add(Triple::label(ei.clone(), &e.name));
             out.add(Triple::new(ei.clone(), cx("definedIn"), fi.clone()));
+            out.add(Triple::new(ei.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(ei.clone(), cx("line"), int(e.line)));
             if let Some(c) = &e.comment {
                 out.add(Triple::new(ei.clone(), rdfs::comment(), lit(c)));
@@ -258,6 +262,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
                 let mi = Iri::new(format!("{}/member/{}", ei.as_str(), iri_segment(name)));
                 out.add(Triple::new(ei.clone(), cx("hasMember"), mi.clone()));
                 out.add(Triple::type_of(mi.clone(), cx("EnumMember")));
+                out.add(Triple::new(mi.clone(), containment::in_file(), fi.clone()));
                 out.add(Triple::label(mi.clone(), name));
                 out.add(Triple::new(mi.clone(), cx("index"), int(i)));
                 if !value.is_empty() {
@@ -274,6 +279,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(ti.clone(), cx("Typedef")));
             out.add(Triple::label(ti.clone(), &t.name));
             out.add(Triple::new(ti.clone(), cx("definedIn"), fi.clone()));
+            out.add(Triple::new(ti.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(ti.clone(), cx("text"), lit(&t.text)));
             out.add(Triple::new(ti.clone(), cx("line"), int(t.line)));
         }
@@ -283,6 +289,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(mi.clone(), cx("Macro")));
             out.add(Triple::label(mi.clone(), &m.name));
             out.add(Triple::new(mi.clone(), cx("definedIn"), fi.clone()));
+            out.add(Triple::new(mi.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(mi.clone(), cx("value"), lit(&m.value)));
             out.add(Triple::new(mi.clone(), cx("line"), int(m.line)));
             if let Some(p) = &m.params {
@@ -295,6 +302,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::type_of(gi.clone(), cx("GlobalVariable")));
             out.add(Triple::label(gi.clone(), &g.name));
             out.add(Triple::new(gi.clone(), cx("definedIn"), fi.clone()));
+            out.add(Triple::new(gi.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(gi.clone(), cx("typeText"), lit(&g.type_text)));
             out.add(Triple::new(gi.clone(), cx("isStatic"), boolean(g.is_static)));
             out.add(Triple::new(gi.clone(), cx("line"), int(g.line)));
@@ -306,7 +314,9 @@ fn function_triples(project: &str, f: &CFile, func: &CFunction, ix: &CIndex, out
     let fi = fn_iri(project, &f.path, &func.name);
     out.add(Triple::type_of(fi.clone(), cx("Function")));
     out.add(Triple::label(fi.clone(), &func.name));
-    out.add(Triple::new(fi.clone(), cx("definedIn"), file_iri(project, &f.path)));
+    let file = file_iri(project, &f.path);
+    out.add(Triple::new(fi.clone(), cx("definedIn"), file.clone()));
+    out.add(Triple::new(fi.clone(), containment::in_file(), file));
     out.add(Triple::new(fi.clone(), cx("signature"), lit(&func.signature)));
     out.add(Triple::new(fi.clone(), cx("returnType"), lit(&func.return_type)));
     out.add(Triple::new(
