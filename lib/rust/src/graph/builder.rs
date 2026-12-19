@@ -215,6 +215,11 @@ impl GraphBuilder {
             AstNode::Static(s) => self.process_static(s, parent_iri),
             AstNode::TypeAlias(t) => self.process_type_alias(t, parent_iri),
             AstNode::Macro(m) => self.process_macro(m, parent_iri),
+            AstNode::FileDoc(d) => {
+                // The parent of a top-level node is its file.
+                self.triples.add(Triple::new(parent_iri.clone(), metadata::documentation(), Literal::string(&d.text)));
+                Ok(())
+            }
         }
     }
 
@@ -466,6 +471,10 @@ impl GraphBuilder {
                 metadata::documentation(),
                 Literal::string(doc),
             ));
+        }
+
+        if let Some(loc) = &variant.location {
+            self.add_location_triples(&variant_iri, loc);
         }
 
         // Process variant fields
@@ -1433,6 +1442,28 @@ mod tests {
         assert!(has(&facts("/impl/inherent-for-Server/fn/Stop"), "startLine \"12\""));
     }
 
+    fn graph_of(files: &[(&str, &str)]) -> String {
+        let parser = crate::parser::MultiLanguageParser::new().unwrap();
+        let mut nodes = Vec::new();
+        for (path, src) in files {
+            nodes.extend(parser.parse_file(std::path::Path::new(path), src).unwrap());
+        }
+        GraphBuilder::new("p").build_from_ast(&nodes).unwrap().to_ntriples()
+    }
+
+    #[test]
+    fn a_file_doc_is_stated_on_the_file_node() {
+        let nt = graph_of(&[("src/lib.rs", "//! Top.\npub fn f() {}\n")]);
+        assert!(nt.contains("/file/src/lib.rs> <http://example.org/code/documentation> \"Top.\""), "{nt}");
+    }
+
+    #[test]
+    fn an_enum_variant_has_its_lines() {
+        let nt = graph_of(&[("src/lib.rs", "pub enum E {\n    A,\n    B {\n        x: u8,\n    },\n}\n")]);
+        assert!(nt.contains("/variant/B> <http://example.org/code/startLine> \"3\""), "{nt}");
+        assert!(nt.contains("/variant/B> <http://example.org/code/endLine> \"5\""), "{nt}");
+    }
+
     fn func_at(name: &str, file: &str, line: usize) -> AstNode {
         AstNode::Function(FunctionNode {
             name: name.to_string(), visibility: crate::parser::Visibility::Public, generics: vec![], parameters: vec![],
@@ -1586,5 +1617,12 @@ mod tests {
             t.object.to_string().contains("TypeParameter")
         });
         assert!(has_type_param);
+    }
+
+    #[test]
+    fn an_enum_variant_keeps_its_doc() {
+        let nt = graph_of(&[("src/lib.rs", "pub enum E {\n    /// The first.\n    A,\n    B,\n}\n")]);
+        assert!(nt.contains("/variant/A> <http://example.org/code/documentation> \"The first.\""), "{nt}");
+        assert!(!nt.contains("/variant/B> <http://example.org/code/documentation>"), "{nt}");
     }
 }

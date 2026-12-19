@@ -1,0 +1,22 @@
+{
+  "@context": {
+    "@vocab": "https://ontosys.io/ns/code#",
+    "type": "@type",
+    "id": "@id",
+    "startLine": "http://example.org/code/startLine",
+    "endLine": "http://example.org/code/endLine",
+    "path": "http://example.org/code/filePath",
+    "fileOf": { "@reverse": "http://example.org/code/hasFile", "@type": "@id" },
+    "inFile": { "@type": "@id" },
+    "documents": { "@type": "@id" },
+    "precedes": { "@type": "@id" },
+    "commentsInside": { "@type": "@id" },
+    "position": { "@type": "@vocab" },
+    "kind": { "@type": "@vocab", "@container": "@set" },
+    "unlinkedBecause": { "@type": "@vocab" },
+    "mentionsPerson": { "@type": "@id", "@container": "@set" },
+    "sameRunAs": { "@type": "@id" },
+    "ofBuild": { "@type": "@id" },
+    "submoduleNotRead": { "@type": "@id" }
+  }
+}

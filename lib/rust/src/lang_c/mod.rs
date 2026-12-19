@@ -93,6 +93,7 @@ pub struct CPrototype {
     pub name: String,
     pub signature: String,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +101,9 @@ pub struct CField {
     pub name: String,
     pub type_text: String,
     pub comment: Option<String>,
+    /// The lines of its declaration (`int a, b;` gives both fields the same)
+    pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,15 +113,26 @@ pub struct CStruct {
     pub fields: Vec<CField>,
     pub comment: Option<String>,
     pub line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CEnumMember {
+    pub name: String,
+    /// The value's text, empty when none is written
+    pub value: String,
+    pub comment: Option<String>,
+    pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CEnum {
     pub name: String,
-    /// (name, value text, comment)
-    pub members: Vec<(String, String, Option<String>)>,
+    pub members: Vec<CEnumMember>,
     pub comment: Option<String>,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,6 +140,7 @@ pub struct CTypedef {
     pub name: String,
     pub text: String,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +149,8 @@ pub struct CMacro {
     pub params: Option<String>,
     pub value: String,
     pub line: usize,
+    /// Its last line, continuation lines included
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +159,7 @@ pub struct CGlobal {
     pub type_text: String,
     pub is_static: bool,
     pub line: usize,
+    pub end_line: usize,
 }
 
 
@@ -217,12 +236,12 @@ pub fn extract_with(parser: &mut Parser, rel_path: &str, raw: &str, macros: Opti
         }
     }
 
-    walk_top(root, b, original, &mut file);
+    walk_top(root, b, raw.as_bytes(), original, &mut file);
     let regions = conditional_regions(raw);
     for f in &mut file.functions {
         f.conditional = regions.iter().any(|(a, z)| *a <= f.start_line && f.start_line <= *z);
     }
-    collect_types(root, b, &mut file);
+    collect_types(root, b, raw.as_bytes(), &mut file);
     if let Some(lists) = macros {
         reclassify_macro_loops(&mut file, raw.as_bytes(), b, lists);
     }
@@ -241,13 +260,13 @@ pub fn extract_with(parser: &mut Parser, rel_path: &str, raw: &str, macros: Opti
 // Top level
 // ----------------------------------------------------------------------------
 
-fn walk_top(node: Node, b: &[u8], original: Option<&[u8]>, file: &mut CFile) {
+fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mut CFile) {
     let mut c = node.walk();
     let children: Vec<Node> = node.named_children(&mut c).collect();
     for ch in children {
         match ch.kind() {
             "function_definition" => {
-                if let Some(f) = function(ch, b, original) {
+                if let Some(f) = function(ch, b, raw, original) {
                     file.functions.push(f);
                 }
             }
@@ -258,32 +277,94 @@ fn walk_top(node: Node, b: &[u8], original: Option<&[u8]>, file: &mut CFile) {
                     file.includes.insert(t.to_string());
                 }
             }
-            "preproc_def" => {
+            "preproc_def" | "preproc_function_def" => {
                 if let Some(n) = ch.child_by_field_name("name") {
-                    file.macros.push(CMacro {
-                        name: text(n, b).to_string(),
-                        params: None,
-                        value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                        line: ch.start_position().row + 1,
-                    });
-                }
-            }
-            "preproc_function_def" => {
-                if let Some(n) = ch.child_by_field_name("name") {
-                    file.macros.push(CMacro {
-                        name: text(n, b).to_string(),
-                        params: ch.child_by_field_name("parameters").map(|p| norm_ws(text(p, b))),
-                        value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                        line: ch.start_position().row + 1,
-                    });
+                    file.macros.push(define(ch, n, b, raw));
                 }
             }
             "expression_statement" => top_level_call(ch, b, file),
             "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "preproc_elifdef"
-            | "linkage_specification" | "declaration_list" | "ERROR" => walk_top(ch, b, original, file),
+            | "linkage_specification" | "declaration_list" | "ERROR" => walk_top(ch, b, raw, original, file),
             _ => {}
         }
     }
+}
+
+/// A `#define`, read to its last line as the C preprocessor reads it.
+/// tree-sitter-c ends one at a block comment that more of the definition
+/// follows (a backslash continuation, or code on the same line); the end is
+/// then the preprocessor's, and the value runs on to it, the comment kept.
+/// A define the parse already ends right keeps its value as parsed.
+fn define(ch: Node, name: Node, b: &[u8], raw: &[u8]) -> CMacro {
+    let params = ch.child_by_field_name("parameters");
+    let value = ch.child_by_field_name("value");
+    let mut text_value = value.map(|v| norm_ws(text(v, b))).unwrap_or_default();
+    let first = ch.start_byte();
+    let end = directive_end(raw, first);
+    let line = ch.start_position().row + 1;
+    let end_line = last_line(ch).max(line + raw[first..end].iter().filter(|&&c| c == b'\n').count());
+    let tail = value.or(params).unwrap_or(name).end_byte();
+    if b.get(tail..end).is_some_and(|rest| !only_comments_and_space(rest)) {
+        let from = value.map_or(tail, |v| v.start_byte());
+        text_value = norm_ws(&String::from_utf8_lossy(&b[from..end]));
+    }
+    CMacro { name: text(name, b).to_string(), params: params.map(|p| norm_ws(text(p, b))), value: text_value, line, end_line }
+}
+
+/// The end (the byte before its last newline) of the directive whose line
+/// starts at `start`, as the C preprocessor reads it: a backslash-newline
+/// continues it, and so does a block comment still open at a line's end.
+/// Quotes are skipped, so a `/*` inside a string opens nothing.
+fn directive_end(raw: &[u8], start: usize) -> usize {
+    let mut at = start;
+    let mut in_block = false;
+    loop {
+        let line_end = raw[at..].iter().position(|&c| c == b'\n').map_or(raw.len(), |p| at + p);
+        let line = &raw[at..line_end];
+        let mut j = 0;
+        while j < line.len() {
+            if in_block {
+                match line[j..].windows(2).position(|w| w == b"*/") {
+                    Some(k) => (in_block, j) = (false, j + k + 2),
+                    None => j = line.len(),
+                }
+            } else if line[j..].starts_with(b"//") {
+                break;
+            } else if line[j..].starts_with(b"/*") {
+                (in_block, j) = (true, j + 2);
+            } else if matches!(line[j], b'"' | b'\'') {
+                let quote = line[j];
+                j += 1;
+                while j < line.len() && line[j] != quote {
+                    j += if line[j] == b'\\' { 2 } else { 1 };
+                }
+                j += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if line_end == raw.len() || !(in_block || line.trim_ascii_end().ends_with(b"\\")) {
+            return line_end;
+        }
+        at = line_end + 1;
+    }
+}
+
+/// Whether these bytes hold nothing but whitespace, backslashes and comments.
+fn only_comments_and_space(s: &[u8]) -> bool {
+    let mut j = 0;
+    while j < s.len() {
+        if s[j].is_ascii_whitespace() || s[j] == b'\\' {
+            j += 1;
+        } else if s[j..].starts_with(b"/*") {
+            j = s[j + 2..].windows(2).position(|w| w == b"*/").map_or(s.len(), |k| j + 2 + k + 2);
+        } else if s[j..].starts_with(b"//") {
+            j = s[j..].iter().position(|&c| c == b'\n').map_or(s.len(), |k| j + k);
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn top_level_call(node: Node, b: &[u8], file: &mut CFile) {
@@ -327,6 +408,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                         name,
                         signature: norm_ws(text(node, b).trim_end_matches(';')),
                         line: node.start_position().row + 1,
+                        end_line: last_line(node),
                     });
                 }
             }
@@ -343,6 +425,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                     type_text: norm_ws(&format!("{} {}", text(t, b), decl_text)),
                     is_static,
                     line: node.start_position().row + 1,
+                    end_line: last_line(node),
                 });
             }
         }
@@ -353,7 +436,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
 // Functions
 // ----------------------------------------------------------------------------
 
-fn function(node: Node, b: &[u8], original: Option<&[u8]>) -> Option<CFunction> {
+fn function(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>) -> Option<CFunction> {
     let mut d = node.child_by_field_name("declarator")?;
     while d.kind() != "function_declarator" {
         d = d.child_by_field_name("declarator")?;
@@ -407,7 +490,7 @@ fn function(node: Node, b: &[u8], original: Option<&[u8]>) -> Option<CFunction> 
         signature,
         start_line: node.start_position().row + 1,
         end_line: node.end_position().row + 1,
-        comment: leading_comment(node, b),
+        comment: leading_comment(node, b, raw),
         complexity: 1,
         ..Default::default()
     };
@@ -488,7 +571,7 @@ fn call(n: Node, b: &[u8], f: &mut CFunction) {
 // Types (structs, unions, enums, typedefs) — anywhere outside function bodies
 // ----------------------------------------------------------------------------
 
-fn collect_types(root: Node, b: &[u8], file: &mut CFile) {
+fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -497,13 +580,14 @@ fn collect_types(root: Node, b: &[u8], file: &mut CFile) {
                 if let Some(body) = n.child_by_field_name("body") {
                     if let Some(name) = type_name(n, b) {
                         let mut fields = Vec::new();
-                        collect_fields(body, b, &mut fields);
+                        collect_fields(body, b, raw, &mut fields);
                         file.structs.push(CStruct {
                             name,
                             is_union: n.kind() == "union_specifier",
                             fields,
-                            comment: leading_comment(decl_owner(n), b),
+                            comment: leading_comment(decl_owner(n), b, raw),
                             line: n.start_position().row + 1,
+                            end_line: last_line(n),
                         });
                     }
                 }
@@ -516,19 +600,22 @@ fn collect_types(root: Node, b: &[u8], file: &mut CFile) {
                         for e in body.named_children(&mut c) {
                             if e.kind() == "enumerator" {
                                 if let Some(nn) = e.child_by_field_name("name") {
-                                    members.push((
-                                        text(nn, b).to_string(),
-                                        e.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                                        leading_comment(e, b).or_else(|| trailing_comment(e, b)),
-                                    ));
+                                    members.push(CEnumMember {
+                                        name: text(nn, b).to_string(),
+                                        value: e.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
+                                        comment: leading_comment(e, b, raw).or_else(|| trailing_comment(e, b)),
+                                        line: e.start_position().row + 1,
+                                        end_line: last_line(e),
+                                    });
                                 }
                             }
                         }
                         file.enums.push(CEnum {
                             name,
                             members,
-                            comment: leading_comment(decl_owner(n), b),
+                            comment: leading_comment(decl_owner(n), b, raw),
                             line: n.start_position().row + 1,
+                            end_line: last_line(n),
                         });
                     }
                 }
@@ -544,6 +631,7 @@ fn collect_types(root: Node, b: &[u8], file: &mut CFile) {
                                 name,
                                 text: norm_ws(text(n, b).trim_end_matches(';')),
                                 line: n.start_position().row + 1,
+                                end_line: last_line(n),
                             });
                         }
                     }
@@ -557,14 +645,14 @@ fn collect_types(root: Node, b: &[u8], file: &mut CFile) {
     }
 }
 
-fn collect_fields(list: Node, b: &[u8], out: &mut Vec<CField>) {
+fn collect_fields(list: Node, b: &[u8], raw: &[u8], out: &mut Vec<CField>) {
     let mut c = list.walk();
     let kids: Vec<Node> = list.named_children(&mut c).collect();
     for fd in kids {
         match fd.kind() {
             "field_declaration" => {
                 let ty = fd.child_by_field_name("type").map(|t| text(t, b)).unwrap_or("");
-                let comment = leading_comment(fd, b).or_else(|| trailing_comment(fd, b));
+                let comment = leading_comment(fd, b, raw).or_else(|| trailing_comment(fd, b));
                 let mut c2 = fd.walk();
                 let decls: Vec<Node> = fd.children_by_field_name("declarator", &mut c2).collect();
                 for d in decls {
@@ -574,12 +662,14 @@ fn collect_fields(list: Node, b: &[u8], out: &mut Vec<CField>) {
                             name: text(nn, b).to_string(),
                             type_text: norm_ws(&format!("{} {}", ty, rest)),
                             comment: comment.clone(),
+                            line: fd.start_position().row + 1,
+                            end_line: last_line(fd),
                         });
                     }
                 }
             }
             "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "preproc_elifdef" => {
-                collect_fields(fd, b, out)
+                collect_fields(fd, b, raw, out)
             }
             _ => {}
         }
@@ -613,6 +703,17 @@ fn decl_owner(n: Node) -> Node {
 // ----------------------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------------------
+
+/// The 1-based line `n` ends on. A node that takes in its line's newline
+/// (a `#define`) ends on the line before the one its end points to.
+fn last_line(n: Node) -> usize {
+    let e = n.end_position();
+    if e.column == 0 && e.row > n.start_position().row {
+        e.row
+    } else {
+        e.row + 1
+    }
+}
 
 fn text<'a>(n: Node, b: &'a [u8]) -> &'a str {
     n.utf8_text(b).unwrap_or("")
@@ -688,23 +789,137 @@ fn strip_span(outer_text: &str, outer: Node, inner: &Node, _b: &[u8]) -> String 
     }
 }
 
-/// The comment block that ends on the line directly above `n` (or one blank line above).
-fn leading_comment(n: Node, b: &[u8]) -> Option<String> {
-    let prev = n.prev_sibling()?;
-    if prev.kind() != "comment" {
-        return None;
-    }
-    let gap = n.start_position().row.saturating_sub(prev.end_position().row);
-    if gap > 2 {
-        return None;
-    }
-    // A comment sharing a line with the previous item is that item's trailing comment.
-    if let Some(pp) = prev.prev_sibling() {
-        if pp.kind() != "comment" && pp.end_position().row == prev.start_position().row {
+/// The doc of declaration `n`: the whole run of comments that ends on the
+/// line directly above its head, or with at most one blank line and the
+/// opening lines of the guards `n` opens between them. The head is `n` with
+/// the lines above it that the parse did not see and that are code as
+/// written: an attribute macro the prepass erased (`NOINLINE` where
+/// `#define NOINLINE __attribute__((noinline))`), or a column-0 macro line the
+/// re-parse blanked (`JEMALLOC_FORMAT_PRINTF(2, 3)`). `n` opens a guard (an
+/// `#if`, `#ifdef` or `#ifndef`) when it is the guard's first child after
+/// its condition; nested guards are walked the same way. Any other
+/// preprocessor line between the run and the head ends it.
+///
+/// In a run each comment starts its own line and starts on the line after the
+/// one before it ends. A comment with code before it on its line is that
+/// code's trailing comment and never joins. The cleaned texts are joined with
+/// one space, top first. `raw` is the text as written, `b` the text parsed;
+/// they have the same length.
+fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
+    let raw = if raw.len() == b.len() { raw } else { b };
+    // The guards `n` opens, innermost first: the first row of each and the
+    // byte its line starts at, and the last row of its condition.
+    let mut guards = Vec::new();
+    let mut top = n;
+    // Nothing to read unless a comment comes right before it (or before the
+    // guards it opens); the line scans below cost a long line's length each.
+    let nearest = loop {
+        let prev = top.prev_named_sibling()?;
+        if prev.kind() == "comment" {
+            break prev;
+        }
+        if !on_opening_guard_line(prev, raw) {
             return None;
         }
+        #[cfg(test)]
+        tests::GUARD_LOOKUPS.with(|n| n.set(n.get() + 1));
+        let guard = top.parent().filter(|p| guard_condition(*p) == Some(prev))?;
+        let p = guard.start_position();
+        guards.push((p.row, guard.start_byte() - p.column, prev.end_position().row));
+        top = guard;
+    };
+    // A comment that ends on the row the declaration (or its outermost
+    // guard) starts on is code's trailing comment, never the run's.
+    if nearest.end_position().row >= top.start_position().row {
+        return None;
     }
-    clean_comment(text(prev, b))
+    let mut head = line_start(b, n.start_byte());
+    let mut head_row = n.start_position().row;
+    while let Some((s, e)) = line_above(b, head) {
+        let unseen = is_blank(&b[s..e]) && !is_blank(&raw[s..e]) && !raw[s..e].trim_ascii_start().starts_with(b"#");
+        if !unseen {
+            break;
+        }
+        head = s;
+        head_row -= 1;
+    }
+    // Between the run and the head: the guards' lines and one blank line.
+    // A re-parse blanks every conditional line, so there the guard lines are
+    // the opening ones the text shows.
+    let (mut below, mut at, mut blank) = (head_row, head, false);
+    loop {
+        if let Some(&(row, start, _)) = guards.iter().find(|g| g.2 + 1 == below) {
+            (below, at) = (row, start);
+            continue;
+        }
+        let Some((s, e)) = line_above(b, at) else { break };
+        if is_blank(&b[s..e]) && opens_guard(&raw[s..e]) {
+            (below, at) = (below - 1, s);
+        } else if !blank && is_blank(&raw[s..e]) {
+            (below, at, blank) = (below - 1, s, true);
+        } else {
+            break;
+        }
+    }
+    let mut run = Vec::new();
+    let mut cur = Some(nearest);
+    while let Some(c) = cur {
+        if c.kind() != "comment" || c.end_position().row + 1 != below || !starts_own_line(c, raw) {
+            break;
+        }
+        run.push(c);
+        below = c.start_position().row;
+        cur = c.prev_named_sibling();
+    }
+    let texts: Vec<String> = run.iter().rev().filter_map(|c| clean_comment(text(*c, b))).collect();
+    (!texts.is_empty()).then(|| texts.join(" "))
+}
+
+/// Whether `n` starts on an `#if`, `#ifdef` or `#ifndef` line (any spacing
+/// after the `#`). Its line start comes from its column, so no line is
+/// scanned.
+fn on_opening_guard_line(n: Node, raw: &[u8]) -> bool {
+    opens_guard(&raw[n.start_byte() - n.start_position().column..])
+}
+
+/// Whether a line is an `#if`, `#ifdef` or `#ifndef` line, any spacing
+/// around the `#`.
+fn opens_guard(line: &[u8]) -> bool {
+    line.trim_ascii_start().strip_prefix(b"#").is_some_and(|d| d.trim_ascii_start().starts_with(b"if"))
+}
+
+/// The node an `#if` or `#ifdef`/`#ifndef` guard's opening line ends with:
+/// its condition, or the name it tests.
+fn guard_condition(n: Node) -> Option<Node> {
+    match n.kind() {
+        "preproc_if" => n.child_by_field_name("condition"),
+        "preproc_ifdef" => n.child_by_field_name("name"),
+        _ => None,
+    }
+}
+
+/// Where the line holding byte `at` starts.
+fn line_start(b: &[u8], at: usize) -> usize {
+    #[cfg(test)]
+    tests::LINE_SCANS.with(|n| n.set(n.get() + 1));
+    b[..at.min(b.len())].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
+}
+
+/// The bytes of the line above the one that starts at `start`, without its
+/// newline.
+fn line_above(b: &[u8], start: usize) -> Option<(usize, usize)> {
+    let end = start.checked_sub(1)?;
+    Some((line_start(b, end), end))
+}
+
+fn is_blank(line: &[u8]) -> bool {
+    line.iter().all(|c| c.is_ascii_whitespace())
+}
+
+/// Only whitespace precedes `n` on its line.
+fn starts_own_line(n: Node, b: &[u8]) -> bool {
+    let start = n.start_byte().min(b.len());
+    is_blank(&b[line_start(b, start)..start])
 }
 
 fn trailing_comment(n: Node, b: &[u8]) -> Option<String> {
@@ -715,7 +930,8 @@ fn trailing_comment(n: Node, b: &[u8]) -> Option<String> {
     None
 }
 
-/// Strip comment syntax and decoration, collapse whitespace.
+/// Strip comment syntax and decoration, collapse whitespace. The text is kept
+/// whole, however long.
 pub fn clean_comment(raw: &str) -> Option<String> {
     let body = raw
         .trim()
@@ -734,7 +950,7 @@ pub fn clean_comment(raw: &str) -> Option<String> {
     if s.is_empty() {
         None
     } else {
-        Some(s.chars().take(4000).collect())
+        Some(s)
     }
 }
 
@@ -988,6 +1204,14 @@ pub fn loop_macros_as_while(src: &str, names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this thread scanned back to a line's start.
+        pub(super) static LINE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many times this thread looked up a node's parent to see whether
+        /// the node opens a guard.
+        pub(super) static GUARD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     pub(crate) const CHARACTERIZATION: &str = r#"
 int sum_of_primes(int max) { int total = 0; for (int i = 1; i <= max; ++i) { for (int j = 2; j < i; ++j) { if (i % j == 0) { goto next; } } total += i; next:; } return total; }
 const char *get_words(int n) { switch (n) { case 1: return "one"; case 2: return "two"; default: return "lots"; } }
@@ -1152,6 +1376,151 @@ add_checked(int a, int b)
         assert_eq!(fun.complexity, 2);
     }
 
+    fn parse(src: &str) -> CFile {
+        extract(&mut new_parser(), "t.c", src, None)
+    }
+
+    #[test]
+    fn a_comment_run_is_taken_whole() {
+        let f = parse("// one\n// two\n/* three */\nint f(void) { return 0; }\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("one two three"));
+    }
+
+    /// In C one blank line may stand between a comment run and the
+    /// declaration it documents.
+    #[test]
+    fn one_blank_line_is_allowed_in_c() {
+        let f = parse("/* far */\n\nint f(void) { return 0; }\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("far"));
+    }
+
+    /// A declaration with no comment right before it costs no line scan:
+    /// thousands of fields on one generated line stay linear.
+    #[test]
+    fn no_line_is_scanned_when_nothing_above_is_a_comment() {
+        let fields: String = (0..3000).map(|i| format!("int f{i}; ")).collect();
+        let src = format!("struct s {{ {fields}}};\nenum e {{ {} }};\nint g(void) {{ return 0; }}\n", (0..3000).map(|i| format!("M{i},")).collect::<String>());
+        LINE_SCANS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!((f.structs[0].fields.len(), f.enums[0].members.len()), (3000, 3000));
+        assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
+    }
+
+    /// A comment that ends on the row its declaration starts on can never be
+    /// in the declaration's run, so finding that costs no line scan: 3,000
+    /// fields, each with a trailing comment, on one line.
+    #[test]
+    fn a_trailing_comment_on_the_declarations_row_costs_no_scan() {
+        let fields: String = (0..3000).map(|i| format!("int f{i}; /* c{i} */ ")).collect();
+        let src = format!("struct s {{ {fields}}};\n");
+        LINE_SCANS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!(f.structs[0].fields.len(), 3000);
+        assert_eq!(f.structs[0].fields[2999].comment.as_deref(), Some("c2999"));
+        assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
+    }
+
+    /// An enum member's leading comment wins over its trailing one. A's
+    /// trailing comment comes after its comma, so it never counts (see the
+    /// next test); B is the last member and C's comment comes before its
+    /// comma, so both of them have a trailing comment that would win if it
+    /// were tried first.
+    #[test]
+    fn an_enum_members_leading_comment_wins_over_its_trailing_one() {
+        let f = parse(
+            "enum e {\n  /* lead A */\n  A, /* tail A */\n  /* lead C */\n  C /* tail C */,\n  /* lead B */\n  B /* tail B */\n};\n",
+        );
+        let m = &f.enums[0].members;
+        assert_eq!(m[0].comment.as_deref(), Some("lead A"));
+        assert_eq!(m[1].comment.as_deref(), Some("lead C"));
+        assert_eq!(m[2].comment.as_deref(), Some("lead B"));
+    }
+
+    /// The same member with no leading comment: its trailing comment, before
+    /// the comma, is its doc. So C above is a member whose order is tested.
+    #[test]
+    fn a_trailing_comment_before_the_comma_is_a_members_doc() {
+        let f = parse("enum e {\n  C /* tail C */,\n  B\n};\n");
+        assert_eq!(f.enums[0].members[0].comment.as_deref(), Some("tail C"));
+    }
+
+    /// What happens today: a member's trailing comment is its doc only when no
+    /// comma comes between. tree-sitter-c puts the comma right after the
+    /// member, so `A, /* about A */` gives A nothing, while the last member,
+    /// written with no comma, keeps `/* about B */`.
+    #[test]
+    fn an_enum_members_trailing_comment_counts_only_with_no_comma_between() {
+        let f = parse("enum e {\n  A, /* about A */\n  B /* about B */\n};\n");
+        let m = &f.enums[0].members;
+        assert_eq!(m[0].comment, None);
+        assert_eq!(m[1].comment.as_deref(), Some("about B"));
+    }
+
+    /// A column-0 `NAME(args)` line the re-parse blanks (here the file
+    /// re-parses for its broken else-if chain) is part of the head.
+    #[test]
+    fn a_column_0_macro_line_the_reparse_blanks_is_part_of_the_head() {
+        let src = "int a(int t)\n{\n\tif (t == 1)\n\t\treturn 1;\n#ifdef A\n\telse if (t == 2)\n\t\treturn 2;\n#endif\n\telse\n\t\treturn 0;\n}\n/* doc */\nJEMALLOC_FORMAT_PRINTF(2, 3)\nstatic void f(const char *fmt, ...) { }\n";
+        assert!(flatten_for_reparse(src).contains("\n                            \nstatic void f"), "the re-parse blanks the line");
+        let f = parse(src);
+        assert_eq!(f.parse_errors, 0, "the re-parse is the parse kept");
+        let fun = f.functions.iter().find(|x| x.name == "f").unwrap();
+        assert_eq!((fun.start_line, fun.comment.as_deref()), (14, Some("doc")));
+    }
+
+    #[test]
+    fn two_blank_lines_end_the_run() {
+        let f = parse("/* far */\n\n\nint f(void) { return 0; }\n");
+        assert_eq!(f.functions[0].comment, None);
+    }
+
+    /// A line the parse does not see (an attribute macro the prepass erases)
+    /// is part of the declaration's head: the comment above it is the doc,
+    /// with one blank line allowed above the head as anywhere.
+    #[test]
+    fn an_attribute_line_is_part_of_the_head() {
+        for src in [
+            "#define NOINLINE __attribute__((noinline))\n/* doc */\nNOINLINE\nint f(void) { return 0; }\n",
+            "#define NOINLINE __attribute__((noinline))\n/* doc */\n\nNOINLINE\nint f(void) { return 0; }\n",
+        ] {
+            let lists = prepass::derive_macros(&[("t.c".to_string(), src.to_string())]);
+            let f = extract(&mut new_parser(), "t.c", src, Some(&lists));
+            assert_eq!(f.functions[0].comment.as_deref(), Some("doc"), "{src:?}");
+        }
+    }
+
+    /// When a re-parse blanks every conditional line, an opening guard line
+    /// is still looked through and any other conditional line still ends the
+    /// run.
+    #[test]
+    fn a_guard_line_a_reparse_blanks_is_still_a_guard_line() {
+        // The else-if chain broken by `#ifdef A` makes the file re-parse with
+        // every conditional line blanked.
+        let broken = "int a(int t)\n{\n\tif (t == 1)\n\t\treturn 1;\n#ifdef A\n\telse if (t == 2)\n\t\treturn 2;\n#endif\n\telse\n\t\treturn 0;\n}\n";
+        let doc = |tail: &str| {
+            let f = parse(&format!("{broken}{tail}"));
+            f.functions.iter().find(|x| x.name == "f").unwrap().comment.clone()
+        };
+        assert_eq!(doc("/* doc */\n#ifdef X\n\n#  if Y\nint f(void) { return 0; }\n#endif\n#endif\n").as_deref(), Some("doc"));
+        assert_eq!(doc("#ifdef X\n/* doc */\n#else\nint f(void) { return 0; }\n#endif\n"), None);
+        assert_eq!(doc("#ifdef X\n/* doc */\n#endif\nint f(void) { return 0; }\n"), None);
+    }
+
+    #[test]
+    fn a_long_comment_is_not_cut() {
+        let body = "x".repeat(5000);
+        let f = parse(&format!("/* {body} */\nint f(void) {{ return 0; }}\n"));
+        assert_eq!(f.functions[0].comment.as_ref().map(|c| c.len()), Some(5000));
+    }
+
+    #[test]
+    fn a_field_keeps_its_same_line_comment_when_it_has_no_leading_one() {
+        let f = parse("struct s {\n  int a; /* the a */\n  /* lead */\n  int b; /* tail */\n};\n");
+        let fields = &f.structs[0].fields;
+        assert_eq!(fields[0].comment.as_deref(), Some("the a"));
+        assert_eq!(fields[1].comment.as_deref(), Some("lead"));
+    }
+
     #[test]
     fn body_hash_ignores_comments_and_whitespace() {
         let a = "int f(void) { return 1; }";
@@ -1160,5 +1529,263 @@ add_checked(int a, int b)
         let h = |s| extract(&mut new_parser(), "x.c", s, None).functions[0].body_hash.clone();
         assert_eq!(h(a), h(b));
         assert_ne!(h(a), h(c));
+    }
+
+    #[test]
+    fn a_parser_that_cannot_parse_gives_one_error_and_nothing_else() {
+        let f = extract_with(&mut Parser::new(), "t.c", "int f(void) { return 0; }\n", None, true);
+        assert_eq!((f.parse_errors, f.functions.len()), (1, 0));
+    }
+
+    /// Flattening blanks the column-0 `BAR(int a)` line, the function's own
+    /// name: that re-parse has more errors, so the first parse is kept.
+    #[test]
+    fn a_reparse_no_cleaner_than_the_first_is_not_taken() {
+        let src = "static int\nBAR(int a)\n{ return a; }\nint g( {\n";
+        let f = parse(src);
+        assert_eq!(f.parse_errors, 1);
+        assert_eq!(f.functions.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["BAR"]);
+    }
+
+    #[test]
+    fn an_empty_file_has_no_header_comment() {
+        let f = parse("");
+        assert_eq!((f.header_comment.as_deref(), f.parse_errors), (None, 0));
+    }
+
+    #[test]
+    fn a_parenthesized_function_name_is_not_taken() {
+        assert!(parse("int (f)(void) { return 0; }\n").functions.is_empty());
+    }
+
+    #[test]
+    fn fields_inside_conditionals_are_collected() {
+        let f = parse("struct S {\n  int a;\n#ifdef X\n  int b;\n#endif\n};\n");
+        let fields: Vec<(&str, usize)> = f.structs[0].fields.iter().map(|x| (x.name.as_str(), x.line)).collect();
+        assert_eq!(fields, [("a", 2), ("b", 4)]);
+    }
+
+    #[test]
+    fn a_declaration_with_no_declarator_names_nothing() {
+        let f = parse("struct S;\n");
+        assert!(f.globals.is_empty() && f.top_level_calls.is_empty() && f.structs.is_empty());
+    }
+
+    /// `FOO(bar);` parses as a call; with a storage class it parses as a
+    /// declaration of `bar` with type `FOO`. Both are macro calls.
+    #[test]
+    fn a_macro_call_at_file_scope_is_a_call_not_a_variable() {
+        let f = parse("FOO(bar);\nstatic DEFINE_MUTEX(lock);\n");
+        assert!(f.globals.is_empty());
+        let calls: Vec<(String, String)> = f.top_level_calls.into_iter().collect();
+        assert_eq!(calls, [("DEFINE_MUTEX".to_string(), "lock".to_string()), ("FOO".to_string(), "bar".to_string())]);
+    }
+
+    #[test]
+    fn extern_and_header_variables_are_not_globals() {
+        let globals = |path: &str, src: &str| extract(&mut new_parser(), path, src, None).globals.len();
+        assert_eq!(globals("t.c", "int x;\n"), 1);
+        assert_eq!(globals("t.c", "extern int x;\n"), 0);
+        assert_eq!(globals("t.h", "int x;\n"), 0);
+    }
+
+    #[test]
+    fn an_unnamed_parameter_keeps_its_type_and_a_comment_is_no_parameter() {
+        let f = parse("void f(int *, int a /* the a */) {}\n");
+        let params: Vec<(&str, &str)> = f.functions[0].params.iter().map(|p| (p.name.as_str(), p.type_text.as_str())).collect();
+        assert_eq!(params, [("", "int *"), ("a", "int")]);
+    }
+
+    #[test]
+    fn anonymous_enums_and_enum_references_are_no_enums() {
+        let f = parse("enum { A, B };\nenum E e;\n");
+        assert!(f.enums.is_empty());
+        assert_eq!(f.globals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["e"]);
+    }
+
+    #[test]
+    fn a_typedef_with_a_body_is_its_type_not_a_typedef() {
+        let f = parse("typedef struct { int a; } T;\n");
+        assert_eq!(f.structs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["T"]);
+        assert!(f.typedefs.is_empty());
+    }
+
+    #[test]
+    fn a_comment_of_rules_only_is_no_comment() {
+        assert_eq!(clean_comment("/* ======== */"), None);
+        assert_eq!(parse("int x;\n/* ---- */\nint f(void) { return 0; }\n").functions[0].comment, None);
+    }
+
+    /// tree-sitter-c ends a `#define` at a block comment that more of the
+    /// definition follows; the preprocessor reads on to the last continuation
+    /// line, and so does the macro's end and its value.
+    #[test]
+    fn a_macro_ends_at_its_last_continuation_line_past_a_comment() {
+        let f = parse("#define set(ci,st)  \\\n  check(((st) & 7) == (st),   /* must fit */  \\\n            ((ci)->s = (st)))\n\nint after;\n");
+        let m = f.macros.iter().find(|m| m.name == "set").unwrap();
+        assert_eq!((m.line, m.end_line), (1, 3));
+        assert_eq!(m.value, "check(((st) & 7) == (st), /* must fit */ \\ ((ci)->s = (st)))");
+        let f = parse("#define X 1 /* c */ \\\n  + 2\nint y;\n");
+        assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (2, "1 /* c */ \\ + 2"));
+    }
+
+    /// Code after a comment on a define's last line is part of the value
+    /// even when the line count was right.
+    #[test]
+    fn a_macro_value_goes_on_past_a_comment_on_its_line() {
+        let f = parse("#define X 1 /* c */ + 2\n#define Y 1 /* multi\n line */ + 2\nint y;\n");
+        let got: Vec<(&str, usize, &str)> = f.macros.iter().map(|m| (m.name.as_str(), m.end_line, m.value.as_str())).collect();
+        assert_eq!(got, [("X", 1, "1 /* c */ + 2"), ("Y", 3, "1 /* multi line */ + 2")]);
+    }
+
+    /// A comment that ends the line, a plain continuation and a `//` comment
+    /// continued by a backslash were already read to the right end.
+    #[test]
+    fn macros_the_parse_ends_right_are_as_they_were() {
+        let f = parse("#define X 1 /* c */\n#define M(a) \\\n  (a)\n#define Y\n#define Z 1 // c \\\n 2\nint y;\n");
+        let got: Vec<(&str, usize, usize, &str)> = f.macros.iter().map(|m| (m.name.as_str(), m.line, m.end_line, m.value.as_str())).collect();
+        assert_eq!(got, [("M", 2, 3, "(a)"), ("X", 1, 1, "1"), ("Y", 4, 4, ""), ("Z", 5, 6, "1 // c \\ 2")]);
+    }
+
+    /// Quotes are skipped, escapes in them included, so a `/*` or `//` in a
+    /// string opens nothing; a `/*` inside a `//` comment opens nothing
+    /// either. A file can end inside a directive.
+    #[test]
+    fn a_directive_ends_where_the_preprocessor_ends_it() {
+        let end_line = |src: &str| src[..directive_end(src.as_bytes(), 0)].matches('\n').count() + 1;
+        assert_eq!(end_line("#define S \"a /* b\" 1\nint y;\n"), 1);
+        assert_eq!(end_line("#define Q \"\\\" /*\" 2\nint y;\n"), 1);
+        assert_eq!(end_line("#define C '\\'' /* c */ \\\n  + 3\nint y;\n"), 2);
+        assert_eq!(end_line("#define W 1 // a /* b\nint y;\n"), 1);
+        assert_eq!(end_line("#define B 1 /* a\n b */ + 2\nint y;\n"), 2);
+        assert_eq!(end_line("#define E 1 \\\n  + 2 \\"), 2);
+        assert_eq!(end_line("#define O 1 /* open\n"), 2);
+    }
+
+    /// A file that ends inside a define's continuation, with no newline.
+    #[test]
+    fn a_define_at_the_end_of_the_file_ends_there() {
+        let f = parse("int y;\n#define E 1 /* c */ \\\n  + 2 \\");
+        assert_eq!((f.macros[0].line, f.macros[0].end_line, f.macros[0].value.as_str()), (2, 3, "1 /* c */ \\ + 2 \\"));
+    }
+
+    #[test]
+    fn only_comments_and_space_are_nothing_more() {
+        assert!(only_comments_and_space(b" /* c */ // d\n  \\ /* open"));
+        assert!(!only_comments_and_space(b" /* c */ + 2"));
+        assert!(!only_comments_and_space(b" // d\n x"));
+    }
+
+    /// Only comments after the parsed value leave it as it is, a `//` one
+    /// included.
+    #[test]
+    fn comments_after_a_value_leave_it_as_parsed() {
+        let f = parse("#define V 1 /* c */ // d\nint y;\n");
+        assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (1, "1"));
+    }
+
+    /// A comment documents the declaration that opens the `#if`,
+    /// `#ifdef` or `#ifndef` lines below it, any spacing after the `#`.
+    #[test]
+    fn a_comment_documents_through_an_opening_guard() {
+        let f = parse("// bpo-42262 added Py_NewRef()\n#if PY_VERSION_HEX < 0x030A00A3 && !defined(Py_NewRef)\nstatic inline int _Py_NewRef(int o) { return o; }\n#endif\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("bpo-42262 added Py_NewRef()"));
+        let f = parse("/* the point */\n#  ifndef POINT\nstruct point { int x; };\n#  endif\n");
+        assert_eq!(f.structs[0].comment.as_deref(), Some("the point"));
+        let f = parse("struct s {\n  /* the size */\n#ifdef SIZED\n  int n;\n#endif\n};\n");
+        assert_eq!(f.structs[0].fields[0].comment.as_deref(), Some("the size"));
+    }
+
+    /// Nested guards are walked the same way, and a condition continued on a
+    /// second line is still the guard's line.
+    #[test]
+    fn nested_guards_are_walked_the_same_way() {
+        let f = parse("/* doc */\n#ifdef A\n#  ifndef B\n#if defined(C) && \\\n    defined(D)\nint f(void) { return 0; }\nint g(void) { return 1; }\n#endif\n#endif\n#endif\n");
+        assert_eq!(comments(&f), [("f", Some("doc")), ("g", None)]);
+    }
+
+    /// At most one blank line in all, above or below a guard line.
+    #[test]
+    fn one_blank_line_and_a_guard() {
+        for (src, want) in [
+            ("// doc\n\n#if A\nint f(void) { return 0; }\n#endif\n", Some("doc")),
+            ("// doc\n#if A\n\nint f(void) { return 0; }\n#endif\n", Some("doc")),
+            ("// doc\n#if A\n\n#ifdef B\nint f(void) { return 0; }\n#endif\n#endif\n", Some("doc")),
+            ("// doc\n\n#if A\n\nint f(void) { return 0; }\n#endif\n", None),
+            ("// doc\n\n\n#if A\nint f(void) { return 0; }\n#endif\n", None),
+        ] {
+            assert_eq!(parse(src).functions[0].comment.as_deref(), want, "{src}");
+        }
+    }
+
+    /// Any directive other than an opening guard ends the run: a `#define`
+    /// or an `#include` before the declaration, inside the guard or above it.
+    #[test]
+    fn a_define_between_ends_the_run() {
+        for src in [
+            "// doc\n#if A\n#define X 1\nint f(void) { return 0; }\n#endif\n",
+            "// doc\n#define X 1\n#if A\nint f(void) { return 0; }\n#endif\n",
+            "// doc\n#ifdef A\n#include <x.h>\nint f(void) { return 0; }\n#endif\n",
+        ] {
+            assert_eq!(parse(src).functions[0].comment, None, "{src}");
+        }
+    }
+
+    /// `#else`, `#elif` and `#endif` end the run: only the first branch's
+    /// first declaration opens the guard.
+    #[test]
+    fn an_else_or_endif_between_ends_the_run() {
+        let f = parse("// doc\n#if A\nint g(void) { return 1; }\n#else\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(comments(&f), [("f", None), ("g", Some("doc"))]);
+        let f = parse("// doc\n#if A\nint g(void) { return 1; }\n#elif B\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(comments(&f), [("f", None), ("g", Some("doc"))]);
+        for src in [
+            "// doc\n#if A\n#endif\nint f(void) { return 0; }\n",
+            "#if A\n// doc\n#endif\nint f(void) { return 0; }\n",
+            "// doc\n#if A\n#ifdef B\n#endif\nint f(void) { return 0; }\n#endif\n",
+        ] {
+            assert_eq!(parse(src).functions[0].comment, None, "{src}");
+        }
+    }
+
+    /// A guard whose first child is not a declaration documents nothing
+    /// through it, and the declaration after that child is not its first.
+    #[test]
+    fn a_guard_whose_first_child_is_not_a_declaration() {
+        let f = parse("// doc\n#if A\nREGISTER(x);\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(f.functions[0].comment, None);
+        let f = parse("// doc\n#if A\n// inner\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("inner"));
+    }
+
+    /// A parent is looked up only when the node before the declaration
+    /// starts on an `#if`, `#ifdef` or `#ifndef` line: a tree-sitter parent
+    /// lookup walks down from the root, so one per declaration would cost a
+    /// long file dearly.
+    #[test]
+    fn a_parent_is_looked_up_only_after_an_opening_guard_line() {
+        let decls: String = (0..300).map(|i| format!("int g{i};\n")).collect();
+        let src = format!("typedef int if_t;\nstruct s {{\n  if_t a;\n  int b;\n}};\n{decls}#if A\n#endif\nint f(void) {{ return 0; }}\n");
+        GUARD_LOOKUPS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!(f.structs[0].fields.len(), 2);
+        assert_eq!(GUARD_LOOKUPS.with(|n| n.get()), 1, "only for f, after the #if block");
+    }
+
+    fn comments(f: &CFile) -> Vec<(&str, Option<&str>)> {
+        let mut v: Vec<(&str, Option<&str>)> = f.functions.iter().map(|g| (g.name.as_str(), g.comment.as_deref())).collect();
+        v.sort();
+        v
+    }
+
+    /// A node the parse runs past the define's own end (here it mis-reads the
+    /// define above a declaration) keeps the parse's end: the preprocessor's
+    /// end only ever moves an end later.
+    #[test]
+    fn a_macro_the_parse_runs_long_keeps_the_parse_end() {
+        let src = "#define pushvfstring(L, argp, fmt, msg)\t\\\n  { va_start(argp, fmt); \\\n  msg = luaO_pushvfstring(L, fmt, argp); \\\n  va_end(argp); \\\n  if (msg == NULL) luaD_throw(L, LUA_ERRMEM);  /* only after 'va_end' */ }\n\n\nLUAI_FUNC int luaO_utf8esc (char *buff, l_uint32 x);\n";
+        let f = parse(src);
+        let got: Vec<(&str, usize, usize)> = f.macros.iter().map(|m| (m.name.as_str(), m.line, m.end_line)).collect();
+        assert_eq!(got, [("LUAI_FUNC", 1, 8)]);
     }
 }

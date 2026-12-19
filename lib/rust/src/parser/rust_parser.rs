@@ -38,6 +38,10 @@ impl RustParser {
         let mut file = RsFile { src: source.as_bytes(), path, out: Vec::new(), row0: 0, col0: 0 };
         let tree = parse_tree(source)
             .ok_or_else(|| PipelineError::ParseError(format!("Rust parse failed: {}", path.display())))?;
+        // The `//!` and `/*! */` comments at the top are the file's doc.
+        if let Some((text, location)) = file.inner_docs(tree.root_node()) {
+            file.out.push(AstNode::FileDoc(FileDocNode { text, location: Some(location) }));
+        }
         file.walk(tree.root_node());
         Ok(file.out)
     }
@@ -136,9 +140,39 @@ impl<'a> RsFile<'a> {
 
     /// The text of an outer doc comment (`///`, `/** */`), or none.
     fn doc_of(&self, comment: Node) -> Option<String> {
+        self.doc_text(comment, "outer_doc_comment_marker")
+    }
+
+    /// The inner docs (`//!`, `/*! */`) that open a file or a `mod` body,
+    /// before its first item (only comments and inner attributes come
+    /// before them), joined as outer docs are, with where they stand.
+    fn inner_docs(&self, list: Node<'a>) -> Option<(String, SourceLocation)> {
+        let mut docs: Vec<String> = Vec::new();
+        let mut span: Option<(Node<'a>, Node<'a>)> = None;
+        let mut c = list.walk();
+        let kids: Vec<Node<'a>> = list.named_children(&mut c).collect();
+        for k in kids {
+            match k.kind() {
+                "line_comment" | "block_comment" => {
+                    if let Some(d) = self.doc_text(k, "inner_doc_comment_marker") {
+                        docs.push(d);
+                        span = Some((span.map_or(k, |(first, _)| first), k));
+                    }
+                }
+                "inner_attribute_item" | "shebang" => {}
+                _ => break,
+            }
+        }
+        let (first, last) = span?;
+        Some((docs.join("\n"), self.loc(first, last)))
+    }
+
+    /// The text of a doc comment whose marker is `marker`, without its
+    /// markers, or none.
+    fn doc_text(&self, comment: Node, marker: &str) -> Option<String> {
         let mut c = comment.walk();
         let kids: Vec<Node> = comment.children(&mut c).collect();
-        if !kids.iter().any(|k| k.kind() == "outer_doc_comment_marker") {
+        if !kids.iter().any(|k| k.kind() == marker) {
             return None;
         }
         let body = kids.iter().find(|k| k.kind() == "doc_comment").map(|k| self.text(*k)).unwrap_or("");
@@ -456,6 +490,7 @@ impl<'a> RsFile<'a> {
                     fields: v.child_by_field_name("body").map(|b| self.fields(b)).unwrap_or_default(),
                     discriminant: v.child_by_field_name("value").map(|x| self.one_line(x)),
                     doc_comment: vdoc,
+                    location: v.child_by_field_name("name").map(|x| self.loc(x, v)),
                 });
             }
         }
@@ -583,7 +618,13 @@ impl<'a> RsFile<'a> {
 
     fn mod_item(&mut self, n: Node<'a>) {
         let Some(name) = self.name_of(n) else { return };
-        let (doc, _) = self.preamble(n);
+        // Its outer doc, then the inner doc that opens its body.
+        let (outer, _) = self.preamble(n);
+        let inner = n.child_by_field_name("body").and_then(|b| self.inner_docs(b)).map(|(text, _)| text);
+        let doc = match (outer, inner) {
+            (Some(outer), Some(inner)) => Some(format!("{outer}\n{inner}")),
+            (outer, inner) => outer.or(inner),
+        };
         let node = ModuleNode {
             name: self.text(name).to_string(),
             visibility: self.vis(n),
@@ -895,6 +936,47 @@ mod tests {
         RustParser::new().unwrap().parse_file(Path::new("lib.rs"), source).unwrap()
     }
 
+    fn doc_of(nodes: &[AstNode], name: &str) -> Option<String> {
+        nodes
+            .iter()
+            .find_map(|n| match n {
+                AstNode::Module(m) if m.name == name => Some(m.doc_comment.clone()),
+                AstNode::Function(f) if f.name == name => Some(f.doc_comment.clone()),
+                AstNode::Struct(s) if s.name == name => Some(s.doc_comment.clone()),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    fn file_doc(nodes: &[AstNode]) -> Option<String> {
+        nodes.iter().find_map(|n| if let AstNode::FileDoc(d) = n { Some(d.text.clone()) } else { None })
+    }
+
+    #[test]
+    fn inner_docs_document_the_file_and_the_module() {
+        let n = parse("//! The crate.\n//! More.\nmod m {\n    //! Inside m.\n}\n/// Outer.\nmod k {\n    //! Inner.\n}\n");
+        assert_eq!(file_doc(&n).as_deref(), Some("The crate.\nMore."));
+        assert_eq!(doc_of(&n, "m").as_deref(), Some("Inside m."));
+        assert_eq!(doc_of(&n, "k").as_deref(), Some("Outer.\nInner."));
+    }
+
+    /// A block inner doc loses its markers as a block outer doc does, and an
+    /// inner attribute or a plain comment before it does not hide it.
+    #[test]
+    fn a_block_inner_doc_documents_the_file() {
+        let n = parse("#![allow(dead_code)]\n// plain\n/*!\n * The crate.\n * More.\n */\nfn f() {}\n");
+        assert_eq!(file_doc(&n).as_deref(), Some("The crate.\nMore."));
+    }
+
+    /// Only `//!` and `/*! */` document the file: plain comments and outer
+    /// docs do not.
+    #[test]
+    fn a_file_without_inner_docs_has_no_file_doc() {
+        let n = parse("// plain\n/// Outer.\nfn f() {}\n");
+        assert_eq!(file_doc(&n), None);
+        assert_eq!(doc_of(&n, "f").as_deref(), Some("Outer."));
+    }
+
     fn generic_names(source: &str) -> Vec<(String, Vec<String>)> {
         parse(source)
             .iter()
@@ -1150,5 +1232,11 @@ mod tests {
         let nodes = parse("fn ok() {}\nfoo!( é\n");
         assert!(nodes.iter().any(|n| n.name() == "ok"));
         assert!(macro_snippets("bar!{ ü").is_empty());
+    }
+
+    #[test]
+    fn a_struct_doc_reaches_the_struct() {
+        let n = parse("/// A point.\npub struct P;\n");
+        assert_eq!(doc_of(&n, "P").as_deref(), Some("A point."));
     }
 }

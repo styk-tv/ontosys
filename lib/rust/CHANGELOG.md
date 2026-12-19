@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.20 — whole comments, exact lines
+
+- **Comments reach the graph whole.** A C comment run is no longer cut. One
+  blank line, and opening `#if`, `#ifdef` or `#ifndef` lines, may stand between
+  a comment and the declaration it documents. Rust `//!` docs and Python module
+  docstrings are stated on the file.
+- **Python docstrings follow Python's rule.** Comments before one are skipped;
+  f-strings, bytes literals and tuples of strings are not docstrings.
+- **Every C entity and Rust enum variant states its lines.** A C macro ends at
+  its last continuation line and keeps its full value, so `complexity.nt`
+  changes for functions that use such a macro.
+- **docs.json:** headings inside fenced code are not headings.
+- `ontosys::narratives` is new and hidden: not a stable API until 0.20.
+
 ## 0.19 — one connected graph
 
 - **Every node of a build's graph reaches the project.** Declarations link to

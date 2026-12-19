@@ -20,6 +20,7 @@ pub trait AstVisitor {
             AstNode::Static(n) => self.visit_static(n),
             AstNode::TypeAlias(n) => self.visit_type_alias(n),
             AstNode::Macro(n) => self.visit_macro(n),
+            AstNode::FileDoc(n) => self.visit_file_doc(n),
         }
     }
 
@@ -75,6 +76,7 @@ pub trait AstVisitor {
     fn visit_static(&mut self, _node: &StaticNode) {}
     fn visit_type_alias(&mut self, _node: &TypeAliasNode) {}
     fn visit_macro(&mut self, _node: &MacroNode) {}
+    fn visit_file_doc(&mut self, _node: &FileDocNode) {}
     fn visit_field(&mut self, _node: &FieldNode) {}
     fn visit_enum_variant(&mut self, _node: &EnumVariant) {}
     fn visit_parameter(&mut self, _node: &ParameterNode) {}
@@ -96,6 +98,7 @@ pub trait AstVisitorMut {
             AstNode::Static(n) => self.visit_static_mut(n),
             AstNode::TypeAlias(n) => self.visit_type_alias_mut(n),
             AstNode::Macro(n) => self.visit_macro_mut(n),
+            AstNode::FileDoc(n) => self.visit_file_doc_mut(n),
         }
     }
 
@@ -115,6 +118,7 @@ pub trait AstVisitorMut {
     fn visit_static_mut(&mut self, _node: &mut StaticNode) {}
     fn visit_type_alias_mut(&mut self, _node: &mut TypeAliasNode) {}
     fn visit_macro_mut(&mut self, _node: &mut MacroNode) {}
+    fn visit_file_doc_mut(&mut self, _node: &mut FileDocNode) {}
 }
 
 /// A visitor that collects statistics about the AST
@@ -310,5 +314,87 @@ mod tests {
         }
 
         assert_eq!(collector.functions, vec!["foo", "bar"]);
+    }
+
+    fn every_kind() -> Vec<AstNode> {
+        let src = "//! File doc.\nuse std::fmt;\nmod m {}\npub struct S;\npub enum E { A }\npub trait T {}\nimpl T for S {}\nfn f() {}\nconst C: u8 = 1;\nstatic ST: u8 = 1;\ntype Al = u8;\nmacro_rules! mac { () => {} }\n";
+        crate::parser::RustParser::new().unwrap().parse_file(std::path::Path::new("lib.rs"), src).unwrap()
+    }
+
+    /// Records which method each node reached, by the node kind it serves.
+    #[derive(Default)]
+    struct Seen(Vec<&'static str>);
+
+    impl AstVisitor for Seen {
+        fn visit_module(&mut self, _: &ModuleNode) { self.0.push("module") }
+        fn visit_use(&mut self, _: &UseNode) { self.0.push("use") }
+        fn visit_struct(&mut self, _: &StructNode) { self.0.push("struct") }
+        fn visit_enum(&mut self, _: &EnumNode) { self.0.push("enum") }
+        fn visit_trait(&mut self, _: &TraitNode) { self.0.push("trait") }
+        fn visit_impl(&mut self, _: &ImplNode) { self.0.push("impl") }
+        fn visit_function(&mut self, _: &FunctionNode) { self.0.push("function") }
+        fn visit_const(&mut self, _: &ConstNode) { self.0.push("const") }
+        fn visit_static(&mut self, _: &StaticNode) { self.0.push("static") }
+        fn visit_type_alias(&mut self, _: &TypeAliasNode) { self.0.push("type_alias") }
+        fn visit_macro(&mut self, _: &MacroNode) { self.0.push("macro") }
+        fn visit_file_doc(&mut self, _: &FileDocNode) { self.0.push("file_doc") }
+    }
+
+    impl AstVisitorMut for Seen {
+        fn visit_module_mut(&mut self, _: &mut ModuleNode) { self.0.push("module") }
+        fn visit_use_mut(&mut self, _: &mut UseNode) { self.0.push("use") }
+        fn visit_struct_mut(&mut self, _: &mut StructNode) { self.0.push("struct") }
+        fn visit_enum_mut(&mut self, _: &mut EnumNode) { self.0.push("enum") }
+        fn visit_trait_mut(&mut self, _: &mut TraitNode) { self.0.push("trait") }
+        fn visit_impl_mut(&mut self, _: &mut ImplNode) { self.0.push("impl") }
+        fn visit_function_mut(&mut self, _: &mut FunctionNode) { self.0.push("function") }
+        fn visit_const_mut(&mut self, _: &mut ConstNode) { self.0.push("const") }
+        fn visit_static_mut(&mut self, _: &mut StaticNode) { self.0.push("static") }
+        fn visit_type_alias_mut(&mut self, _: &mut TypeAliasNode) { self.0.push("type_alias") }
+        fn visit_macro_mut(&mut self, _: &mut MacroNode) { self.0.push("macro") }
+        fn visit_file_doc_mut(&mut self, node: &mut FileDocNode) {
+            self.0.push("file_doc");
+            node.text.push_str(" Seen.");
+        }
+    }
+
+    #[test]
+    fn every_node_reaches_the_visit_method_of_its_kind() {
+        let nodes = every_kind();
+        assert_eq!(nodes.len(), 12);
+        for n in &nodes {
+            let mut seen = Seen::default();
+            seen.visit(n);
+            assert_eq!(seen.0, [n.kind()]);
+        }
+    }
+
+    #[test]
+    fn every_node_reaches_the_visit_mut_method_of_its_kind_which_may_change_it() {
+        let mut nodes = every_kind();
+        for n in &mut nodes {
+            let mut seen = Seen::default();
+            seen.visit_mut(n);
+            assert_eq!(seen.0, [n.kind()]);
+        }
+        let doc = nodes.iter().find_map(|n| if let AstNode::FileDoc(d) = n { Some(d.text.as_str()) } else { None });
+        assert_eq!(doc, Some("File doc. Seen."));
+    }
+
+    /// The default methods count a file's doc as nothing and change nothing.
+    #[test]
+    fn by_default_a_file_doc_is_counted_as_nothing_and_left_as_it_is() {
+        struct Untouched;
+        impl AstVisitorMut for Untouched {}
+        let mut nodes = every_kind();
+        let doc: Vec<&AstNode> = nodes.iter().filter(|n| n.kind() == "file_doc").collect();
+        let mut stats = StatsVisitor::default();
+        stats.visit(doc[0]);
+        assert_eq!(format!("{stats:?}"), format!("{:?}", StatsVisitor::default()));
+        let before = format!("{nodes:?}");
+        for n in &mut nodes {
+            Untouched.visit_mut(n);
+        }
+        assert_eq!(format!("{nodes:?}"), before);
     }
 }

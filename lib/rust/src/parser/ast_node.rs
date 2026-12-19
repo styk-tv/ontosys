@@ -122,6 +122,10 @@ pub enum AstNode {
 
     /// A macro definition
     Macro(MacroNode),
+
+    /// The doc of a whole file: a Python module docstring, or the `//!` and
+    /// `/*! */` comments at the top of a Rust file
+    FileDoc(FileDocNode),
 }
 
 impl AstNode {
@@ -138,6 +142,7 @@ impl AstNode {
             AstNode::Static(n) => &n.name,
             AstNode::TypeAlias(n) => &n.name,
             AstNode::Macro(n) => &n.name,
+            AstNode::FileDoc(_) => "",
         }
     }
 
@@ -154,6 +159,7 @@ impl AstNode {
             AstNode::Static(n) => n.location.as_ref(),
             AstNode::TypeAlias(n) => n.location.as_ref(),
             AstNode::Macro(n) => n.location.as_ref(),
+            AstNode::FileDoc(n) => n.location.as_ref(),
         }
     }
 
@@ -170,6 +176,7 @@ impl AstNode {
             AstNode::Static(_) => "static",
             AstNode::TypeAlias(_) => "type_alias",
             AstNode::Macro(_) => "macro",
+            AstNode::FileDoc(_) => "file_doc",
         }
     }
 }
@@ -237,6 +244,8 @@ pub struct EnumVariant {
     pub fields: Vec<FieldNode>,
     pub discriminant: Option<String>,
     pub doc_comment: Option<String>,
+    /// From the line of its name to its end, where the parser reads it
+    pub location: Option<SourceLocation>,
 }
 
 /// Trait definition
@@ -416,6 +425,14 @@ pub struct MacroNode {
     pub location: Option<SourceLocation>,
 }
 
+/// A file's own doc, as written (markers removed, the lines joined with `\n`)
+#[derive(Debug, Clone)]
+pub struct FileDocNode {
+    pub text: String,
+    /// The file, and the lines the doc spans
+    pub location: Option<SourceLocation>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +459,16 @@ mod tests {
         });
         assert_eq!(node.kind(), "struct");
         assert_eq!(node.name(), "Test");
+    }
+
+    /// One node of every kind, from Rust source.
+    #[test]
+    fn every_node_kind_has_its_name_and_kind() {
+        let src = "//! File doc.\nuse std::fmt;\nmod m {}\npub struct S;\npub enum E { A }\npub trait T {}\nimpl T for S {}\nfn f() {}\nconst C: u8 = 1;\nstatic ST: u8 = 1;\ntype Al = u8;\nmacro_rules! mac { () => {} }\n";
+        let nodes = crate::parser::RustParser::new().unwrap().parse_file(std::path::Path::new("lib.rs"), src).unwrap();
+        let mut got: Vec<(&str, &str)> = nodes.iter().map(|n| (n.kind(), n.name())).collect();
+        got.sort();
+        assert_eq!(got, [("const", "C"), ("enum", "E"), ("file_doc", ""), ("function", "f"), ("impl", "S"), ("macro", "mac"),
+                         ("module", "m"), ("static", "ST"), ("struct", "S"), ("trait", "T"), ("type_alias", "Al"), ("use", "std::fmt")]);
     }
 }
