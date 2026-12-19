@@ -181,9 +181,12 @@ fn resolve_include(inc: &str, from: &str, headers: &BTreeSet<&str>) -> Option<St
 /// Emit the language-level graph for all files.
 pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleSet) {
     let headers: BTreeSet<&str> = files.iter().filter(|f| f.is_header).map(|f| f.path.as_str()).collect();
+    // C's files hang on the project node, as every other language's do.
+    let project_iri = Project::new(project, project).iri;
 
     for f in files {
         let fi = file_iri(project, &f.path);
+        out.add(Triple::new(project_iri.clone(), containment::has_file(), fi.clone()));
         out.add(Triple::type_of(fi.clone(), cx(if f.is_header { "HeaderFile" } else { "SourceFile" })));
         out.add(Triple::label(fi.clone(), &f.path));
         out.add(Triple::new(fi.clone(), cx("path"), lit(&f.path)));
