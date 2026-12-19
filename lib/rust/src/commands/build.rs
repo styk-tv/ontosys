@@ -628,6 +628,17 @@ pub fn run(
         redact_emails: config.redact_emails,
     };
     complexity::output::write_canonical(&data_path.join("build.nt"), build_facts.to_triples(project_id))?;
+    // Whether the three are one connected whole: every node reaches the project.
+    crate::journal::begin("closure");
+    let closure = {
+        let complexity_text = fs::read_to_string(&complexity_nt)?;
+        let build_text = fs::read_to_string(data_path.join("build.nt"))?;
+        ClosureMeta::from(crate::closure::check(&[&nt_text, &complexity_text, &build_text]))
+    };
+    crate::journal::end("closure");
+    if closure.island_nodes > 0 {
+        warn(&format!("{} nodes are not connected to the project (build-meta.json: closure)", closure.island_nodes));
+    }
     let (phases_ms, slowest_functions) = crate::journal::summary();
     let metadata = BuildMetadata {
         phases_ms,
@@ -686,6 +697,7 @@ pub fn run(
         files_processed: parsed_count,
         files_failed: errors,
         triples_generated: triples.len(),
+        closure,
         graph_sha256,
         complexity_method: "ontosys-complexity/v1",
         complexity_sha256,
@@ -932,6 +944,8 @@ struct BuildMetadata {
     files_processed: usize,
     files_failed: usize,
     triples_generated: usize,
+    /// Whether graph.nt, complexity.nt and build.nt are one connected whole.
+    closure: ClosureMeta,
     /// sha256 of graph.nt's bytes as written.
     graph_sha256: String,
     /// The complexity model that wrote complexity.nt.
@@ -1001,6 +1015,36 @@ struct UnlockEntry {
 /// The ontosys commit this binary was built from, and whether its tree was dirty.
 fn tool_commit() -> (&'static str, bool) {
     (env!("ONTOSYS_COMMIT"), env!("ONTOSYS_DIRTY") == "true")
+}
+
+/// [`crate::closure::Closure`] as build-meta.json records it.
+#[derive(serde::Serialize)]
+struct ClosureMeta {
+    nodes: usize,
+    components: usize,
+    with_project: usize,
+    /// Nodes not connected to the project; 0 when the graph is closed.
+    island_nodes: usize,
+    /// Those nodes by type: how many, and one IRI as an example.
+    islands: std::collections::BTreeMap<String, IslandMeta>,
+}
+
+#[derive(serde::Serialize)]
+struct IslandMeta {
+    count: usize,
+    example: String,
+}
+
+impl From<crate::closure::Closure> for ClosureMeta {
+    fn from(c: crate::closure::Closure) -> Self {
+        ClosureMeta {
+            nodes: c.nodes,
+            components: c.components,
+            with_project: c.with_project,
+            island_nodes: c.island_nodes(),
+            islands: c.islands.into_iter().map(|(t, (count, example))| (t, IslandMeta { count, example })).collect(),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]

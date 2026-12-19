@@ -226,3 +226,20 @@ fn the_build_hangs_on_the_project_and_the_same_inputs_give_the_same_node() {
     let second = read(&data, "build.nt");
     assert_ne!(pairs(&second, "<https://ontosys.io/ns/code#build>")[0].1, link[0].1, "other inputs, another node");
 }
+
+#[test]
+fn the_build_records_its_closure_and_stats_prints_it() {
+    let data = build("meta", &[("app.py", "X = 1\n\n\ndef f():\n    return X\n")]);
+    let meta: serde_json::Value = serde_json::from_str(&read(&data, "build-meta.json")).unwrap();
+    let c = &meta["closure"];
+    assert!(c["nodes"].as_u64().is_some_and(|n| n > 0), "{c}");
+    assert_eq!(c["components"], 1, "{c}");
+    assert_eq!(c["nodes"], c["with_project"], "{c}");
+    assert_eq!(c["island_nodes"], 0, "{c}");
+    assert_eq!(c["islands"], serde_json::json!({}), "{c}");
+
+    let repo = data.parent().unwrap().parent().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("stats").current_dir(repo).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.lines().any(|l| l.trim() == "Islands: 0"), "{text}");
+}

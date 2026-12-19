@@ -35,6 +35,23 @@ pub fn run(repo_path: &Path) -> anyhow::Result<()> {
         files_failed: usize,
         triples_generated: usize,
         languages: Vec<String>,
+        /// Absent in a build before 0.19.
+        #[serde(default)]
+        closure: Option<ClosureMeta>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ClosureMeta {
+        nodes: usize,
+        components: usize,
+        island_nodes: usize,
+        islands: std::collections::BTreeMap<String, IslandMeta>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct IslandMeta {
+        count: usize,
+        example: String,
     }
 
     let meta: BuildMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
@@ -75,9 +92,20 @@ pub fn run(repo_path: &Path) -> anyhow::Result<()> {
     }
     crate::report::blank();
 
+    // Whether every node reaches the project, through graph.nt, complexity.nt and build.nt
+    if let Some(c) = &meta.closure {
+        crate::report::line("Closure:");
+        crate::report::line(&format!("  Nodes: {} in {} component(s)", c.nodes, c.components));
+        crate::report::line(&format!("  Islands: {}", c.island_nodes));
+        for (class, island) in &c.islands {
+            crate::report::line(&format!("    {} {} (e.g. {})", island.count, class, island.example));
+        }
+        crate::report::blank();
+    }
+
     // File sizes
     crate::report::line("Output Files:");
-    for name in &["graph.ttl", "graph.nt", "graph.json", "docs.json"] {
+    for name in &["graph.ttl", "graph.nt", "complexity.nt", "build.nt", "graph.json", "docs.json"] {
         let path = data_path.join(name);
         if path.exists() {
             let size = fs::metadata(&path)?.len();
