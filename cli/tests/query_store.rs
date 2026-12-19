@@ -45,3 +45,34 @@ fn a_query_reaches_the_build_from_the_project() {
         <https://ontosys.io/ns/code#build> ?b . ?b <https://ontosys.io/ns/code#commit> ?commit }");
     assert_eq!(out.lines().map(str::trim).collect::<Vec<_>>(), ["commit", head.trim()], "{out}");
 }
+
+/// A graph edited after its build is still queried, read checked, and the
+/// query says so on stderr; a build as written says nothing.
+#[test]
+fn a_graph_changed_after_its_build_is_named_on_stderr() {
+    let r = repo("changed");
+    let sparql = "SELECT ?l WHERE { <urn:added> <http://www.w3.org/2000/01/rdf-schema#label> ?l }";
+    let run = || Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["query", sparql, "--format", "csv"]).current_dir(&r).output().unwrap();
+    let out = run();
+    assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    let graph = r.join(".ontosys/data/graph.nt");
+    let mut text = fs::read_to_string(&graph).unwrap();
+    text.push_str("<urn:added> <http://www.w3.org/2000/01/rdf-schema#label> \"added\" .\n");
+    fs::write(&graph, text).unwrap();
+    let out = run();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).collect::<Vec<_>>(), ["l", "added"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("graph.nt") && err.contains("differs from the sha256 its build-meta.json records"), "{err}");
+}
+
+/// `query -v` says how long loading took and how each file was read.
+#[test]
+fn a_verbose_query_says_how_each_file_was_read() {
+    let r = repo("verbose");
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["query", "ASK { ?s ?p ?o }", "-v"]).current_dir(&r).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("graph.nt verified") && err.contains("complexity.nt verified") && err.contains("build.nt unrecorded"), "{err}");
+    assert!(err.contains(" ms"), "{err}");
+}

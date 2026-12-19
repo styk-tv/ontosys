@@ -93,8 +93,8 @@ async fn serve(repo_path: &Path, port: u16, open_browser: bool, compare: Option<
         state.view["mode"].as_str().unwrap_or("?"),
         state.view["nodes"].as_array().map_or(0, |a| a.len()),
     ));
-    if state.explorer.loaded.skipped_lines > 0 {
-        warn(&format!("Skipped {} lines that are not valid N-Triples", state.explorer.loaded.skipped_lines));
+    for note in state.explorer.loaded.notes() {
+        warn(&note);
     }
 
     let app = router(Arc::new(state));

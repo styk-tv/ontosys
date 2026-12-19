@@ -698,6 +698,7 @@ pub fn run(
         files_failed: errors,
         triples_generated: triples.len(),
         closure,
+        ntriples_checked: true,
         graph_sha256,
         complexity_method: "ontosys-complexity/v1",
         complexity_sha256,
@@ -946,6 +947,10 @@ struct BuildMetadata {
     triples_generated: usize,
     /// Whether graph.nt, complexity.nt and build.nt are one connected whole.
     closure: ClosureMeta,
+    /// graph.nt, complexity.nt and build.nt each passed a checked N-Triples
+    /// parse before they were written: a reader whose bytes match
+    /// `graph_sha256` and `complexity_sha256` may load them unchecked.
+    ntriples_checked: bool,
     /// sha256 of graph.nt's bytes as written.
     graph_sha256: String,
     /// The complexity model that wrote complexity.nt.

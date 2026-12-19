@@ -357,6 +357,10 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 | Flag | What it does |
 |---|---|
 | `-f, --format FORMAT` | `table` (default), `json` or `csv` |
+| `-v, --verbose` | Also print how long loading took and how each file was read |
+
+A file whose bytes are the ones its build checked and hashed (`build-meta.json`) is read without being checked again.
+A file changed since its build is read checked, and named on stderr.
 
 **`ontosys diff OLD NEW`**: what changed between two builds. `OLD` and `NEW` are each a repository built with
 ontosys, or a `graph.nt` file.

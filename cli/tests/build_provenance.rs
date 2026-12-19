@@ -80,3 +80,24 @@ fn build_meta_records_overlay_and_claims() {
     assert!(c["call_edges"].is_u64(), "Tier B's budget is per edge");
     fs::remove_dir_all(&root).ok();
 }
+
+/// A loader may read a build's N-Triples unchecked only when build-meta says
+/// the build checked them, and records the hashes of the very bytes written.
+#[test]
+fn build_meta_says_its_ntriples_were_checked_and_hashes_them() {
+    let repo = std::env::temp_dir().join(format!("ontosys-prov-checked-{}", std::process::id())).join("repo");
+    let _ = fs::remove_dir_all(&repo);
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("app.py"), "def f(n):\n    for i in range(n):\n        pass\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "one"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("init").current_dir(&repo).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let data = repo.join(".ontosys/data");
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(data.join("build-meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["ntriples_checked"], true, "{meta}");
+    assert_eq!(meta["graph_sha256"], sha(&fs::read(data.join("graph.nt")).unwrap()));
+    assert_eq!(meta["complexity_sha256"], sha(&fs::read(data.join("complexity.nt")).unwrap()));
+}

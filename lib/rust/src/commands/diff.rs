@@ -92,7 +92,7 @@ pub const PROFILE: &[(&str, &str)] = &[
 ];
 
 /// One graph: entity → set of (predicate, object), plus lookups for rendering.
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 pub struct Graph {
     pub labels: BTreeMap<String, String>,
     pub types: BTreeMap<String, BTreeSet<String>>,
@@ -186,71 +186,78 @@ pub fn literal_text(o: &str) -> Option<String> {
     Some(out)
 }
 
-impl Graph {
-    pub fn load(text: &str) -> Graph {
-        let mut g = Graph::default();
-        let mut files: BTreeMap<String, String> = BTreeMap::new();
-        let mut cx_calls: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for line in text.lines() {
-            let Some(l) = split(line) else { continue };
-            g.triples += 1;
-            match l.p {
-                RDFS_LABEL => {
-                    if let Some(t) = literal_text(l.o) {
-                        g.labels.insert(l.s.to_string(), t);
-                    }
+/// Builds a [`Graph`] from N-Triples lines handed to it one at a time.
+#[derive(Default)]
+struct GraphBuilder {
+    g: Graph,
+    files: BTreeMap<String, String>,
+    cx_calls: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl GraphBuilder {
+    fn line(&mut self, line: &str) {
+        let Some(l) = split(line) else { return };
+        self.g.triples += 1;
+        match l.p {
+            RDFS_LABEL => {
+                if let Some(t) = literal_text(l.o) {
+                    self.g.labels.insert(l.s.to_string(), t);
                 }
-                RDF_TYPE => {
-                    g.types.entry(l.s.to_string()).or_default().insert(compact(l.o));
-                }
-                _ => {
-                    let p = compact(l.p);
-                    match p.as_str() {
-                        "cx:hasField" | "cx:hasMember" | "http://codeontology.org/ontology/hasParameter" => {
-                            g.parent.insert(l.o.to_string(), l.s.to_string());
-                        }
-                        // Where a declaration of any other language lives.
-                        "http://example.org/code/filePath" => {
-                            if let Some(path) = literal_text(l.o) {
-                                files.insert(l.s.to_string(), path);
-                            }
-                        }
-                        "cx:calls" => {
-                            cx_calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
-                        }
-                        "https://ontosys.io/ns/code#calls" => {
-                            g.calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
-                        }
-                        "https://ontosys.io/ns/code#candidates" => {
-                            g.candidates.entry(l.s.to_string()).or_default().insert(l.o.to_string());
-                        }
-                        "cx:startLine" | "http://example.org/code/startLine" => {
-                            if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
-                                g.lines.entry(l.s.to_string()).or_insert((n, None)).0 = n;
-                            }
-                        }
-                        "cx:endLine" | "http://example.org/code/endLine" => {
-                            if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
-                                g.lines.entry(l.s.to_string()).or_insert((n, None)).1 = Some(n);
-                            }
-                        }
-                        "http://example.org/code/visibility" => {
-                            g.visibility.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
-                        }
-                        "https://ontosys.io/ns/code#definitionSha256" => {
-                            g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
-                        }
-                        "cx:definedIn" => {
-                            g.defined_in.insert(l.s.to_string(), l.o.to_string());
-                        }
-                        "cx:bodyHash" => {
-                            g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
-                        }
-                        _ => {}
+            }
+            RDF_TYPE => {
+                self.g.types.entry(l.s.to_string()).or_default().insert(compact(l.o));
+            }
+            _ => {
+                let p = compact(l.p);
+                match p.as_str() {
+                    "cx:hasField" | "cx:hasMember" | "http://codeontology.org/ontology/hasParameter" => {
+                        self.g.parent.insert(l.o.to_string(), l.s.to_string());
                     }
+                    // Where a declaration of any other language lives.
+                    "http://example.org/code/filePath" => {
+                        if let Some(path) = literal_text(l.o) {
+                            self.files.insert(l.s.to_string(), path);
+                        }
+                    }
+                    "cx:calls" => {
+                        self.cx_calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                    }
+                    "https://ontosys.io/ns/code#calls" => {
+                        self.g.calls.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                    }
+                    "https://ontosys.io/ns/code#candidates" => {
+                        self.g.candidates.entry(l.s.to_string()).or_default().insert(l.o.to_string());
+                    }
+                    "cx:startLine" | "http://example.org/code/startLine" => {
+                        if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
+                            self.g.lines.entry(l.s.to_string()).or_insert((n, None)).0 = n;
+                        }
+                    }
+                    "cx:endLine" | "http://example.org/code/endLine" => {
+                        if let Some(n) = literal_text(l.o).and_then(|t| t.parse().ok()) {
+                            self.g.lines.entry(l.s.to_string()).or_insert((n, None)).1 = Some(n);
+                        }
+                    }
+                    "http://example.org/code/visibility" => {
+                        self.g.visibility.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
+                    }
+                    "https://ontosys.io/ns/code#definitionSha256" => {
+                        self.g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
+                    }
+                    "cx:definedIn" => {
+                        self.g.defined_in.insert(l.s.to_string(), l.o.to_string());
+                    }
+                    "cx:bodyHash" => {
+                        self.g.body_hash.insert(l.s.to_string(), literal_text(l.o).unwrap_or_default());
+                    }
+                    _ => {}
                 }
             }
         }
+    }
+
+    fn finish(self) -> Graph {
+        let GraphBuilder { mut g, files, cx_calls } = self;
         g.calls = prefer_shared_calls(cx_calls, std::mem::take(&mut g.calls));
         // A file is named by its path; `cx:definedIn` names it by entity.
         for (s, path) in files {
@@ -261,6 +268,21 @@ impl Graph {
             }
         }
         g
+    }
+}
+
+impl Graph {
+    pub fn load(text: &str) -> Graph {
+        Graph::from_lines(text.lines())
+    }
+
+    /// The graph of N-Triples lines read one at a time, as from a file.
+    pub fn from_lines<S: AsRef<str>>(lines: impl IntoIterator<Item = S>) -> Graph {
+        let mut b = GraphBuilder::default();
+        for line in lines {
+            b.line(line.as_ref());
+        }
+        b.finish()
     }
 
     pub fn label(&self, iri: &str) -> String {
@@ -322,7 +344,7 @@ impl Graph {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 pub struct EntityDiff {
     pub removed: Vec<(String, String)>,
     pub added: Vec<(String, String)>,
@@ -397,42 +419,43 @@ fn cancel_symbol_renames(diffs: &mut BTreeMap<String, EntityDiff>, a: &Graph, b:
 
 /// Compare two canonical N-Triples texts: a streaming merge of sorted lines.
 pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
-    let a = Graph::load(old_text);
-    let b = Graph::load(new_text);
+    analyze_lines(old_text.lines(), new_text.lines())
+}
 
-    // Streaming merge over canonical (sorted) lines.
+/// [`analyze`] over the lines of two canonical (sorted) graphs read one at a
+/// time, as from their files: one pass indexes both and merges them.
+pub fn analyze_lines<A: AsRef<str>, B: AsRef<str>>(old: impl IntoIterator<Item = A>, new: impl IntoIterator<Item = B>) -> Analysis {
+    let (mut ga, mut gb) = (GraphBuilder::default(), GraphBuilder::default());
     let mut diffs: BTreeMap<String, EntityDiff> = BTreeMap::new();
-    let mut ia = old_text.lines().peekable();
-    let mut ib = new_text.lines().peekable();
+    let mut ia = old.into_iter().peekable();
+    let mut ib = new.into_iter().peekable();
     loop {
         // true: the next line exists only in the old graph; false: only in the new one
         let only_old = match (ia.peek(), ib.peek()) {
             (None, None) => break,
             (Some(_), None) => true,
             (None, Some(_)) => false,
-            (Some(x), Some(y)) => match x.cmp(y) {
+            (Some(x), Some(y)) => match x.as_ref().cmp(y.as_ref()) {
                 std::cmp::Ordering::Less => true,
                 std::cmp::Ordering::Greater => false,
                 std::cmp::Ordering::Equal => {
-                    ia.next();
-                    ib.next();
+                    ga.line(ia.next().unwrap().as_ref());
+                    gb.line(ib.next().unwrap().as_ref());
                     continue;
                 }
             },
         };
-        let (line, removed) = if only_old { (ia.next().unwrap(), true) } else { (ib.next().unwrap(), false) };
-        let Some(l) = split(line) else { continue };
-        if is_positional(l.p) {
-            continue;
-        }
-        let e = diffs.entry(l.s.to_string()).or_default();
-        let po = (compact(l.p), l.o.to_string());
-        if removed {
-            e.removed.push(po);
+        if only_old {
+            let line = ia.next().unwrap();
+            ga.line(line.as_ref());
+            record_change(&mut diffs, line.as_ref(), true);
         } else {
-            e.added.push(po);
+            let line = ib.next().unwrap();
+            gb.line(line.as_ref());
+            record_change(&mut diffs, line.as_ref(), false);
         }
     }
+    let (a, b) = (ga.finish(), gb.finish());
 
     cancel_symbol_renames(&mut diffs, &a, &b);
 
@@ -481,6 +504,21 @@ pub fn analyze(old_text: &str, new_text: &str) -> Analysis {
     }
 
     Analysis { a, b, diffs, added, removed, changed, moves, shifted }
+}
+
+/// A line only one graph holds, as a removed (old) or added (new) fact of its subject.
+fn record_change(diffs: &mut BTreeMap<String, EntityDiff>, line: &str, removed: bool) {
+    let Some(l) = split(line) else { return };
+    if is_positional(l.p) {
+        return;
+    }
+    let e = diffs.entry(l.s.to_string()).or_default();
+    let po = (compact(l.p), l.o.to_string());
+    if removed {
+        e.removed.push(po);
+    } else {
+        e.added.push(po);
+    }
 }
 
 pub fn run(old: &Path, new: &Path, out: Option<PathBuf>, json: Option<PathBuf>) -> anyhow::Result<()> {

@@ -11,7 +11,14 @@ use std::path::Path;
 pub fn run(repo_path: &Path, query: &str, format: &str) -> anyhow::Result<()> {
     let root = find_git_root(repo_path).unwrap_or_else(|| repo_path.to_path_buf());
     let graph = super::diff::resolve_graph(&root)?;
-    let result = Loaded::load(&graph, None)?.sparql(query, usize::MAX)?;
+    let loaded = Loaded::load(&graph, None)?;
+    let reads: Vec<String> =
+        loaded.reads.iter().map(|r| format!("{} {}", r.path.file_name().unwrap_or_default().to_string_lossy(), r.basis.word())).collect();
+    crate::report::debug(&format!("loaded in {} ms: {}", loaded.load_ms, reads.join(", ")));
+    for note in loaded.notes() {
+        crate::report::note(&note);
+    }
+    let result = loaded.sparql(query, usize::MAX)?;
 
     match format {
         "json" => crate::report::line(&format!("{}", serde_json::to_string_pretty(&result)?)),

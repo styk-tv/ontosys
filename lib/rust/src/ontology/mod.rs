@@ -30,6 +30,7 @@ pub use declared::ONTOLOGY_FILES;
 pub use entities::*;
 pub use namespaces::*;
 pub use properties::*;
+pub(crate) use strict::ErrorLines;
 pub use strict::{violations as strict_violations, Violation};
 pub use triples::*;
 

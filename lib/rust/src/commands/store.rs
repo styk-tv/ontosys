@@ -9,20 +9,60 @@
 //! Labels and types come from the same canonical files through `diff::Graph`,
 //! so every IRI a query returns can carry a human label without another query,
 //! and the entity-level delta is the same computation `ontosys diff` reports.
+//!
+//! Files stream in; no file's text is held. A file whose bytes are the ones
+//! its build hashed after checking every line is read unchecked; any other
+//! file is read checked, its invalid lines left out and counted. The index
+//! reads the graphs on a second thread while the store loads.
 
 use super::diff::{self, Analysis, Graph};
+use crate::ontology::ErrorLines;
 use oxigraph::io::{RdfFormat, RdfParseError, RdfParser};
 use oxigraph::model::{NamedNode, Term};
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub const BASELINE: &str = "urn:ontosys:baseline";
+
+/// Why a file was read the way it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// Its bytes are those its build hashed after checking every line
+    /// (`build-meta.json`: `ntriples_checked`): read unchecked.
+    Verified,
+    /// No `build-meta.json` beside it records a checked hash for it: read checked.
+    Unrecorded,
+    /// Its bytes differ from the hash its build recorded: read checked.
+    Changed,
+}
+
+impl Basis {
+    /// One word for it: verified, unrecorded or changed.
+    pub fn word(self) -> &'static str {
+        match self {
+            Basis::Verified => "verified",
+            Basis::Unrecorded => "unrecorded",
+            Basis::Changed => "changed",
+        }
+    }
+}
+
+/// How one file reached the store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRead {
+    pub path: PathBuf,
+    pub basis: Basis,
+    /// Lines left out because they are not valid N-Triples.
+    pub skipped: usize,
+}
 
 pub struct Loaded {
     pub store: Store,
@@ -33,6 +73,8 @@ pub struct Loaded {
     pub triples_baseline: usize,
     /// Lines that were not valid N-Triples and were left out (both builds).
     pub skipped_lines: usize,
+    /// How each file reached the store, in the order they were read.
+    pub reads: Vec<FileRead>,
     pub load_ms: u128,
 }
 
@@ -51,32 +93,79 @@ impl Loaded {
     /// the entity delta come from the two `graph.nt` files alone.
     pub fn load(current_nt: &Path, baseline_nt: Option<&Path>) -> anyhow::Result<Loaded> {
         let t = Instant::now();
-        let store = Store::new()?;
-        let (cur_text, mut skipped_lines) = load_lenient(&store, std::fs::read_to_string(current_nt)?, None)?;
-        skipped_lines += load_beside(&store, current_nt, None)?;
-
-        let (analysis, current_only) = match baseline_nt {
-            Some(b) => {
-                let (base_text, skipped) = load_lenient(&store, std::fs::read_to_string(b)?, Some(NamedNode::new(BASELINE)?))?;
-                skipped_lines += skipped + load_beside(&store, b, Some(NamedNode::new(BASELINE)?))?;
-                (Some(diff::analyze(&base_text, &cur_text)), None)
-            }
-            None => (None, Some(Graph::load(&cur_text))),
+        // A file whose bytes differ from the record it was trusted by is read
+        // again, checked, with all the others: once per such file at most.
+        let mut changed: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut loaded = loop {
+            match Self::load_as(current_nt, baseline_nt, &changed)? {
+                Ok(loaded) => break loaded,
+                Err(path) => changed.insert(path),
+            };
         };
-
-        let mut loaded = Loaded {
-            store,
-            analysis,
-            current_only,
-            triples_current: 0,
-            triples_baseline: 0,
-            skipped_lines,
-            load_ms: 0,
-        };
-        loaded.triples_current = loaded.cur().triples;
-        loaded.triples_baseline = loaded.base().map_or(0, |g| g.triples);
         loaded.load_ms = t.elapsed().as_millis();
         Ok(loaded)
+    }
+
+    /// One attempt: `Err` names a file whose bytes were not those recorded.
+    fn load_as(current: &Path, baseline: Option<&Path>, changed: &BTreeSet<PathBuf>) -> anyhow::Result<Result<Loaded, PathBuf>> {
+        let store = Store::new()?;
+        let mut files: Vec<(PathBuf, Option<NamedNode>)> = build_files(current).into_iter().map(|p| (p, None)).collect();
+        let current_files = files.len();
+        if let Some(b) = baseline {
+            let g = NamedNode::new(BASELINE)?;
+            files.extend(build_files(b).into_iter().map(|p| (p, Some(g.clone()))));
+        }
+        let nothing = BTreeSet::new();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| index(current, baseline, &nothing, &nothing));
+            let mut reads = Vec::new();
+            let mut skips = Vec::new();
+            for (path, graph) in &files {
+                let record = if changed.contains(path) { None } else { checked_record(path) };
+                let Some(bad) = read_into(&store, path, graph.clone(), record.as_deref())? else {
+                    return Ok(Err(path.clone()));
+                };
+                let basis = match (record, changed.contains(path)) {
+                    (Some(_), _) => Basis::Verified,
+                    (None, true) => Basis::Changed,
+                    (None, false) => Basis::Unrecorded,
+                };
+                reads.push(FileRead { path: path.clone(), basis, skipped: bad.len() });
+                skips.push(bad);
+            }
+            let first = first.join().map_err(|_| anyhow::anyhow!("reading the graph's labels failed"))??;
+            // Lines left out of the store are left out of the index too.
+            let (skip_cur, skip_base) = (&skips[0], skips.get(current_files).unwrap_or(&nothing));
+            let (analysis, current_only) = if skip_cur.is_empty() && skip_base.is_empty() { first } else { index(current, baseline, skip_cur, skip_base)? };
+            let mut loaded = Loaded {
+                store,
+                analysis,
+                current_only,
+                triples_current: 0,
+                triples_baseline: 0,
+                skipped_lines: reads.iter().map(|r| r.skipped).sum(),
+                reads,
+                load_ms: 0,
+            };
+            loaded.triples_current = loaded.cur().triples;
+            loaded.triples_baseline = loaded.base().map_or(0, |g| g.triples);
+            Ok(Ok(loaded))
+        })
+    }
+
+    /// What a reader should know about how the files were read: each one
+    /// that differs from its build's record, and each that lost lines.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for r in &self.reads {
+            if r.basis == Basis::Changed {
+                notes.push(format!("{} differs from the sha256 its build-meta.json records: read checked", r.path.display()));
+            }
+            if r.skipped > 0 {
+                notes.push(format!("{}: left out {} lines that are not valid N-Triples", r.path.display(), r.skipped));
+            }
+        }
+        notes
     }
 
     /// Label/type index of the current build.
@@ -164,53 +253,148 @@ impl Loaded {
     }
 }
 
-/// Bulk-load N-Triples into `store`, leaving out lines that are not valid
-/// N-Triples instead of refusing the file (the parser resumes at the next line).
-/// Returns the text the label/type index should read — without the skipped
-/// lines, so it describes exactly what the store holds — and how many were skipped.
-/// Load the files beside `graph_nt` that exist; returns the lines skipped.
-fn load_beside(store: &Store, graph_nt: &Path, graph: Option<NamedNode>) -> anyhow::Result<usize> {
-    let mut skipped = 0;
-    for name in BESIDE_GRAPH {
-        let path = graph_nt.with_file_name(name);
-        if path.is_file() {
-            skipped += load_lenient(store, std::fs::read_to_string(&path)?, graph.clone())?.1;
-        }
-    }
-    Ok(skipped)
+/// A build's files that load into the store: its `graph.nt`, then each of
+/// [`BESIDE_GRAPH`] that is there.
+fn build_files(graph_nt: &Path) -> Vec<PathBuf> {
+    std::iter::once(graph_nt.to_path_buf())
+        .chain(BESIDE_GRAPH.iter().map(|name| graph_nt.with_file_name(name)).filter(|p| p.is_file()))
+        .collect()
 }
 
-fn load_lenient(store: &Store, text: String, graph: Option<NamedNode>) -> anyhow::Result<(String, usize)> {
-    // Checked parsing: an IRI the store accepted but the API would refuse
-    // (spaces, brackets) is skipped here rather than failing on selection.
-    let parser = || {
-        let p = RdfParser::from_format(RdfFormat::NTriples);
-        match &graph {
-            Some(g) => p.with_default_graph(g.clone()),
-            None => p,
-        }
+/// The sha256 of `path` its build recorded after checking every line, from
+/// the `build-meta.json` beside it; `None` when there is no such record.
+fn checked_record(path: &Path) -> Option<String> {
+    let key = match path.file_name()?.to_str()? {
+        "graph.nt" => "graph_sha256",
+        "complexity.nt" => "complexity_sha256",
+        _ => return None,
     };
-    let errors = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&errors);
+    let meta: Value = serde_json::from_slice(&std::fs::read(path.with_file_name("build-meta.json")).ok()?).ok()?;
+    if meta["ntriples_checked"] != true {
+        return None;
+    }
+    meta[key].as_str().map(str::to_owned)
+}
+
+/// Stream `path` into `store`. With `record` (the sha256 its build wrote
+/// after checking every line) it is read unchecked and hashed on the way in:
+/// `None` when the bytes were not those. Without, it is read checked: the
+/// lines that are not N-Triples are left out, and returned (0-based).
+fn read_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
+    let mut parser = RdfParser::from_format(RdfFormat::NTriples);
+    if let Some(g) = graph {
+        parser = parser.with_default_graph(g);
+    }
+    if record.is_some() {
+        parser = parser.lenient();
+    }
+    #[derive(Default)]
+    struct Refused {
+        errors: usize,
+        lines: BTreeSet<u64>,
+        at: ErrorLines,
+    }
+    let refused = Arc::new(Mutex::new(Refused::default()));
+    let found = Arc::clone(&refused);
     let mut loader = store.bulk_loader().on_parse_error(move |e| match e {
-        RdfParseError::Syntax(_) => {
-            counter.fetch_add(1, Ordering::Relaxed);
+        RdfParseError::Syntax(e) => {
+            let mut r = found.lock().expect("refused lines");
+            r.errors += 1;
+            if let Some(line) = e.location().and_then(|at| r.at.line(&at)) {
+                r.lines.insert(line);
+            }
             Ok(())
         }
         e => Err(e),
     });
-    loader.load_from_slice(parser(), text.as_bytes())?;
-    loader.commit()?;
-    if errors.load(Ordering::Relaxed) == 0 {
-        return Ok((text, 0));
+    let mut reader = Hashed { inner: BufReader::with_capacity(1 << 20, File::open(path)?), sha: record.map(|_| Sha256::new()) };
+    loader.load_from_reader(parser, &mut reader)?;
+    let refused = std::mem::take(&mut *refused.lock().expect("refused lines"));
+    if let (Some(want), Some(sha)) = (record, reader.sha.take()) {
+        let got: String = sha.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        if got != want || refused.errors > 0 {
+            return Ok(None);
+        }
     }
-    // Rare path: find the exact lines once, so the index skips the same ones.
-    let bad: BTreeSet<u64> = parser()
-        .for_slice(text.as_bytes())
-        .filter_map(|r| r.err().and_then(|e| e.location()).map(|l| l.start.line))
-        .collect();
-    let clean: Vec<&str> = text.lines().enumerate().filter(|(i, _)| !bad.contains(&(*i as u64))).map(|(_, l)| l).collect();
-    Ok((clean.join("\n") + "\n", bad.len()))
+    loader.commit()?;
+    Ok(Some(refused.lines))
+}
+
+/// A reader that hashes what passes through it, when asked to.
+struct Hashed<R> {
+    inner: R,
+    sha: Option<Sha256>,
+}
+
+impl<R: Read> Read for Hashed<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(sha) = &mut self.sha {
+            sha.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Read the graphs line by line, without the lines in the skip sets: the
+/// delta when there is a baseline (its `b` is the current build's index),
+/// else the current build's label/type index alone.
+fn index(current: &Path, baseline: Option<&Path>, skip_cur: &BTreeSet<u64>, skip_base: &BTreeSet<u64>) -> anyhow::Result<(Option<Analysis>, Option<Graph>)> {
+    let mut cur = FileLines::open(current, skip_cur)?;
+    let index = match baseline {
+        None => (None, Some(Graph::from_lines(&mut cur))),
+        Some(b) => {
+            let mut base = FileLines::open(b, skip_base)?;
+            let delta = diff::analyze_lines(&mut base, &mut cur);
+            base.done()?;
+            (Some(delta), None)
+        }
+    };
+    cur.done()?;
+    Ok(index)
+}
+
+/// A file's lines as they are needed, without the 0-based lines in `skip`.
+/// A read error ends them; [`FileLines::done`] returns it.
+struct FileLines<'a> {
+    path: PathBuf,
+    lines: std::io::Lines<BufReader<File>>,
+    at: u64,
+    skip: &'a BTreeSet<u64>,
+    error: Option<std::io::Error>,
+}
+
+impl<'a> FileLines<'a> {
+    fn open(path: &Path, skip: &'a BTreeSet<u64>) -> anyhow::Result<FileLines<'a>> {
+        let file = File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(FileLines { path: path.to_path_buf(), lines: BufReader::with_capacity(1 << 20, file).lines(), at: 0, skip, error: None })
+    }
+
+    fn done(self) -> anyhow::Result<()> {
+        match self.error {
+            Some(e) => Err(anyhow::anyhow!("{}: {e}", self.path.display())),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Iterator for FileLines<'_> {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        loop {
+            let line = match self.lines.next()? {
+                Ok(line) => line,
+                Err(e) => {
+                    self.error = Some(e);
+                    return None;
+                }
+            };
+            self.at += 1;
+            if !self.skip.contains(&(self.at - 1)) {
+                return Some(line);
+            }
+        }
+    }
 }
 
 /// The last segment of an IRI (after `#`, else after `/`).
@@ -252,6 +436,135 @@ mod tests {
     fn depths(l: &Loaded, query: &str) -> Vec<String> {
         let r = l.sparql(query, 10).unwrap();
         r["rows"].as_array().unwrap().iter().map(|row| row["d"]["value"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// A build as ontosys writes it: its build-meta.json records both files'
+    /// hashes, and says the build checked them when `checked` (0.19 did not).
+    fn recorded(dir: &Path, depth: u8, checked: bool) -> std::path::PathBuf {
+        let graph = build(dir, depth);
+        let mut meta = json!({
+            "graph_sha256": sha(&std::fs::read(&graph).unwrap()),
+            "complexity_sha256": sha(&std::fs::read(dir.join("complexity.nt")).unwrap()),
+        });
+        if checked {
+            meta["ntriples_checked"] = json!(true);
+        }
+        std::fs::write(dir.join("build-meta.json"), meta.to_string()).unwrap();
+        graph
+    }
+
+    fn bases(l: &Loaded) -> Vec<(String, Basis)> {
+        l.reads.iter().map(|r| (r.path.file_name().unwrap().to_string_lossy().into_owned(), r.basis)).collect()
+    }
+
+    fn pairs(v: &[(&str, Basis)]) -> Vec<(String, Basis)> {
+        v.iter().map(|(n, b)| (n.to_string(), *b)).collect()
+    }
+
+    #[test]
+    fn files_whose_bytes_match_a_checked_record_are_read_unchecked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let l = Loaded::load(&recorded(&tmp.path().join("b"), 3, true), None).unwrap();
+        assert_eq!(bases(&l), pairs(&[("graph.nt", Basis::Verified), ("complexity.nt", Basis::Verified)]));
+        let p = "<https://ontosys.io/ns/code#transitiveLoopDepth>";
+        assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ <urn:f> {p} ?d }}")), ["3"]);
+    }
+
+    /// No record, or one from a build that did not check its lines (0.19).
+    #[test]
+    fn files_without_a_checked_record_are_read_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        for graph in [build(&tmp.path().join("bare"), 1), recorded(&tmp.path().join("old"), 1, false)] {
+            let l = Loaded::load(&graph, None).unwrap();
+            assert_eq!(bases(&l), pairs(&[("graph.nt", Basis::Unrecorded), ("complexity.nt", Basis::Unrecorded)]));
+        }
+    }
+
+    /// A file changed after its build recorded it is read checked: its line
+    /// that is not N-Triples stays out of the store and out of the index.
+    #[test]
+    fn a_file_changed_after_its_record_is_read_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let graph = recorded(&tmp.path().join("b"), 1, true);
+        let mut text = std::fs::read_to_string(&graph).unwrap();
+        text.push_str("<http://e/a b> <http://www.w3.org/2000/01/rdf-schema#label> \"bad\" .\n");
+        std::fs::write(&graph, text).unwrap();
+        let l = Loaded::load(&graph, None).unwrap();
+        assert_eq!(bases(&l), pairs(&[("graph.nt", Basis::Changed), ("complexity.nt", Basis::Verified)]));
+        assert_eq!((l.reads[0].skipped, l.skipped_lines), (1, 1));
+        let r = l.sparql("SELECT ?s WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> \"bad\" }", 10).unwrap();
+        assert_eq!(r["rows"].as_array().unwrap().len(), 0, "{r}");
+        assert!(!l.cur().labels.contains_key("<http://e/a b>"));
+        assert_eq!(l.triples_current, 1);
+    }
+
+    fn sorted(lines: &[&str]) -> String {
+        let mut v = lines.to_vec();
+        v.sort();
+        v.iter().map(|l| format!("{l}\n")).collect()
+    }
+
+    const TYPE: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+    const LABEL: &str = "<http://www.w3.org/2000/01/rdf-schema#label>";
+    const FUNCTION: &str = "<http://codeontology.org/ontology/Function>";
+
+    fn graph_of(name: &str, label: &str, hash: &str, file: &str, calls: Option<&str>) -> Vec<String> {
+        let mut v = vec![
+            format!("<http://e/{name}> {TYPE} {FUNCTION} ."),
+            format!("<http://e/{name}> {LABEL} \"{label}\" ."),
+            format!("<http://e/{name}> <https://ontosys.io/ns/code#definitionSha256> \"{hash}\" ."),
+            format!("<http://e/{name}> <http://example.org/code/filePath> \"{file}\" ."),
+            format!("<http://e/{name}> <http://example.org/code/startLine> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> ."),
+        ];
+        if let Some(c) = calls {
+            v.push(format!("<http://e/{name}> <https://ontosys.io/ns/code#calls> <http://e/{c}> ."));
+        }
+        v
+    }
+
+    fn write_graph(dir: &Path, lines: &[String]) -> (std::path::PathBuf, String) {
+        std::fs::create_dir_all(dir).unwrap();
+        let text = sorted(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        std::fs::write(dir.join("graph.nt"), &text).unwrap();
+        (dir.join("graph.nt"), text)
+    }
+
+    /// Read from the file, the index is the one `Graph::load` builds from its text.
+    #[test]
+    fn the_index_is_the_one_graph_load_builds_from_the_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = [graph_of("f1", "one", "h1", "a.py", None), graph_of("f2", "two", "h2", "a.py", Some("f1"))].concat();
+        let (graph, text) = write_graph(&tmp.path().join("b"), &lines);
+        let l = Loaded::load(&graph, None).unwrap();
+        assert_eq!(l.cur(), &Graph::load(&text));
+        assert_eq!(l.triples_current, 11);
+    }
+
+    /// Read from the files, the delta is the one `diff::analyze` computes from the texts.
+    #[test]
+    fn a_baseline_delta_is_the_one_analyze_computes_from_the_texts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old = [graph_of("f1", "one", "h1", "a.py", None), graph_of("f2", "two", "h2", "a.py", Some("f1"))].concat();
+        let new = [
+            graph_of("g1", "one", "h1", "b.py", None),
+            graph_of("f2", "two", "h9", "a.py", Some("g1")),
+            graph_of("f3", "three", "h3", "a.py", None),
+        ]
+        .concat();
+        let (base, old_text) = write_graph(&tmp.path().join("old"), &old);
+        let (cur, new_text) = write_graph(&tmp.path().join("new"), &new);
+        let l = Loaded::load(&cur, Some(&base)).unwrap();
+        let got = l.analysis.as_ref().unwrap();
+        let want = diff::analyze(&old_text, &new_text);
+        assert_eq!((&got.a, &got.b, &got.diffs), (&want.a, &want.b, &want.diffs));
+        assert_eq!((&got.added, &got.removed, &got.changed), (&want.added, &want.removed, &want.changed));
+        assert_eq!((&got.moves, &got.shifted), (&want.moves, &want.shifted));
+        assert_eq!(got.moves.len(), 1, "f1 moved to b.py as g1: {:?}", got.moves);
     }
 
     /// A baseline's files beside its graph load into the baseline graph, the

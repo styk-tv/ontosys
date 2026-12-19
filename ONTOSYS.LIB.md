@@ -115,6 +115,10 @@ The store is in-process, with no database or server. It holds `graph.nt` with th
 beside it, so one query joins the code, its growth facts and the build. The calls query on `main` returns
 `common → contains`.
 
+The files stream in. A file whose bytes match the sha256 its build recorded after checking every line
+(`ntriples_checked` in `build-meta.json`) is read without being checked again; any other file is read checked.
+`graph.reads` says how each file was read, and `graph.notes()` names a file that changed since its build.
+
 ### 2.3 Compare two branches
 
 **Input:** two checkouts, each built. Today the second one is a clone of the branch beside the repository, so the
