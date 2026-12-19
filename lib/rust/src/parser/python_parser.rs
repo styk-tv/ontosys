@@ -111,35 +111,55 @@ impl<'a> PyFile<'a> {
     }
 
     /// The docstring of a function, class or module body: its first statement,
-    /// when that is a string, cleaned as `inspect.cleandoc` does.
+    /// when that is a str literal, cleaned as `inspect.cleandoc` does.
     fn docstring(&self, body: Node<'a>) -> Option<String> {
         self.docstring_at(body).map(|(_, doc)| doc)
     }
 
-    /// The docstring of a body and the statement that holds it.
+    /// The docstring of a body and the statement that holds it, by Python's
+    /// rule (`ast.get_docstring`): the first statement, comments skipped, when
+    /// it is a str literal alone. Adjacent literals are one string, and
+    /// parentheses make no node in Python's tree. An f-string or a bytes
+    /// literal, alone or in a concatenation, is no docstring.
     fn docstring_at(&self, body: Node<'a>) -> Option<(Node<'a>, String)> {
-        let mut c = body.walk();
-        let first = body.named_children(&mut c).next()?;
+        let first = code_children(body).into_iter().next()?;
         if first.kind() != "expression_statement" {
             return None;
         }
-        let mut k = first.walk();
-        let string = first.named_children(&mut k).next()?;
-        if string.kind() != "string" {
-            return None;
+        let [mut value] = code_children(first)[..] else { return None };
+        while value.kind() == "parenthesized_expression" {
+            let [inner] = code_children(value)[..] else { return None };
+            value = inner;
         }
-        let doc = clean_doc(self.string_text(string)?);
+        let parts = match value.kind() {
+            "string" => vec![value],
+            "concatenated_string" => code_children(value),
+            _ => return None,
+        };
+        let mut raw = String::new();
+        for part in parts {
+            raw.push_str(self.str_text(part)?);
+        }
+        let doc = clean_doc(&raw);
         (!doc.is_empty()).then_some((first, doc))
     }
 
-    /// The text between a string's quotes as written: escape sequences and
-    /// interpolations stay as they are in the source.
-    fn string_text(&self, string: Node<'a>) -> Option<&'a str> {
+    /// The text between a str literal's quotes as written (escape sequences
+    /// stay as they are in the source), or none for any other string: only no
+    /// prefix, `r` and `u` make a str with no interpolation.
+    fn str_text(&self, string: Node<'a>) -> Option<&'a str> {
+        if string.kind() != "string" {
+            return None;
+        }
         let mut c = string.walk();
         let parts: Vec<Node> = string.children(&mut c).collect();
-        let start = parts.iter().find(|p| p.kind() == "string_start")?.end_byte();
+        let open = parts.iter().find(|p| p.kind() == "string_start")?;
+        let prefix = self.text(*open).trim_end_matches(['"', '\'']).to_ascii_lowercase();
+        if !matches!(prefix.as_str(), "" | "r" | "u") {
+            return None;
+        }
         let end = parts.iter().rev().find(|p| p.kind() == "string_end")?.start_byte();
-        std::str::from_utf8(self.src.get(start..end)?).ok()
+        std::str::from_utf8(self.src.get(open.end_byte()..end)?).ok()
     }
 
     fn class(&mut self, n: Node<'a>, decorators: &[String]) {
@@ -404,6 +424,12 @@ impl<'a> PyFile<'a> {
             }));
         }
     }
+}
+
+/// The named children of `n` that are code, not comments.
+fn code_children(n: Node) -> Vec<Node> {
+    let mut c = n.walk();
+    n.named_children(&mut c).filter(|k| k.kind() != "comment").collect()
 }
 
 /// Where a definition's last statement ends. tree-sitter puts the comments
@@ -690,12 +716,62 @@ def f():
         assert_eq!(doc_of(&n, "f").as_deref(), Some("Split on \\n and \\t."));
     }
 
-    /// The doc is the text between the quotes as written: an interpolation
-    /// is not dropped.
+    /// A raw or u-prefixed string is a docstring, its text kept as written.
     #[test]
-    fn a_docstring_keeps_all_of_its_text() {
-        let n = parse("def f():\n    f\"\"\"Uses {x} here.\"\"\"\n");
-        assert_eq!(doc_of(&n, "f").as_deref(), Some("Uses {x} here."));
+    fn a_raw_docstring_is_kept_verbatim() {
+        let n = parse(r#"def f():
+    r"""Match \d+ and \n here."""
+def g():
+    U'Plain.'
+"#);
+        assert_eq!(doc_of(&n, "f").as_deref(), Some(r"Match \d+ and \n here."));
+        assert_eq!(doc_of(&n, "g").as_deref(), Some("Plain."));
+    }
+
+    /// Python's rule (`ast.get_docstring`): only a str literal is a
+    /// docstring. An f-string is a joined string and a bytes literal is
+    /// bytes; neither is one, alone or in a concatenation.
+    #[test]
+    fn an_fstring_or_bytes_is_not_a_docstring() {
+        let n = parse(r#"def f():
+    f"""Uses {x} here."""
+def b():
+    b"""Bytes."""
+def rb():
+    Rb'Raw bytes.'
+def mixed():
+    "Plain " f"and {x}."
+"#);
+        for name in ["f", "b", "rb", "mixed"] {
+            assert_eq!(doc_of(&n, name), None, "{name}");
+        }
+        assert_eq!(file_doc(&parse("F\"\"\"Not a module doc.\"\"\"\n")), None);
+    }
+
+    /// Adjacent string literals are one string, as Python joins them, in
+    /// parentheses or not.
+    #[test]
+    fn implicit_concatenation_is_one_docstring() {
+        let n = parse(r#"def f():
+    "First. " 'Second.'
+def g():
+    ("One "
+     "two.")
+"#);
+        assert_eq!(doc_of(&n, "f").as_deref(), Some("First. Second."));
+        assert_eq!(doc_of(&n, "g").as_deref(), Some("One two."));
+    }
+
+    #[test]
+    fn a_comment_before_the_module_docstring_does_not_hide_it() {
+        let n = parse("#!/usr/bin/env python\n# Copyright x\n\"\"\"The module.\"\"\"\n");
+        assert_eq!(file_doc(&n).as_deref(), Some("The module."));
+    }
+
+    #[test]
+    fn a_comment_before_a_functions_docstring_does_not_hide_it() {
+        let n = parse("def f():\n    # note\n    \"\"\"About f.\"\"\"\n    return 1\n");
+        assert_eq!(doc_of(&n, "f").as_deref(), Some("About f."));
     }
 
     #[test]
