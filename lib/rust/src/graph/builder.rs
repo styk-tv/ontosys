@@ -473,6 +473,10 @@ impl GraphBuilder {
             ));
         }
 
+        if let Some(loc) = &variant.location {
+            self.add_location_triples(&variant_iri, loc);
+        }
+
         // Process variant fields
         for field in &variant.fields {
             self.process_field(field, &variant_iri)?;
@@ -1451,6 +1455,13 @@ mod tests {
     fn a_file_doc_is_stated_on_the_file_node() {
         let nt = graph_of(&[("src/lib.rs", "//! Top.\npub fn f() {}\n")]);
         assert!(nt.contains("/file/src/lib.rs> <http://example.org/code/documentation> \"Top.\""), "{nt}");
+    }
+
+    #[test]
+    fn an_enum_variant_has_its_lines() {
+        let nt = graph_of(&[("src/lib.rs", "pub enum E {\n    A,\n    B {\n        x: u8,\n    },\n}\n")]);
+        assert!(nt.contains("/variant/B> <http://example.org/code/startLine> \"3\""), "{nt}");
+        assert!(nt.contains("/variant/B> <http://example.org/code/endLine> \"5\""), "{nt}");
     }
 
     fn func_at(name: &str, file: &str, line: usize) -> AstNode {

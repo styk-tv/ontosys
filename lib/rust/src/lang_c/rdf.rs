@@ -216,6 +216,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(pi.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(pi.clone(), cx("signature"), lit(&p.signature)));
             out.add(Triple::new(pi.clone(), cx("line"), int(p.line)));
+            out.add(Triple::new(pi.clone(), cx("endLine"), int(p.end_line)));
             for d in ix.global_defs(&p.name, &f.path).into_iter().take(32) {
                 out.add(Triple::new(pi.clone(), cx("declares"), d.iri.clone()));
             }
@@ -228,6 +229,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(si.clone(), cx("definedIn"), fi.clone()));
             out.add(Triple::new(si.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(si.clone(), cx("line"), int(s.line)));
+            out.add(Triple::new(si.clone(), cx("endLine"), int(s.end_line)));
             if let Some(c) = &s.comment {
                 out.add(Triple::new(si.clone(), rdfs::comment(), lit(c)));
             }
@@ -239,6 +241,8 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
                 out.add(Triple::label(fli.clone(), &fld.name));
                 out.add(Triple::new(fli.clone(), cx("index"), int(i)));
                 out.add(Triple::new(fli.clone(), cx("typeText"), lit(&fld.type_text)));
+                out.add(Triple::new(fli.clone(), cx("line"), int(fld.line)));
+                out.add(Triple::new(fli.clone(), cx("endLine"), int(fld.end_line)));
                 if let Some(c) = &fld.comment {
                     out.add(Triple::new(fli.clone(), rdfs::comment(), lit(c)));
                 }
@@ -255,20 +259,23 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(ei.clone(), cx("definedIn"), fi.clone()));
             out.add(Triple::new(ei.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(ei.clone(), cx("line"), int(e.line)));
+            out.add(Triple::new(ei.clone(), cx("endLine"), int(e.end_line)));
             if let Some(c) = &e.comment {
                 out.add(Triple::new(ei.clone(), rdfs::comment(), lit(c)));
             }
-            for (i, (name, value, comment)) in e.members.iter().enumerate() {
-                let mi = Iri::new(format!("{}/member/{}", ei.as_str(), iri_segment(name)));
+            for (i, m) in e.members.iter().enumerate() {
+                let mi = Iri::new(format!("{}/member/{}", ei.as_str(), iri_segment(&m.name)));
                 out.add(Triple::new(ei.clone(), cx("hasMember"), mi.clone()));
                 out.add(Triple::type_of(mi.clone(), cx("EnumMember")));
                 out.add(Triple::new(mi.clone(), containment::in_file(), fi.clone()));
-                out.add(Triple::label(mi.clone(), name));
+                out.add(Triple::label(mi.clone(), &m.name));
                 out.add(Triple::new(mi.clone(), cx("index"), int(i)));
-                if !value.is_empty() {
-                    out.add(Triple::new(mi.clone(), cx("value"), lit(value)));
+                out.add(Triple::new(mi.clone(), cx("line"), int(m.line)));
+                out.add(Triple::new(mi.clone(), cx("endLine"), int(m.end_line)));
+                if !m.value.is_empty() {
+                    out.add(Triple::new(mi.clone(), cx("value"), lit(&m.value)));
                 }
-                if let Some(c) = comment {
+                if let Some(c) = &m.comment {
                     out.add(Triple::new(mi.clone(), rdfs::comment(), lit(c)));
                 }
             }
@@ -282,6 +289,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(ti.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(ti.clone(), cx("text"), lit(&t.text)));
             out.add(Triple::new(ti.clone(), cx("line"), int(t.line)));
+            out.add(Triple::new(ti.clone(), cx("endLine"), int(t.end_line)));
         }
 
         for m in &f.macros {
@@ -292,6 +300,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(mi.clone(), containment::in_file(), fi.clone()));
             out.add(Triple::new(mi.clone(), cx("value"), lit(&m.value)));
             out.add(Triple::new(mi.clone(), cx("line"), int(m.line)));
+            out.add(Triple::new(mi.clone(), cx("endLine"), int(m.end_line)));
             if let Some(p) = &m.params {
                 out.add(Triple::new(mi.clone(), cx("macroParameters"), lit(p)));
             }
@@ -306,6 +315,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(gi.clone(), cx("typeText"), lit(&g.type_text)));
             out.add(Triple::new(gi.clone(), cx("isStatic"), boolean(g.is_static)));
             out.add(Triple::new(gi.clone(), cx("line"), int(g.line)));
+            out.add(Triple::new(gi.clone(), cx("endLine"), int(g.end_line)));
         }
     }
 }
@@ -657,6 +667,58 @@ mod tests {
         assert!(has("selfCalls", "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"));
         assert!(nt.contains(&format!("<{}> <https://ontosys.io/ns/code#definitionSha256> \"", f.as_str())));
         assert!(nt.contains(&format!("<{}> <https://ontosys.io/ns/c#complexity> \"2\"", f.as_str())), "cx:complexity stays");
+    }
+
+    fn c_graph_with(src: &str, lists: Option<&crate::lang_c::prepass::MacroLists>) -> String {
+        let files = vec![crate::lang_c::extract(&mut crate::lang_c::new_parser(), "t.c", src, lists)];
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        to_triples("p", &files, &ix, &mut out);
+        out.to_ntriples()
+    }
+
+    fn c_graph(src: &str) -> String {
+        c_graph_with(src, None)
+    }
+
+    #[test]
+    fn every_c_entity_has_an_end_line_and_fields_and_members_have_lines() {
+        let nt = c_graph("struct s {\n  int a;\n  int b;\n};\nenum e {\n  X,\n  Y\n};\n#define M(a) \\\n  (a)\n");
+        for (tail, line, end) in [("struct/t.c/s>", 1, 4), ("struct/t.c/s/field/b>", 3, 3), ("enum/t.c/e/member/Y>", 7, 7), ("macro/t.c/M>", 9, 10)] {
+            assert!(nt.contains(&format!("{tail} <https://ontosys.io/ns/c#line> \"{line}\"")), "{tail} line\n{nt}");
+            assert!(nt.contains(&format!("{tail} <https://ontosys.io/ns/c#endLine> \"{end}\"")), "{tail} endLine\n{nt}");
+        }
+    }
+
+    /// Lines are the file's own: the prepass erases an attribute call (one
+    /// spanning two lines too) to spaces and keeps every newline, and a
+    /// macro's continuation lines are its own.
+    #[test]
+    fn lines_are_the_files_own_lines_through_the_prepass() {
+        let src = "#define NOINLINE __attribute__((noinline))\n\
+                   #define NO_SANITIZE(s) __attribute__((no_sanitize(s)))\n\
+                   #define TWICE(x) \\\n  ((x) + \\\n   (x))\n\
+                   NOINLINE\nstatic int f(int v)\n{\n  return TWICE(v);\n}\n\
+                   NO_SANITIZE(\n  \"thread\")\nstruct s {\n  int a;\n  int b;\n};\n\
+                   enum e {\n  X = TWICE(1),\n  Y\n};\n";
+        let lists = crate::lang_c::prepass::derive_macros(&[("t.c".to_string(), src.to_string())]);
+        assert!(lists.erased.contains("NOINLINE") && lists.erased.contains("NO_SANITIZE"), "{lists:?}");
+        let nt = c_graph_with(src, Some(&lists));
+        let at = |tail: &str, local: &str, n: usize| {
+            assert!(nt.contains(&format!("{tail} <https://ontosys.io/ns/c#{local}> \"{n}\"")), "{tail} {local} {n}\n{nt}");
+        };
+        at("fn/t.c/f>", "startLine", 7);
+        at("fn/t.c/f>", "endLine", 10);
+        at("macro/t.c/TWICE>", "line", 3);
+        at("macro/t.c/TWICE>", "endLine", 5);
+        at("struct/t.c/s>", "line", 13);
+        at("struct/t.c/s>", "endLine", 16);
+        at("struct/t.c/s/field/b>", "line", 15);
+        at("struct/t.c/s/field/b>", "endLine", 15);
+        at("enum/t.c/e>", "line", 17);
+        at("enum/t.c/e>", "endLine", 20);
+        at("enum/t.c/e/member/X>", "line", 18);
+        at("enum/t.c/e/member/Y>", "endLine", 19);
     }
 
     #[test]

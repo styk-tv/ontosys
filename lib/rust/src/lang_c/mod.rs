@@ -93,6 +93,7 @@ pub struct CPrototype {
     pub name: String,
     pub signature: String,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -100,6 +101,9 @@ pub struct CField {
     pub name: String,
     pub type_text: String,
     pub comment: Option<String>,
+    /// The lines of its declaration (`int a, b;` gives both fields the same)
+    pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,15 +113,26 @@ pub struct CStruct {
     pub fields: Vec<CField>,
     pub comment: Option<String>,
     pub line: usize,
+    pub end_line: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CEnumMember {
+    pub name: String,
+    /// The value's text, empty when none is written
+    pub value: String,
+    pub comment: Option<String>,
+    pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct CEnum {
     pub name: String,
-    /// (name, value text, comment)
-    pub members: Vec<(String, String, Option<String>)>,
+    pub members: Vec<CEnumMember>,
     pub comment: Option<String>,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,6 +140,7 @@ pub struct CTypedef {
     pub name: String,
     pub text: String,
     pub line: usize,
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +149,8 @@ pub struct CMacro {
     pub params: Option<String>,
     pub value: String,
     pub line: usize,
+    /// Its last line, continuation lines included
+    pub end_line: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -141,6 +159,7 @@ pub struct CGlobal {
     pub type_text: String,
     pub is_static: bool,
     pub line: usize,
+    pub end_line: usize,
 }
 
 
@@ -265,6 +284,7 @@ fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mu
                         params: None,
                         value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
                         line: ch.start_position().row + 1,
+                        end_line: last_line(ch),
                     });
                 }
             }
@@ -275,6 +295,7 @@ fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mu
                         params: ch.child_by_field_name("parameters").map(|p| norm_ws(text(p, b))),
                         value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
                         line: ch.start_position().row + 1,
+                        end_line: last_line(ch),
                     });
                 }
             }
@@ -327,6 +348,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                         name,
                         signature: norm_ws(text(node, b).trim_end_matches(';')),
                         line: node.start_position().row + 1,
+                        end_line: last_line(node),
                     });
                 }
             }
@@ -343,6 +365,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                     type_text: norm_ws(&format!("{} {}", text(t, b), decl_text)),
                     is_static,
                     line: node.start_position().row + 1,
+                    end_line: last_line(node),
                 });
             }
         }
@@ -504,6 +527,7 @@ fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
                             fields,
                             comment: leading_comment(decl_owner(n), b, raw),
                             line: n.start_position().row + 1,
+                            end_line: last_line(n),
                         });
                     }
                 }
@@ -516,11 +540,13 @@ fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
                         for e in body.named_children(&mut c) {
                             if e.kind() == "enumerator" {
                                 if let Some(nn) = e.child_by_field_name("name") {
-                                    members.push((
-                                        text(nn, b).to_string(),
-                                        e.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                                        leading_comment(e, b, raw).or_else(|| trailing_comment(e, b)),
-                                    ));
+                                    members.push(CEnumMember {
+                                        name: text(nn, b).to_string(),
+                                        value: e.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
+                                        comment: leading_comment(e, b, raw).or_else(|| trailing_comment(e, b)),
+                                        line: e.start_position().row + 1,
+                                        end_line: last_line(e),
+                                    });
                                 }
                             }
                         }
@@ -529,6 +555,7 @@ fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
                             members,
                             comment: leading_comment(decl_owner(n), b, raw),
                             line: n.start_position().row + 1,
+                            end_line: last_line(n),
                         });
                     }
                 }
@@ -544,6 +571,7 @@ fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
                                 name,
                                 text: norm_ws(text(n, b).trim_end_matches(';')),
                                 line: n.start_position().row + 1,
+                                end_line: last_line(n),
                             });
                         }
                     }
@@ -574,6 +602,8 @@ fn collect_fields(list: Node, b: &[u8], raw: &[u8], out: &mut Vec<CField>) {
                             name: text(nn, b).to_string(),
                             type_text: norm_ws(&format!("{} {}", ty, rest)),
                             comment: comment.clone(),
+                            line: fd.start_position().row + 1,
+                            end_line: last_line(fd),
                         });
                     }
                 }
@@ -613,6 +643,17 @@ fn decl_owner(n: Node) -> Node {
 // ----------------------------------------------------------------------------
 // Helpers
 // ----------------------------------------------------------------------------
+
+/// The 1-based line `n` ends on. A node that takes in its line's newline
+/// (a `#define`) ends on the line before the one its end points to.
+fn last_line(n: Node) -> usize {
+    let e = n.end_position();
+    if e.column == 0 && e.row > n.start_position().row {
+        e.row
+    } else {
+        e.row + 1
+    }
+}
 
 fn text<'a>(n: Node, b: &'a [u8]) -> &'a str {
     n.utf8_text(b).unwrap_or("")

@@ -244,6 +244,8 @@ pub struct EnumVariant {
     pub fields: Vec<FieldNode>,
     pub discriminant: Option<String>,
     pub doc_comment: Option<String>,
+    /// From the line of its name to its end, where the parser reads it
+    pub location: Option<SourceLocation>,
 }
 
 /// Trait definition

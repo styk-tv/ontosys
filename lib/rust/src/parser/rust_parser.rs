@@ -490,6 +490,7 @@ impl<'a> RsFile<'a> {
                     fields: v.child_by_field_name("body").map(|b| self.fields(b)).unwrap_or_default(),
                     discriminant: v.child_by_field_name("value").map(|x| self.one_line(x)),
                     doc_comment: vdoc,
+                    location: v.child_by_field_name("name").map(|x| self.loc(x, v)),
                 });
             }
         }
