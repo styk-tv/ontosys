@@ -162,3 +162,42 @@ fn blockers_hang_on_their_estimate() {
     let c = closure(&data);
     assert!(!c.islands.keys().any(|k| k.ends_with("#Blocker")), "{:?}", c.islands);
 }
+
+#[test]
+fn rust_trait_methods_sit_under_their_trait() {
+    let data = build("traits", &[(
+        "src/lib.rs",
+        concat!(
+            "pub trait Shape {\n",
+            "    const SIDES: u32;\n",
+            "    fn area(&self) -> f64;\n",
+            "    fn describe(&self) -> String {\n",
+            "        fn inner() -> u8 { 1 }\n",
+            "        let mut s = String::new();\n",
+            "        for _ in 0..inner() { s.push('x'); }\n",
+            "        s\n",
+            "    }\n",
+            "}\n",
+            "pub fn area() -> f64 { 0.0 }\n",
+        ),
+    )]);
+    let nt = read(&data, "graph.nt");
+    let file = "http://example.org/data/project/traits/file/src/lib.rs";
+    let shape = format!("<{file}/trait/Shape>");
+    let has_method = pairs(&nt, "<http://codeontology.org/ontology/hasMethod>");
+    for m in ["area", "describe"] {
+        let iri = format!("<{file}/trait/Shape/fn/{m}>");
+        assert!(typed(&nt, "http://codeontology.org/ontology/Function").contains(&iri), "no function {iri}\n{nt}");
+        assert!(has_method.contains(&(shape.as_str(), iri.as_str())), "missing: {shape} co:hasMethod {iri}");
+    }
+    // The free function of the same name keeps its own IRI, no suffix; what
+    // a default method's body defines, and the trait's constant, stay as they were.
+    let functions = typed(&nt, "http://codeontology.org/ontology/Function");
+    assert!(functions.contains(&format!("<{file}/fn/area>")), "{functions:?}");
+    assert!(!functions.iter().any(|f| f.contains("~")), "{functions:?}");
+    assert!(functions.contains(&format!("<{file}/fn/inner>")), "{functions:?}");
+    assert!(nt.contains(&format!("<{file}/const/SIDES> ")), "SIDES moved");
+    // complexity still attaches to the method where it now sits
+    let cx = read(&data, "complexity.nt");
+    assert!(cx.contains(&format!("<{file}/trait/Shape/fn/describe/estimate> ")), "{cx}");
+}

@@ -172,8 +172,21 @@ impl<'a> RsFile<'a> {
             "enum_item" => self.enum_item(n),
             "trait_item" => {
                 self.trait_item(n);
+                // Its methods are the trait's (trait_item); what their bodies
+                // define, and the rest of the body, is the file's.
                 if let Some(body) = n.child_by_field_name("body") {
-                    self.walk(body);
+                    let mut c = body.walk();
+                    let kids: Vec<Node<'a>> = body.named_children(&mut c).collect();
+                    for k in kids {
+                        match k.kind() {
+                            "function_item" | "function_signature_item" => {
+                                if let Some(b) = k.child_by_field_name("body") {
+                                    self.walk(b);
+                                }
+                            }
+                            _ => self.item(k),
+                        }
+                    }
                 }
             }
             "impl_item" => {
@@ -317,7 +330,13 @@ impl<'a> RsFile<'a> {
     }
 
     fn function(&mut self, n: Node<'a>, foreign_abi: Option<String>) {
-        let Some(name) = self.name_of(n) else { return };
+        if let Some(node) = self.function_node(n, foreign_abi) {
+            self.out.push(AstNode::Function(node));
+        }
+    }
+
+    fn function_node(&self, n: Node<'a>, foreign_abi: Option<String>) -> Option<FunctionNode> {
+        let name = self.name_of(n)?;
         let (doc, attrs) = self.preamble(n);
         let (mut is_async, mut is_const, mut is_unsafe, mut is_extern, mut abi) = (false, false, false, foreign_abi.is_some(), foreign_abi);
         let mut c = n.walk();
@@ -352,7 +371,7 @@ impl<'a> RsFile<'a> {
             attributes: attrs,
             location: Some(self.loc(name, n)),
         };
-        self.out.push(AstNode::Function(node));
+        Some(node)
     }
 
     fn fields(&self, body: Node) -> Vec<FieldNode> {
@@ -463,10 +482,20 @@ impl<'a> RsFile<'a> {
             }
             None => Vec::new(),
         };
-        // Methods and constants are entities of their own (flat, as before);
-        // an associated type is the trait's.
+        // Its methods and associated types are the trait's; its constants are
+        // entities of the file's (flat, as before).
         let mut items = Vec::new();
         if let Some(body) = n.child_by_field_name("body") {
+            let mut c = body.walk();
+            let methods: Vec<Node<'a>> = body
+                .named_children(&mut c)
+                .filter(|k| matches!(k.kind(), "function_item" | "function_signature_item"))
+                .collect();
+            for m in methods {
+                if let Some(f) = self.function_node(m, None) {
+                    items.push(TraitItem::Method(f));
+                }
+            }
             let mut c = body.walk();
             for t in body.named_children(&mut c).filter(|k| k.kind() == "associated_type") {
                 items.push(TraitItem::Type(AssociatedType {
@@ -927,8 +956,22 @@ mod tests {
         let Some(AstNode::Trait(t)) = nodes.iter().find(|n| matches!(n, AstNode::Trait(_))) else { panic!("no trait") };
         assert_eq!(t.name, "Parser");
         assert_eq!(t.supertraits, vec!["Clone", "Send"]);
-        // the method signature is a function of its own, as it always was
-        assert!(nodes.iter().any(|n| matches!(n, AstNode::Function(f) if f.name == "parse")));
+        // the method is the trait's, as a Go interface's is, not the file's
+        assert!(t.items.iter().any(|i| matches!(i, TraitItem::Method(f) if f.name == "parse")), "{:?}", t.items);
+        assert!(!nodes.iter().any(|n| matches!(n, AstNode::Function(_))));
+    }
+
+    /// What a default method's body defines is the file's, as any function's is.
+    #[test]
+    fn a_default_methods_nested_items_stay_with_the_file() {
+        let nodes = parse("trait T {\n    const N: u8;\n    fn d(&self) -> u8 {\n        fn inner() -> u8 { 1 }\n        inner()\n    }\n}\n");
+        let Some(AstNode::Trait(t)) = nodes.iter().find(|n| matches!(n, AstNode::Trait(_))) else { panic!("no trait") };
+        let methods: Vec<&str> = t.items.iter().filter_map(|i| if let TraitItem::Method(f) = i { Some(f.name.as_str()) } else { None }).collect();
+        assert_eq!(methods, vec!["d"]);
+        let d = t.items.iter().find_map(|i| if let TraitItem::Method(f) = i { Some(f) } else { None }).unwrap();
+        assert!(d.location.as_ref().unwrap().end_line.is_some(), "a method holds what its body defines");
+        assert!(nodes.iter().any(|n| matches!(n, AstNode::Function(f) if f.name == "inner")));
+        assert!(nodes.iter().any(|n| matches!(n, AstNode::Const(c) if c.name == "N")));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use crate::parser::comment_extractor::{CommentKind, FileComments};
 use crate::parser::markdown_parser::MarkdownFile;
-use crate::parser::AstNode;
+use crate::parser::{AstNode, SourceLocation, TraitItem};
 
 /// Top-level docs metadata structure written to `docs.json`
 #[derive(Debug, Clone, Serialize)]
@@ -198,23 +198,38 @@ fn find_nearest_entity_iri(
 ) -> Option<String> {
     let mut best: Option<(usize, String)> = None; // (distance, iri)
 
+    // Every top-level node, and a trait's methods, which are the trait's items.
+    let mut candidates: Vec<(&SourceLocation, String)> = Vec::new();
     for node in ast_nodes {
         if let Some(loc) = node.location() {
-            // Doc comments appear before the entity, so entity start_line >= comment_line
-            if loc.start_line >= comment_line {
-                let distance = loc.start_line - comment_line;
-                // Only match within a reasonable proximity (10 lines)
-                if distance <= 10 {
-                    let iri = build_entity_iri(file_iri_base, node);
-                    match &best {
-                        Some((best_dist, _)) if distance < *best_dist => {
-                            best = Some((distance, iri));
-                        }
-                        None => {
-                            best = Some((distance, iri));
-                        }
-                        _ => {}
+            candidates.push((loc, build_entity_iri(file_iri_base, node)));
+        }
+        if let AstNode::Trait(t) = node {
+            let trait_iri = build_entity_iri(file_iri_base, node);
+            for item in &t.items {
+                if let TraitItem::Method(f) = item {
+                    if let Some(loc) = &f.location {
+                        candidates.push((loc, format!("{}/fn/{}", trait_iri, f.name)));
                     }
+                }
+            }
+        }
+    }
+
+    for (loc, iri) in candidates {
+        // Doc comments appear before the entity, so entity start_line >= comment_line
+        if loc.start_line >= comment_line {
+            let distance = loc.start_line - comment_line;
+            // Only match within a reasonable proximity (10 lines)
+            if distance <= 10 {
+                match &best {
+                    Some((best_dist, _)) if distance < *best_dist => {
+                        best = Some((distance, iri));
+                    }
+                    None => {
+                        best = Some((distance, iri));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -389,5 +404,15 @@ mod tests {
         });
         let iri = build_entity_iri(file_iri, &node);
         assert_eq!(iri, "http://example.org/data/file/proj/src_lib_rs/fn/parse");
+    }
+
+    /// A trait method is the trait's item, not a top-level node: its doc
+    /// comment is still its own, never the next top-level function's.
+    #[test]
+    fn a_trait_methods_doc_comment_is_the_methods() {
+        let src = "pub trait Shape {\n    /// The area.\n    fn area(&self) -> f64;\n}\npub fn other() {}\n";
+        let nodes = crate::parser::RustParser::new().unwrap().parse_file(std::path::Path::new("lib.rs"), src).unwrap();
+        let base = "http://example.org/data/file/proj/lib_rs";
+        assert_eq!(find_nearest_entity_iri(2, &nodes, base).as_deref(), Some("http://example.org/data/file/proj/lib_rs/trait/Shape/fn/area"));
     }
 }
