@@ -41,16 +41,16 @@ ontosys init: Creating .ontosys directory...
 
 ℹ Building knowledge graph...
 
-  Generated 25523 RDF triples
+  Generated 25511 RDF triples
 
 ℹ Saving outputs...
-  → graph.ttl (1988008 bytes)
-  → graph.nt (4858891 bytes)
-  → complexity.nt (3300699 bytes)
+  → graph.ttl (2069027 bytes)
+  → graph.nt (5103337 bytes)
+  → complexity.nt (3850184 bytes)
   → inputs.sha256 (48 files)
-  → graph.json (2476702 bytes)
+  → graph.json (2891819 bytes)
 ℹ Extracting documentation metadata...
-  → docs.json (205517 bytes)
+  → docs.json (205215 bytes)
 
 ✓ Build complete!
 ```
@@ -98,15 +98,21 @@ Processing:
   Files failed: 0
 
 Graph:
-  RDF triples: 25523
+  RDF triples: 25511
   Nodes: 2925
-  Edges: 4529
+  Edges: 5857
+
+Closure:
+  Nodes: 5233 in 1 component(s)
+  Islands: 0
 
 Output Files:
-  • graph.ttl (1.99 MB)
-  • graph.nt (4.86 MB)
-  • graph.json (2.48 MB)
-  • docs.json (205.52 KB)
+  • graph.ttl (2.07 MB)
+  • graph.nt (5.10 MB)
+  • complexity.nt (3.85 MB)
+  • build.nt (16.43 KB)
+  • graph.json (2.89 MB)
+  • docs.json (205.22 KB)
 …
 ```
 
