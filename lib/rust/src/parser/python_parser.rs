@@ -127,6 +127,10 @@ impl<'a> PyFile<'a> {
             return None;
         }
         let [mut value] = code_children(first)[..] else { return None };
+        // A top-level comma makes the statement a tuple: `"""Doc.""",`.
+        if first.children(&mut first.walk()).any(|k| k.kind() == ",") {
+            return None;
+        }
         while value.kind() == "parenthesized_expression" {
             let [inner] = code_children(value)[..] else { return None };
             value = inner;
@@ -760,6 +764,27 @@ def g():
 "#);
         assert_eq!(doc_of(&n, "f").as_deref(), Some("First. Second."));
         assert_eq!(doc_of(&n, "g").as_deref(), Some("One two."));
+    }
+
+    /// A top-level comma makes the statement a tuple, which is no docstring
+    /// (Python's `ast.get_docstring` gives None for each of these); a
+    /// semicolon after the string ends the statement and keeps it one.
+    #[test]
+    fn a_tuple_is_not_a_docstring() {
+        let n = parse(r#"def f():
+    """Doc.""",
+def g():
+    "a", "b"
+def h():
+    ("a" "b"),
+def k():
+    """Kept.""";
+"#);
+        for name in ["f", "g", "h"] {
+            assert_eq!(doc_of(&n, name), None, "{name}");
+        }
+        assert_eq!(doc_of(&n, "k").as_deref(), Some("Kept."));
+        assert_eq!(file_doc(&parse("\"\"\"Not a module doc.\"\"\",\nx = 1\n")), None);
     }
 
     #[test]
