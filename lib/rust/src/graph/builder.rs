@@ -165,6 +165,13 @@ impl GraphBuilder {
         Iri::new(candidate)
     }
 
+    /// Make `iri` unique for a definition whose holder is already in it (an
+    /// impl, a module, a field, a variant...): a repeat of the name in one
+    /// scope is told apart by order alone, the second `~2`.
+    fn claim_in_scope(&mut self, iri: Iri) -> Iri {
+        self.claim(iri, None)
+    }
+
     /// The innermost definition that holds the one at `loc` (not itself).
     fn holder_of(&self, loc: &SourceLocation) -> Option<String> {
         let at = (loc.start_line, loc.start_column);
@@ -224,8 +231,9 @@ impl GraphBuilder {
     }
 
     fn process_module(&mut self, node: &ModuleNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let module = Module::new(parent_iri, &node.name)
+        let mut module = Module::new(parent_iri, &node.name)
             .with_visibility(convert_visibility(&node.visibility));
+        module.iri = self.claim_in_scope(module.iri.clone());
 
         let module_iri = module.iri.clone();
 
@@ -425,7 +433,7 @@ impl GraphBuilder {
         enum_iri: &Iri,
         index: usize,
     ) -> Result<(), PipelineError> {
-        let variant_iri = Iri::new(format!("{}/variant/{}", enum_iri.as_str(), iri_segment(&variant.name)));
+        let variant_iri = self.claim_in_scope(Iri::new(format!("{}/variant/{}", enum_iri.as_str(), iri_segment(&variant.name))));
 
         // Type triple
         self.triples.add(Triple::new(
@@ -572,7 +580,7 @@ impl GraphBuilder {
         // Named by what it implements, not by a processing-order counter, so the
         // IRI is stable across builds.
         let impl_id = iri_segment(&impl_name(node));
-        let impl_iri = Iri::new(format!("{}/impl/{}", parent_iri.as_str(), impl_id));
+        let impl_iri = self.claim_in_scope(Iri::new(format!("{}/impl/{}", parent_iri.as_str(), impl_id)));
 
         // Type triple
         self.triples.add(Triple::new(
@@ -807,8 +815,9 @@ impl GraphBuilder {
     }
 
     fn process_field(&mut self, field: &FieldNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let field_entity = Field::new(parent_iri, &field.name)
+        let mut field_entity = Field::new(parent_iri, &field.name)
             .with_visibility(convert_visibility(&field.visibility));
+        field_entity.iri = self.claim_in_scope(field_entity.iri.clone());
 
         let field_iri = field_entity.iri.clone();
 
@@ -939,7 +948,7 @@ impl GraphBuilder {
     }
 
     fn process_static(&mut self, node: &StaticNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let static_iri = Iri::new(format!("{}/static/{}", parent_iri.as_str(), iri_segment(&node.name)));
+        let static_iri = self.claim_in_scope(Iri::new(format!("{}/static/{}", parent_iri.as_str(), iri_segment(&node.name))));
 
         // Type triple
         self.triples.add(Triple::new(
@@ -1013,7 +1022,7 @@ impl GraphBuilder {
     }
 
     fn process_macro(&mut self, node: &MacroNode, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let macro_iri = Iri::new(format!("{}/macro/{}", parent_iri.as_str(), iri_segment(&node.name)));
+        let macro_iri = self.claim_in_scope(Iri::new(format!("{}/macro/{}", parent_iri.as_str(), iri_segment(&node.name))));
 
         // Type triple
         self.triples.add(Triple::new(
@@ -1062,7 +1071,7 @@ impl GraphBuilder {
     }
 
     fn process_associated_type(&mut self, node: &AssociatedType, parent_iri: &Iri) -> Result<(), PipelineError> {
-        let type_iri = Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name)));
+        let type_iri = self.claim_in_scope(Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name))));
 
         // Type triple
         self.triples.add(Triple::new(
@@ -1511,6 +1520,40 @@ mod tests {
         let nodes = vec![func_at("render", "ui.js", 5), func_at("render", "ui.js", 90)];
         let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
         assert_eq!(nodes_of(&triples, "Function").len(), 2);
+    }
+
+    /// A name defined twice in one scope is two definitions, whatever the
+    /// kind: two impl blocks of a type, a static, a module or a variant under
+    /// two `#[cfg]`s, a macro defined again, a class field assigned twice.
+    /// Each is a node with one start line; the second is `~2`.
+    #[test]
+    fn a_name_defined_twice_in_one_scope_is_two_nodes() {
+        let rs = "pub struct R;\n\
+            impl TryFrom<u8> for R {\n    type Error = ();\n    fn try_from(_: u8) -> Result<Self, ()> { Ok(R) }\n}\n\
+            impl TryFrom<u16> for R {\n    type Error = ();\n    fn try_from(_: u16) -> Result<Self, ()> { Ok(R) }\n}\n\
+            #[cfg(unix)]\nstatic GLOBAL: u8 = 1;\n#[cfg(not(unix))]\nstatic GLOBAL: u8 = 2;\n\
+            #[cfg(unix)]\nmod imp {}\n#[cfg(not(unix))]\nmod imp {}\n\
+            macro_rules! twice { () => {} }\nmacro_rules! twice { () => {} }\n\
+            pub enum E {\n    #[cfg(unix)]\n    A,\n    #[cfg(not(unix))]\n    A,\n}\n";
+        let nt = graph_of(&[("src/lib.rs", rs), ("m.py", "class Foo:\n    name = 1\n    name = 2\n")]);
+        let mut starts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for l in nt.lines().filter(|l| l.contains(" <http://example.org/code/startLine> ")) {
+            *starts.entry(l.split(' ').next().unwrap()).or_default() += 1;
+        }
+        let merged: Vec<_> = starts.iter().filter(|(_, n)| **n > 1).collect();
+        assert!(merged.is_empty(), "one start line per node: {merged:#?}");
+        for second in [
+            "/file/src/lib.rs/impl/TryFrom-for-R~2>",
+            "/file/src/lib.rs/impl/TryFrom-for-R~2/type/Error>",
+            "/file/src/lib.rs/fn/try_from~TryFrom-for-R~2>",
+            "/file/src/lib.rs/static/GLOBAL~2>",
+            "/file/src/lib.rs/module/imp~2>",
+            "/file/src/lib.rs/macro/twice~2>",
+            "/file/src/lib.rs/enum/E/variant/A~2>",
+            "/file/m.py/struct/Foo/field/name~2>",
+        ] {
+            assert!(starts.keys().any(|s| s.ends_with(second)), "{second} is a node: {:#?}", starts.keys().collect::<Vec<_>>());
+        }
     }
 
     /// The identity of a node must not change when the same tree is built twice.

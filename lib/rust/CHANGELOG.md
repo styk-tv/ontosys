@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.22 — one node per definition
+
+- **A name defined twice in one scope is two nodes.** Two `impl` blocks of
+  one type, a static, a module or an enum variant under two `#[cfg]`s, a macro
+  defined again, a class field assigned twice: each is a node of its own, and
+  the second is named `~2`, as functions already were. Before, they were one
+  node with several start lines, and the associated types of two impls merged
+  too.
+- IRIs change only for the second and later definitions of such a name, and
+  for what those hold.
+
 ## 0.19.21 — doc links name graph nodes
 
 - **docs.json links to the graph's own nodes.** Each `entity_iri` is the IRI
