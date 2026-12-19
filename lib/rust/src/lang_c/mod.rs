@@ -1684,7 +1684,7 @@ add_checked(int a, int b)
         assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (1, "1"));
     }
 
-    /// Ruling F2: a comment documents the declaration that opens the `#if`,
+    /// A comment documents the declaration that opens the `#if`,
     /// `#ifdef` or `#ifndef` lines below it, any spacing after the `#`.
     #[test]
     fn a_comment_documents_through_an_opening_guard() {

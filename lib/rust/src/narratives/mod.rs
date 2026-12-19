@@ -2,7 +2,7 @@
 //! the links that place it, written as JSON-LD lines against a context ontosys
 //! ships.
 
-#[allow(dead_code)] // wired by Task 13
+#[allow(dead_code)] // used once the build reads narratives
 mod git;
 
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};

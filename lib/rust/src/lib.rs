@@ -49,6 +49,9 @@ pub mod complexity;
 pub mod graph;
 pub mod journal;
 pub mod lang_c;
+/// Not yet a stable API: narratives are being built, and this module may change
+/// in any release until 0.20.
+#[doc(hidden)]
 pub mod narratives;
 pub mod ontology;
 pub mod parser;
