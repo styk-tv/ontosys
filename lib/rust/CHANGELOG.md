@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.18 — the explorer names what it compares
+
+- **The explorer names the two builds it compares** by the commits they were
+  built from, in the Delta tab and in a change's heading: `258c4d00 →
+  8c0f0c59`. A build without a record is named "baseline" or "current".
+  Before, the Delta tab showed only the arrow.
+- **The explorer's header counts the functions of every language.** It
+  counted only C's, as "C functions".
+- **Three pages document ontosys:** the command line (every command, with
+  examples from real builds, and every flag), the library, and the explorer,
+  with screenshots. The README ends with a list of features that links into
+  them.
+- The library itself is unchanged from 0.17.
+
 ## 0.17 — a library on crates.io
 
 - **ontosys is a library.** Everything the command does is a function in the
