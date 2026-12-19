@@ -46,3 +46,6 @@ web/tests/ui/playwright-report/
 
 # Private working notes (catalog cards, drafts), as in sporaxis.
 _WIP/
+
+# A local working folder, never tracked.
+/ontosys-wasm/

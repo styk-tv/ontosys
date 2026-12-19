@@ -126,18 +126,13 @@ fn build_state(current: &Path, baseline: Option<&Path>, overview_above: usize) -
         ex.view(&overview, overview_above)
     };
     let aggregates = aggregates(&ex);
-    let meta: Value = current
-        .parent()
-        .map(|d| d.join("build-meta.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(json!({}));
+    let meta = build_meta(current);
     let info = json!({
         "project": meta.get("project"),
         // The scanned tree's commit stands in for a release name (generic).
-        "version": meta.get("git_head").and_then(|h| h.as_str()).map(|h| h.chars().take(8).collect::<String>()),
-        // A comparison graph has no name of its own; call it what it is.
-        "baseline": ex.base().map(|_| "baseline"),
+        "version": commit_name(&meta),
+        // The comparison build is named the same way; without a record, by its role.
+        "baseline": ex.base().and(baseline).map(|b| commit_name(&build_meta(b)).unwrap_or_else(|| "baseline".to_string())),
         "triples": ex.loaded.triples_current,
         "baseline_triples": ex.loaded.triples_baseline,
         "skipped_lines": ex.loaded.skipped_lines,
@@ -146,6 +141,31 @@ fn build_state(current: &Path, baseline: Option<&Path>, overview_above: usize) -
         "build": meta,
     });
     Ok(AppState { explorer: ex, info, view, classes, aggregates })
+}
+
+/// The build record of a graph the build wrote: `build-meta.json` beside a
+/// `graph.nt`. Any other graph file has none, because a record lying beside it
+/// describes a different graph.
+fn build_meta(graph: &Path) -> Value {
+    if graph.file_name().is_none_or(|n| n != "graph.nt") {
+        return json!({});
+    }
+    graph
+        .parent()
+        .map(|d| d.join("build-meta.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(json!({}))
+}
+
+/// What a build is called: the first 8 characters of the commit it scanned.
+fn commit_name(meta: &Value) -> Option<String> {
+    meta.get("git_head").and_then(|h| h.as_str()).map(|h| h.chars().take(8).collect())
+}
+
+/// The two builds a delta compares, as the page names them.
+fn delta_names(info: &Value) -> (&str, &str) {
+    (info["baseline"].as_str().unwrap_or("baseline"), info["version"].as_str().unwrap_or("current"))
 }
 
 fn router(state: Shared) -> Router {
@@ -159,7 +179,10 @@ fn router(state: Shared) -> Router {
         .route("/api/aggregates", get(|State(s): State<Shared>| async move { Json(s.aggregates.clone()) }))
         .route("/api/classes", get(|State(s): State<Shared>| async move { Json(s.classes.clone()) }))
         .route("/api/class", get(class_members))
-        .route("/api/delta", get(|State(s): State<Shared>| async move { Json(s.explorer.delta_summary().unwrap_or(json!(null))) }))
+        .route("/api/delta", get(|State(s): State<Shared>| async move {
+            let (baseline, current) = delta_names(&s.info);
+            Json(s.explorer.delta_summary(baseline, current).unwrap_or(json!(null)))
+        }))
         .route("/api/delta/list", get(delta_list))
         .route("/api/node", get(node))
         .route("/api/links", get(links))
@@ -493,14 +516,39 @@ mod tests {
 
     #[tokio::test]
     async fn delta_summary_and_lists() {
+        // the fixtures carry no build record, so the two builds go by their roles
         let (_, v) = get("/api/delta").await;
-        assert_eq!(v["baseline"], Value::Null);
-        assert_eq!(v["current"], Value::Null);
+        assert_eq!(v["baseline"], "baseline");
+        assert_eq!(v["current"], "current");
         let f = v["sections"].as_array().unwrap().iter().find(|s| s["class"] == "cx:Function").unwrap();
         assert_eq!((f["added"].as_u64(), f["removed"].as_u64(), f["changed"].as_u64()), (Some(1), Some(1), Some(1)));
         let (_, v) = get("/api/delta/list?class=cx:Function&status=removed").await;
         assert_eq!(v["total"], 1);
         assert_eq!(v["items"][0]["label"], "f21");
+    }
+
+    /// Each build is named by the commit its build record states. A graph file the
+    /// build did not write has no record, even when one lies beside it.
+    #[tokio::test]
+    async fn builds_are_named_by_their_commits() {
+        let dir = std::env::temp_dir().join(format!("ontosys-web-names-{}", std::process::id()));
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        for (d, nt, head) in [(&old, "baseline.nt", "aaaaaaaa11112222"), (&new, "current.nt", "bbbbbbbb33334444")] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::copy(fixture(nt), d.join("graph.nt")).unwrap();
+            std::fs::write(d.join("build-meta.json"), format!(r#"{{"project":"fixture","git_head":"{head}"}}"#)).unwrap();
+        }
+        let st = build_state(&new.join("graph.nt"), Some(&old.join("graph.nt")), MAX_FULL_VIEW).unwrap();
+        assert_eq!(st.info["version"], "bbbbbbbb");
+        assert_eq!(st.info["baseline"], "aaaaaaaa");
+        let res = router(Arc::new(st)).oneshot(Request::get("/api/delta").body(Body::empty()).unwrap()).await.unwrap();
+        let v: Value = serde_json::from_slice(&axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!((v["baseline"].as_str(), v["current"].as_str()), (Some("aaaaaaaa"), Some("bbbbbbbb")));
+
+        std::fs::copy(fixture("baseline.nt"), new.join("other.nt")).unwrap();
+        let st = build_state(&new.join("graph.nt"), Some(&new.join("other.nt")), MAX_FULL_VIEW).unwrap();
+        assert_eq!(st.info["baseline"], "baseline", "the record beside other.nt is graph.nt's");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

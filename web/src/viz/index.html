@@ -592,7 +592,7 @@ function renderDetail(d) {
   const roles = d.types.filter(t => t !== d.kind);
   const ground = d.grounding.filter(g => g.comment || g.groundedIn).map(g =>
     `<div class="ground"><b>${esc(g.label || short(g.class))}</b> ${g.comment ? '— ' + esc(g.comment) : ''}${g.groundedIn ? `<div class="small muted">grounded in <b>${esc(g.groundedIn)}</b></div>` : ''}</div>`).join('');
-  const delta = d.delta && d.delta.changes.length ? `<h3>Change ${esc(S.info.baseline || '')} → ${esc(S.info.version || '')}${d.delta.kind ? ' · ' + esc(d.delta.kind) : ''}</h3>` +
+  const delta = d.delta && d.delta.changes.length ? `<h3>Change ${esc(S.info.baseline || 'baseline')} → ${esc(S.info.version || 'current')}${d.delta.kind ? ' · ' + esc(d.delta.kind) : ''}</h3>` +
     d.delta.changes.map(c => c.p === 'cx:bodyHash' ? `<div class="change"><span class="p">code</span> <span class="muted">changed (token-level body hash differs)</span></div>` : `<div class="change"><span class="p">${esc(short(c.p))}</span>
       ${c.removed.map(v => `<div class="rm">− <code>${esc(v)}</code></div>`).join('')}
       ${c.added.map(v => `<div class="ad">+ <code>${esc(v)}</code></div>`).join('')}</div>`).join('') : '';
@@ -683,12 +683,14 @@ function tableHtml(vars, rows) {
     return `<td class="${num ? 'num' : ''}">${num ? fmt(c.value) : cellHtml(c)}</td>`; }).join('')}</tr>`).join('')}</table>`;
 }
 function bindGo(el) { el.querySelectorAll('.go').forEach(g => g.onclick = () => go(g.dataset.iri)); }
+const FUNCTION_CLASSES = ['http://codeontology.org/ontology/Function', 'https://ontosys.io/ns/c#Function'];
 async function loadStats() {
   const r = await api('/api/aggregates');
   const classes = r.items.find(a => a.id === 'classes');
-  const count = c => { const row = classes && classes.rows.find(x => x.class.short === c); return row ? +row.count.value : 0; };
+  // every function: C's own class, and the one the other languages share
+  const functions = S.classes.filter(c => FUNCTION_CLASSES.includes(c.iri)).reduce((n, c) => n + c.count, 0);
   $('#numbers').innerHTML = [
-    [S.info.triples, 'triples'], [S.classes.length, 'classes'], [count('cx:Function'), 'C functions'],
+    [S.info.triples, 'triples'], [S.classes.length, 'classes'], [functions, 'functions'],
   ].filter(x => x[0]).map(([n, l]) => `<div><b>${fmt(n)}</b><span>${l}</span></div>`).join('');
   if (classes) $('#query').value = classes.query;
   $('#tab-stats').innerHTML = `<div class="muted small">Computed with SPARQL over the full graph (${fmt(S.info.triples)} triples) at startup. Click any entity to travel to it.</div>` +

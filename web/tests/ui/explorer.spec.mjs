@@ -39,7 +39,8 @@ async function select(page, iri) {
 test('real numbers from the full graph are shown', async ({ page }) => {
   await open(page);
   await expect(page.locator('#numbers')).toContainText('125');      // triples
-  await expect(page.locator('#numbers')).toContainText('C functions');
+  await expect(page.locator('#numbers')).toContainText(/20\s*functions/);   // every function, whatever the language
+  await expect(page.locator('#numbers')).not.toContainText('C functions');
   await expect(page.locator('#subtitle')).toContainText('compared with baseline');
 });
 

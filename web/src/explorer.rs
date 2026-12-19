@@ -411,7 +411,8 @@ impl Explorer {
         json!({ "items": items, "total": total, "offset": offset })
     }
 
-    pub fn delta_summary(&self) -> Option<Value> {
+    /// The comparison by kind of entity, headed by the two builds' names.
+    pub fn delta_summary(&self, baseline: &str, current: &str) -> Option<Value> {
         let a = self.loaded.analysis.as_ref()?;
         let mut sections = Vec::new();
         for (class, title) in diff::SECTIONS {
@@ -426,7 +427,7 @@ impl Explorer {
             *kinds.entry(diff::change_kind(&a.diffs[s])).or_default() += 1;
         }
         Some(json!({
-            "baseline": Value::Null, "current": Value::Null,
+            "baseline": baseline, "current": current,
             "triples": { "baseline": a.a.triples, "current": a.b.triples },
             "entities_differ": a.diffs.len(),
             "moves": a.moves.len(),

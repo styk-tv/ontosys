@@ -1,0 +1,418 @@
+# ONTOSYS.CLI — ontosys from the command line
+
+One of three pages: [the library](ONTOSYS.LIB.md) · **the command line** · [the explorer](ONTOSYS.SERVE.md) ·
+back to the [README](README.md).
+
+Every example below was run with ontosys 0.17 on a public project. The outputs are copied from those runs. Where
+an output is long, `…` marks what was cut.
+
+- [Build a graph](#build-a-graph)
+- [Graph any folder](#graph-any-folder)
+- [Look at what it holds](#look-at-what-it-holds)
+- [Ask it questions](#ask-it-questions)
+- [Compare two versions](#compare-two-versions)
+- [See what a change reaches](#see-what-a-change-reaches)
+- [Check what doc comments promise](#check-what-doc-comments-promise)
+- [Export it](#export-it)
+- [Keep it current](#keep-it-current)
+- [Browse it](#browse-it)
+- [Follow repositories over time](#follow-repositories-over-time)
+- [Reference](#reference)
+
+## Build a graph
+
+Run `ontosys init` at the top of a git repository. It creates `.ontosys/` and builds the graph. On the Python
+`requests` library, release 2.33.1:
+
+```bash
+git clone -q --depth 1 --branch v2.33.1 https://github.com/psf/requests.git requests-2.33.1
+cd requests-2.33.1
+ontosys init
+```
+
+```
+ontosys init: Creating .ontosys directory...
+  ✓ Created .ontosys/
+…
+ℹ Discovering source files...
+  Found 36 files to process
+
+  ✓ Parsed: 36 files
+
+ℹ Building knowledge graph...
+
+  Generated 25523 RDF triples
+
+ℹ Saving outputs...
+  → graph.ttl (1988008 bytes)
+  → graph.nt (4858891 bytes)
+  → complexity.nt (3300699 bytes)
+  → inputs.sha256 (48 files)
+  → graph.json (2476702 bytes)
+ℹ Extracting documentation metadata...
+  → docs.json (205517 bytes)
+
+✓ Build complete!
+```
+
+What lands in `.ontosys/data/`:
+
+| File | What it holds |
+|---|---|
+| `graph.nt` | The graph as canonical N-Triples: sorted, no duplicates, the same bytes for the same input |
+| `graph.ttl` | The same graph as Turtle |
+| `complexity.nt` | Fan-in and fan-out, loop depth through calls, and growth estimates |
+| `inputs.sha256` | One line per file read, with its sha256 |
+| `build-meta.json` | What was built, from which commit, by which ontosys, and the time and memory of each phase |
+| `graph.json`, `docs.json` | The explorer's view, and the extracted docs |
+
+After the code changes, `ontosys build` builds again.
+
+From Rust: [build a graph](ONTOSYS.LIB.md#21-build-a-graph).
+
+## Graph any folder
+
+A folder does not have to be a repository yet. `git init` is enough, with no commit and no remote. The graph is
+then named after the folder.
+
+```bash
+cd some-folder
+git init -q
+ontosys init
+```
+
+## Look at what it holds
+
+```bash
+ontosys stats
+```
+
+```
+OntoSys Statistics
+══════════════════════════════════════════════════
+…
+Processing:
+  Files processed: 36
+  Files failed: 0
+
+Graph:
+  RDF triples: 25523
+  Nodes: 2925
+  Edges: 4529
+
+Output Files:
+  • graph.ttl (1.99 MB)
+  • graph.nt (4.86 MB)
+  • graph.json (2.48 MB)
+  • docs.json (205.52 KB)
+…
+```
+
+## Ask it questions
+
+`ontosys query` runs SPARQL over the graph, in process, with no database or server. The five functions with the
+highest cyclomatic complexity in `requests`:
+
+```bash
+ontosys query 'PREFIX oc: <https://ontosys.io/ns/code#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT ?name ?cyclomatic WHERE { ?f oc:cyclomatic ?cyclomatic ; rdfs:label ?name }
+ORDER BY DESC(?cyclomatic) LIMIT 5'
+```
+
+```
+name                   cyclomatic
+─────────────────────  ──────────
+_encode_files          21
+build_digest_header    19
+send                   19
+should_bypass_proxies  17
+prepare_url            17
+
+5 rows · 0 ms
+```
+
+`--format json` or `--format csv` gives the same rows for a script. The vocabulary is described by the
+[ontology](lib/rust/ontology/code.ttl).
+
+From Rust: [ask it questions](ONTOSYS.LIB.md#22-ask-it-questions).
+
+## Compare two versions
+
+`ontosys diff OLD NEW` compares two builds function by function. It matches functions by what they are and
+compares what they call and how complex they are. Line numbers are ignored, so code that only moved does not
+show up.
+
+Each side is a folder with its own build. Two releases of `requests`:
+
+```bash
+git clone -q --depth 1 --branch v2.33.0 https://github.com/psf/requests.git requests-2.33.0
+(cd requests-2.33.0 && ontosys init)
+ontosys diff requests-2.33.0 requests-2.33.1
+```
+
+```
+ℹ Old: requests-2.33.0/.ontosys/data/graph.nt
+ℹ New: requests-2.33.1/.ontosys/data/graph.nt
+✓ Report: ontosys-diff-old-new.md (11 entities differ)
+```
+
+The report, in Markdown:
+
+```
+| Kind | Added | Removed | Changed |
+|---|---:|---:|---:|
+| Functions | 0 | 0 | 5 |
+| Constants | 0 | 0 | 4 |
+| Variables | 0 | 0 | 2 |
+…
+- **changed** `_parse_content_type_header` — *implementation* (`utils.py`)
+  - code:documentation: `Returns content type and parameters from given header …` → `… header. …`
+  - oc:cognitive: `6` → `4`
+  - code changed
+  - oc:maxNesting: `3` → `2`
+  - oc:statementCount: `15` → `12`
+```
+
+**Two branches of your own repository.** Clone the other branch beside it, from the repository's full path, and
+build the clone. The repository itself is only read.
+
+```bash
+git clone -q --branch feature "$PWD" ../shop-feature
+(cd ../shop-feature && ontosys init)
+ontosys diff . ../shop-feature
+```
+
+Here `common` was rewritten on `feature` to use a set:
+
+```
+- **changed** `common` — *dependencies* (`orders.py`)
+  - + calls: `__contains__`
+  - + calls: `set`
+  - − calls: `contains`
+  - − calls: `*.append`
+  - oc:cognitive: `3` → `0`
+  - code changed
+  - oc:maxNesting: `2` → `0`
+  - oc:statementCount: `5` → `2`
+```
+
+Clone from `"$PWD"`, not from `.`: a clone of `.` is named `.`, and nothing would line up.
+
+`-o FILE` picks the report's path, and `--json FILE` also writes the changes as JSON.
+
+From Rust: [compare two branches](ONTOSYS.LIB.md#23-compare-two-branches).
+
+## See what a change reaches
+
+`ontosys impact OLD NEW` takes the same two builds and lists, for each changed function, the functions that call
+it, nearest first.
+
+```bash
+ontosys impact requests-2.33.0 requests-2.33.1
+```
+
+```
+ℹ Old: requests-2.33.0/.ontosys/data/graph.nt
+ℹ New: requests-2.33.1/.ontosys/data/graph.nt
+✓ Report: ontosys-impact-old-new.md (5 functions differ)
+```
+
+The report:
+
+```
+5 functions differ; 6 others call them (within 3 calls).
+
+## `_parse_content_type_header` — changed (implementation)
+
+In `src/requests/utils.py`.
+
+**Callers** (6)
+
+- `get_encoding_from_headers` — 1 call away, `src/requests/utils.py`
+- `test__parse_content_type_header` — 1 call away, `tests/test_utils.py`, also changed
+- `build_response` — 2 calls away, `src/requests/adapters.py`
+- `get_unicode_from_response` — 2 calls away, `src/requests/utils.py`
+- `test_get_encoding_from_headers` — 2 calls away, `tests/test_utils.py`, also changed
+- `send` — 3 calls away, `src/requests/adapters.py`
+…
+```
+
+`--hops N` sets how far to follow callers. `--history` adds the commits behind each changed function, from
+`git blame`. Only commit messages are listed; nobody is named. `--meaning` adds the doc-comment claims each change
+breaks or fixes, and the documents that name the function.
+
+## Check what doc comments promise
+
+`ontosys claims` reads fixed phrases in doc comments and checks each against the graph. The phrases are about
+complexity, recursion and deprecation, and for Go the `error` and `panic` conventions. A function said to recurse
+should call itself; a deprecated one may still have callers.
+
+On Helm (commit `c2ea120`):
+
+```bash
+ontosys claims --all
+```
+
+The report, `ontosys-claims.md`:
+
+```
+3556 functions, 1270 with a doc comment, 26 claims read from fixed phrases …
+
+| Claim | Confirmed | Contradicted | Unknown | Info |
+|---|---:|---:|---:|---:|
+| deprecated | 0 | 0 | 0 | 10 |
+| panics | 4 | 0 | 1 | 0 |
+| recursion | 5 | 0 | 0 | 0 |
+| returns-error | 3 | 0 | 3 | 0 |
+…
+- `symwalk` — internal/sympath/walk.go:67 — *recursion*: "symwalk recursively descends path, calling walkFn." — calls itself 2 times
+…
+- `Render` — pkg/engine/engine.go:122 — *deprecated*: "Deprecated: Instantiate an Engine and call RenderWithContext instead." — still called by 21 functions
+```
+
+A claim is *contradicted* only when the graph proves the opposite, and *confirmed* only when it proves it.
+Otherwise it is *unknown*, with the reason. Without `--all`, the report lists the contradicted claims only.
+
+## Export it
+
+```bash
+ontosys export ../requests.ttl
+```
+
+```
+…
+✓ Exported to ../requests.ttl (1.99 MB)
+```
+
+`--format ntriples` and `--format jsonld` are the other formats. Any RDF tool can load the result.
+
+## Keep it current
+
+```bash
+ontosys watch       # build again whenever a file changes
+ontosys clean       # remove the generated files, keep the configuration
+ontosys clean --all # remove .ontosys/ entirely
+```
+
+## Browse it
+
+```bash
+ontosys serve --open
+ontosys serve --compare ../requests-2.33.0     # with the difference from another build
+```
+
+`serve` opens an explorer in the browser: a graph you walk by clicking, a delta view, SPARQL and statistics. It is
+in the release binaries; a build from source needs `--features web`. What it shows is on its own page:
+[the explorer](ONTOSYS.SERVE.md).
+
+## Follow repositories over time
+
+`ontosys survey` finds every `.ontosys/` under the folders you give it and appends one line per repository to a
+ledger kept outside the repositories. The default ledger is `~/.ontosys/survey/ledger.jsonl`.
+
+From the folder holding the two `requests` checkouts (spacing shortened):
+
+```bash
+ontosys survey .
+```
+
+```
+./requests-2.33.0      folder   current      670 functions  0.17.0
+./requests-2.33.1      folder   current      670 functions  0.17.0
+2 snapshot(s) appended to ~/.ontosys/survey/ledger.jsonl
+```
+
+`ontosys survey --report` prints how each repository progressed between snapshots made by the same ontosys
+build. `--rebuild REPO` builds the repository's latest commit in a temporary clone and records that.
+
+## Reference
+
+Every command also takes `-p, --path PATH`, the repository to work on (default: the current folder), and
+`-v, --verbose`. `ontosys <command> --help` prints the same flags.
+
+**`ontosys init`**: create `.ontosys/` and build the graph.
+
+| Flag | What it does |
+|---|---|
+| `-f, --force` | Start again even if `.ontosys/` exists |
+
+**`ontosys build`**: build the graph again after the code changes.
+
+| Flag | What it does |
+|---|---|
+| `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
+| `-j, --jobs N` | Parallel workers (default 4) |
+
+**`ontosys query SPARQL`**: ask the graph a question.
+
+| Flag | What it does |
+|---|---|
+| `-f, --format FORMAT` | `table` (default), `json` or `csv` |
+
+**`ontosys diff OLD NEW`**: what changed between two builds. `OLD` and `NEW` are each a repository built with
+ontosys, or a `graph.nt` file.
+
+| Flag | What it does |
+|---|---|
+| `-o, --out FILE` | Where to write the Markdown report (default: `ontosys-diff-<old>-<new>.md` in the current folder) |
+| `--json FILE` | Also write the changes as JSON |
+
+**`ontosys impact OLD NEW`**: which callers each change reaches.
+
+| Flag | What it does |
+|---|---|
+| `--hops N` | How many calls away a caller may be (default 3) |
+| `--max N` | Most callers listed per changed function, nearest first (default 200) |
+| `--history` | Add the commits behind each changed function, from `git blame` (messages only, nobody named) |
+| `--history-commits N` | Most commits listed per function with `--history` (default 5) |
+| `--meaning` | Add which doc-comment claims each change breaks or fixes, and the documents that name the function |
+| `-o, --out FILE` | Where to write the Markdown report (default: `ontosys-impact-<old>-<new>.md`) |
+| `--json FILE` | Also write the result as JSON |
+
+**`ontosys claims`**: check what doc comments promise against the graph.
+
+| Flag | What it does |
+|---|---|
+| `-o, --out FILE` | Where to write the Markdown report (default: `ontosys-claims.md`) |
+| `--json FILE` | Also write every claim and its verdict as JSON |
+| `--all` | Also list the confirmed, unknown and informational claims |
+
+**`ontosys stats`**: count what the graph holds. No flags of its own.
+
+**`ontosys export FILE`**: write the graph to a file.
+
+| Flag | What it does |
+|---|---|
+| `-f, --format FORMAT` | `turtle` (default), `ntriples` or `jsonld` |
+
+**`ontosys watch`**: build again whenever a file changes.
+
+| Flag | What it does |
+|---|---|
+| `-d, --debounce MS` | Wait this long after the last change before building (default 500) |
+
+**`ontosys serve`**: browse the graph at `http://localhost:3000` ([the explorer](ONTOSYS.SERVE.md)).
+
+| Flag | What it does |
+|---|---|
+| `--port N` | Port to listen on (default 3000) |
+| `-o, --open` | Open the browser |
+| `-c, --compare OLD` | Also load another build, to explore the difference |
+| `--overview-above N` | Above this many triples, open on an overview instead of the whole graph (default 250000) |
+
+**`ontosys survey [ROOTS]...`**: record every `.ontosys/` found under the roots in a ledger kept outside the
+repositories, to follow progress over time.
+
+| Flag | What it does |
+|---|---|
+| `--depth N` | How many folder levels below each root to search (default 4) |
+| `--report` | Print the progression from the ledger |
+| `--rebuild REPO` | Build that repository's latest commit in a temporary clone and record it |
+| `--ledger FILE` | Ledger path (default: `~/.ontosys/survey/ledger.jsonl`) |
+
+**`ontosys clean`**: remove the generated files and keep the configuration.
+
+| Flag | What it does |
+|---|---|
+| `--all` | Remove the whole `.ontosys/` folder |

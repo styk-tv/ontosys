@@ -1,16 +1,15 @@
 # ontosys
 
-**Run it in a git folder. Get the code out as a graph.**
+[![crates.io](https://img.shields.io/crates/v/ontosys.svg)](https://crates.io/crates/ontosys)
+[![docs.rs](https://img.shields.io/docsrs/ontosys)](https://docs.rs/ontosys)
+[![ci](https://github.com/styk-tv/ontosys/actions/workflows/ci.yml/badge.svg)](https://github.com/styk-tv/ontosys/actions/workflows/ci.yml)
+[![license](https://img.shields.io/crates/l/ontosys.svg)](https://github.com/styk-tv/ontosys/blob/main/LICENSE)
 
-```bash
-cd your-repo
-ontosys init
-```
-
-ontosys reads the repository's Go, Rust, Python, TypeScript, JavaScript and C
-with each language's own grammar, and writes what it finds to `.ontosys/data/`
-as an RDF graph: N-Triples and Turtle that any RDF tool can read, described by
-an OWL [ontology](https://github.com/styk-tv/ontosys/blob/main/lib/rust/ontology/code.ttl).
+ontosys turns a git repository's code into a graph. It reads the Go, Rust,
+Python, TypeScript, JavaScript and C with each language's own grammar, and
+writes what it finds to `.ontosys/data/` as an RDF graph: N-Triples and Turtle
+that any RDF tool can read, described by an OWL
+[ontology](https://github.com/styk-tv/ontosys/blob/main/lib/rust/ontology/code.ttl).
 
 ## Deeper than the syntax tree
 
@@ -74,9 +73,6 @@ For every function, the graph holds:
 - **Types and docs:** the class it belongs to, the types its parameters name,
   and its doc comment. Classes get their fields and methods the same way.
 
-`ontosys --help` lists what else it does with the graph: ask it questions,
-compare two builds, trace what a change reaches.
-
 ## How accurate
 
 Call edges checked against each language's own tooling on real projects:
@@ -100,6 +96,28 @@ curl -fsSL https://raw.githubusercontent.com/styk-tv/ontosys/main/lib/rust/insta
 # Anywhere else: needs Rust and a C compiler
 cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.17 ontosys-cli
 ```
+
+Then, at the top of any git repository:
+
+```bash
+ontosys init
+```
+
+The graph is in `.ontosys/data/`.
+
+## Features
+
+- **Graph a repository or any folder**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#build-a-graph) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#21-build-a-graph)
+- **Ask it questions in SPARQL**, in process: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#ask-it-questions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#22-ask-it-questions)
+- **Compare two versions function by function**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#compare-two-versions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#23-compare-two-branches)
+- **See which callers a change reaches**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#see-what-a-change-reaches)
+- **Check what doc comments promise** against what the code does: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-what-doc-comments-promise)
+- **Export** as Turtle, N-Triples or JSON-LD: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#export-it)
+- **Rebuild on every change**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#keep-it-current)
+- **Explore it in a browser**, with a view of what changed: [explorer](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.SERVE.md)
+- **Follow many repositories over time**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#follow-repositories-over-time)
+
+Every command and flag: [command-line reference](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#reference).
 
 ## Changes
 

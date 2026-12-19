@@ -20,3 +20,15 @@ test('an entity drawn from the panel shows its change (regression)', async ({ pa
   await expect(node(page, FN + 'f01')).toHaveClass(/st-changed/);
   await expect(node(page, FN + 'f02')).toHaveClass(/st-unchanged/);
 });
+
+test('the delta names both builds, in the Delta tab and in a change', async ({ page }) => {
+  await page.goto(BASE + '/');
+  await expect(page.locator('#graph g.node.cls').first()).toBeVisible();
+  // the fixtures have no build record: the builds go by their roles
+  await page.locator('#tab-delta-btn').click();
+  await expect(page.locator('#tab-delta .card b')).toHaveText('baseline → current');
+  await page.locator('#tabs [data-tab=explore]').click();
+  await page.locator('#search').fill('f01');
+  await page.locator(`#results .row[data-iri="${FN}f01"]`).click();
+  await expect(page.locator('#detail h3', { hasText: 'Change' })).toContainText('Change baseline → current');
+});

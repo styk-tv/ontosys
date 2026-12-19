@@ -91,6 +91,8 @@ test('header numbers and Stats describe this graph, not PostgreSQL', async ({ pa
   await open(page);
   await expect(page.locator('#numbers')).toContainText('320');
   await expect(page.locator('#numbers')).toContainText('classes');
+  // 31 in the file, one of them on a line that is not valid N-Triples; none of them C
+  await expect(page.locator('#numbers')).toContainText(/30\s*functions/);
   await expect(page.locator('#numbers')).not.toContainText('SQL functions');
   await page.locator('#tabs [data-tab=stats]').click();
   await expect(page.locator('#tab-stats')).toContainText('Triples by predicate');
