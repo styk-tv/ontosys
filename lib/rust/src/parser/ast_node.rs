@@ -122,6 +122,10 @@ pub enum AstNode {
 
     /// A macro definition
     Macro(MacroNode),
+
+    /// The doc of a whole file: a Python module docstring, or the `//!` and
+    /// `/*! */` comments at the top of a Rust file
+    FileDoc(FileDocNode),
 }
 
 impl AstNode {
@@ -138,6 +142,7 @@ impl AstNode {
             AstNode::Static(n) => &n.name,
             AstNode::TypeAlias(n) => &n.name,
             AstNode::Macro(n) => &n.name,
+            AstNode::FileDoc(_) => "",
         }
     }
 
@@ -154,6 +159,7 @@ impl AstNode {
             AstNode::Static(n) => n.location.as_ref(),
             AstNode::TypeAlias(n) => n.location.as_ref(),
             AstNode::Macro(n) => n.location.as_ref(),
+            AstNode::FileDoc(n) => n.location.as_ref(),
         }
     }
 
@@ -170,6 +176,7 @@ impl AstNode {
             AstNode::Static(_) => "static",
             AstNode::TypeAlias(_) => "type_alias",
             AstNode::Macro(_) => "macro",
+            AstNode::FileDoc(_) => "file_doc",
         }
     }
 }
@@ -413,6 +420,14 @@ pub struct MacroNode {
     pub is_declarative: bool,
     pub is_proc_macro: bool,
     pub doc_comment: Option<String>,
+    pub location: Option<SourceLocation>,
+}
+
+/// A file's own doc, as written (markers removed, the lines joined with `\n`)
+#[derive(Debug, Clone)]
+pub struct FileDocNode {
+    pub text: String,
+    /// The file, and the lines the doc spans
     pub location: Option<SourceLocation>,
 }
 

@@ -201,6 +201,10 @@ fn find_nearest_entity_iri(
     // Every top-level node, and a trait's methods, which are the trait's items.
     let mut candidates: Vec<(&SourceLocation, String)> = Vec::new();
     for node in ast_nodes {
+        // A file's own doc is the file's, never a definition's.
+        if matches!(node, AstNode::FileDoc(_)) {
+            continue;
+        }
         if let Some(loc) = node.location() {
             candidates.push((loc, build_entity_iri(file_iri_base, node)));
         }
@@ -256,6 +260,7 @@ fn build_entity_iri(file_iri_base: &str, node: &AstNode) -> String {
         AstNode::Static(n) => format!("static/{}", n.name),
         AstNode::TypeAlias(n) => format!("type/{}", n.name),
         AstNode::Macro(n) => format!("macro/{}", n.name),
+        AstNode::FileDoc(_) => return file_iri_base.to_string(),
     };
 
     format!("{}/{}", file_iri_base, segment)
@@ -404,6 +409,22 @@ mod tests {
         });
         let iri = build_entity_iri(file_iri, &node);
         assert_eq!(iri, "http://example.org/data/file/proj/src_lib_rs/fn/parse");
+    }
+
+    /// A file's own doc is no entity a comment is matched to: the comment
+    /// still goes to the definition below it.
+    #[test]
+    fn a_files_doc_is_never_a_comments_entity() {
+        let at = |line| Some(SourceLocation::new("m.py", line, 0, line, 10));
+        let nodes = vec![
+            AstNode::FileDoc(FileDocNode { text: "The module.".to_string(), location: at(1) }),
+            AstNode::Struct(StructNode {
+                name: "K".to_string(), visibility: Visibility::Public, generics: vec![], fields: vec![], is_tuple: false,
+                is_unit: false, doc_comment: None, attributes: vec![], location: at(3),
+            }),
+        ];
+        let base = "http://example.org/data/file/proj/m_py";
+        assert_eq!(find_nearest_entity_iri(1, &nodes, base).as_deref(), Some("http://example.org/data/file/proj/m_py/struct/K"));
     }
 
     /// A trait method is the trait's item, not a top-level node: its doc

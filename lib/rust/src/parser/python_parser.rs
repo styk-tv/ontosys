@@ -35,6 +35,11 @@ impl PythonParser {
             .ok_or_else(|| PipelineError::ParseError(format!("Python parse failed: {}", path.display())))?;
         let mut file = PyFile { src: source.as_bytes(), path, out: Vec::new() };
         let root = tree.root_node();
+        // The module's docstring is the file's doc.
+        if let Some((stmt, text)) = file.docstring_at(root) {
+            let location = Some(file.loc(stmt));
+            file.out.push(AstNode::FileDoc(FileDocNode { text, location }));
+        }
         // Module-level names are the direct children of the module.
         let mut c = root.walk();
         for stmt in root.named_children(&mut c) {
@@ -108,6 +113,11 @@ impl<'a> PyFile<'a> {
     /// The docstring of a function, class or module body: its first statement,
     /// when that is a string, cleaned as `inspect.cleandoc` does.
     fn docstring(&self, body: Node<'a>) -> Option<String> {
+        self.docstring_at(body).map(|(_, doc)| doc)
+    }
+
+    /// The docstring of a body and the statement that holds it.
+    fn docstring_at(&self, body: Node<'a>) -> Option<(Node<'a>, String)> {
         let mut c = body.walk();
         let first = body.named_children(&mut c).next()?;
         if first.kind() != "expression_statement" {
@@ -118,12 +128,18 @@ impl<'a> PyFile<'a> {
         if string.kind() != "string" {
             return None;
         }
-        let mut raw = String::new();
-        let mut sc = string.walk();
-        for part in string.named_children(&mut sc).filter(|p| p.kind() == "string_content") {
-            raw.push_str(self.text(part));
-        }
-        Some(clean_doc(&raw)).filter(|d| !d.is_empty())
+        let doc = clean_doc(self.string_text(string)?);
+        (!doc.is_empty()).then_some((first, doc))
+    }
+
+    /// The text between a string's quotes as written: escape sequences and
+    /// interpolations stay as they are in the source.
+    fn string_text(&self, string: Node<'a>) -> Option<&'a str> {
+        let mut c = string.walk();
+        let parts: Vec<Node> = string.children(&mut c).collect();
+        let start = parts.iter().find(|p| p.kind() == "string_start")?.end_byte();
+        let end = parts.iter().rev().find(|p| p.kind() == "string_end")?.start_byte();
+        std::str::from_utf8(self.src.get(start..end)?).ok()
     }
 
     fn class(&mut self, n: Node<'a>, decorators: &[String]) {
@@ -530,7 +546,8 @@ def f():
     #[test]
     fn prose_that_looks_like_a_class_is_not_one() {
         let nodes = parse("\"\"\"\nclass with the same cache). Per panel: prompts (canonical)\n\"\"\"\n");
-        assert!(nodes.is_empty(), "{nodes:?}");
+        // The module's docstring is the file's doc, and no definition.
+        assert!(nodes.iter().all(|n| matches!(n, AstNode::FileDoc(_))), "{nodes:?}");
     }
 
     #[test]
@@ -650,6 +667,48 @@ def f():
                               ("logger", false), ("Mixed", false), ("_1", false)] {
             assert_eq!(is_upper(name), upper, "{}", name);
         }
+    }
+
+    fn doc_of(nodes: &[AstNode], name: &str) -> Option<String> {
+        nodes
+            .iter()
+            .find_map(|n| match n {
+                AstNode::Function(f) if f.name == name => Some(f.doc_comment.clone()),
+                AstNode::Struct(s) if s.name == name => Some(s.doc_comment.clone()),
+                _ => None,
+            })
+            .flatten()
+    }
+
+    fn file_doc(nodes: &[AstNode]) -> Option<String> {
+        nodes.iter().find_map(|n| if let AstNode::FileDoc(d) = n { Some(d.text.clone()) } else { None })
+    }
+
+    #[test]
+    fn a_docstring_keeps_its_escape_sequences() {
+        let n = parse("def f():\n    \"\"\"Split on \\n and \\t.\"\"\"\n");
+        assert_eq!(doc_of(&n, "f").as_deref(), Some("Split on \\n and \\t."));
+    }
+
+    /// The doc is the text between the quotes as written: an interpolation
+    /// is not dropped.
+    #[test]
+    fn a_docstring_keeps_all_of_its_text() {
+        let n = parse("def f():\n    f\"\"\"Uses {x} here.\"\"\"\n");
+        assert_eq!(doc_of(&n, "f").as_deref(), Some("Uses {x} here."));
+    }
+
+    #[test]
+    fn a_module_docstring_is_the_files_doc() {
+        let n = parse("\"\"\"The module.\"\"\"\nx = 1\n");
+        assert_eq!(file_doc(&n).as_deref(), Some("The module."));
+    }
+
+    /// A string that is not the module's first statement is no doc of it.
+    #[test]
+    fn a_module_without_a_docstring_has_no_file_doc() {
+        let n = parse("x = 1\n\"\"\"Not first.\"\"\"\ndef f():\n    pass\n");
+        assert_eq!(file_doc(&n), None);
     }
 
     #[test]

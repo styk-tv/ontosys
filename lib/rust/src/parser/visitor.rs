@@ -20,6 +20,7 @@ pub trait AstVisitor {
             AstNode::Static(n) => self.visit_static(n),
             AstNode::TypeAlias(n) => self.visit_type_alias(n),
             AstNode::Macro(n) => self.visit_macro(n),
+            AstNode::FileDoc(n) => self.visit_file_doc(n),
         }
     }
 
@@ -75,6 +76,7 @@ pub trait AstVisitor {
     fn visit_static(&mut self, _node: &StaticNode) {}
     fn visit_type_alias(&mut self, _node: &TypeAliasNode) {}
     fn visit_macro(&mut self, _node: &MacroNode) {}
+    fn visit_file_doc(&mut self, _node: &FileDocNode) {}
     fn visit_field(&mut self, _node: &FieldNode) {}
     fn visit_enum_variant(&mut self, _node: &EnumVariant) {}
     fn visit_parameter(&mut self, _node: &ParameterNode) {}
@@ -96,6 +98,7 @@ pub trait AstVisitorMut {
             AstNode::Static(n) => self.visit_static_mut(n),
             AstNode::TypeAlias(n) => self.visit_type_alias_mut(n),
             AstNode::Macro(n) => self.visit_macro_mut(n),
+            AstNode::FileDoc(n) => self.visit_file_doc_mut(n),
         }
     }
 
@@ -115,6 +118,7 @@ pub trait AstVisitorMut {
     fn visit_static_mut(&mut self, _node: &mut StaticNode) {}
     fn visit_type_alias_mut(&mut self, _node: &mut TypeAliasNode) {}
     fn visit_macro_mut(&mut self, _node: &mut MacroNode) {}
+    fn visit_file_doc_mut(&mut self, _node: &mut FileDocNode) {}
 }
 
 /// A visitor that collects statistics about the AST
