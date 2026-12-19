@@ -41,13 +41,13 @@ code:Trailing a owl:NamedIndividual, code:CommentPosition ;
     rdfs:comment "Code ends on the run's first line, before the run." .
 code:Doc a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "doc" ;
-    rdfs:comment "A doc comment by its language's syntax or convention: Rust ///, /** */, //! and /*! */; JavaScript and TypeScript /** */; a Python docstring; in Go and C, a run outside a function body that ends on the line before a declaration (in C, or one blank line above it)." .
+    rdfs:comment "A doc comment by its language's syntax or convention: Rust ///, /** */, //! and /*! */; JavaScript and TypeScript /** */; a Python docstring; in Go and C, a run outside a function body that ends on the line before a declaration (in C, at most one blank line and the opening #if, #ifdef or #ifndef lines of guards the declaration opens may sit between them)." .
 code:InsideBody a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "inside body" ;
     rdfs:comment "A function, method, closure or lambda that starts on an earlier line encloses the run." .
 code:AboveDeclaration a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "above declaration" ;
-    rdfs:comment "A plain comment run that ends on the line before a declaration. Only attribute, decorator or comment lines may sit between them; in C, also one blank line." .
+    rdfs:comment "A plain comment run that ends on the line before a declaration. Only attribute, decorator or comment lines may sit between them; in C, also one blank line and the opening #if, #ifdef or #ifndef lines of guards the declaration opens." .
 code:FileHeader a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "file header" ;
     rdfs:comment "The run is the first thing in its file." .

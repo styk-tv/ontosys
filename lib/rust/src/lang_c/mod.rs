@@ -790,12 +790,15 @@ fn strip_span(outer_text: &str, outer: Node, inner: &Node, _b: &[u8]) -> String 
 }
 
 /// The doc of declaration `n`: the whole run of comments that ends on the
-/// line directly above its head, or above one blank line directly above its
-/// head. The head is `n` with the lines above it that the parse did not see
-/// and that are code as written: an attribute macro the prepass erased
-/// (`NOINLINE` where `#define NOINLINE __attribute__((noinline))`), or a
-/// column-0 macro line the re-parse blanked (`JEMALLOC_FORMAT_PRINTF(2, 3)`).
-/// A preprocessor line between the run and the head ends it.
+/// line directly above its head, or with at most one blank line and the
+/// opening lines of the guards `n` opens between them. The head is `n` with
+/// the lines above it that the parse did not see and that are code as
+/// written: an attribute macro the prepass erased (`NOINLINE` where
+/// `#define NOINLINE __attribute__((noinline))`), or a column-0 macro line the
+/// re-parse blanked (`JEMALLOC_FORMAT_PRINTF(2, 3)`). `n` opens a guard (an
+/// `#if`, `#ifdef` or `#ifndef`) when it is the guard's first child after
+/// its condition; nested guards are walked the same way. Any other
+/// preprocessor line between the run and the head ends it.
 ///
 /// In a run each comment starts its own line and starts on the line after the
 /// one before it ends. A comment with code before it on its line is that
@@ -803,10 +806,28 @@ fn strip_span(outer_text: &str, outer: Node, inner: &Node, _b: &[u8]) -> String 
 /// one space, top first. `raw` is the text as written, `b` the text parsed;
 /// they have the same length.
 fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
-    // Nothing to read unless a comment comes right before it; the line scans
-    // below cost a long line's length each.
-    let nearest = n.prev_named_sibling().filter(|c| c.kind() == "comment")?;
     let raw = if raw.len() == b.len() { raw } else { b };
+    // The guards `n` opens, innermost first: the first row of each and the
+    // byte its line starts at, and the last row of its condition.
+    let mut guards = Vec::new();
+    let mut top = n;
+    // Nothing to read unless a comment comes right before it (or before the
+    // guards it opens); the line scans below cost a long line's length each.
+    let nearest = loop {
+        let prev = top.prev_named_sibling()?;
+        if prev.kind() == "comment" {
+            break prev;
+        }
+        if !on_opening_guard_line(prev, raw) {
+            return None;
+        }
+        #[cfg(test)]
+        tests::GUARD_LOOKUPS.with(|n| n.set(n.get() + 1));
+        let guard = top.parent().filter(|p| guard_condition(*p) == Some(prev))?;
+        let p = guard.start_position();
+        guards.push((p.row, guard.start_byte() - p.column, prev.end_position().row));
+        top = guard;
+    };
     let mut head = line_start(b, n.start_byte());
     let mut head_row = n.start_position().row;
     while let Some((s, e)) = line_above(b, head) {
@@ -817,9 +838,23 @@ fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
         head = s;
         head_row -= 1;
     }
-    let mut below = head_row;
-    if line_above(b, head).is_some_and(|(s, e)| is_blank(&raw[s..e])) {
-        below -= 1;
+    // Between the run and the head: the guards' lines and one blank line.
+    // A re-parse blanks every conditional line, so there the guard lines are
+    // the opening ones the text shows.
+    let (mut below, mut at, mut blank) = (head_row, head, false);
+    loop {
+        if let Some(&(row, start, _)) = guards.iter().find(|g| g.2 + 1 == below) {
+            (below, at) = (row, start);
+            continue;
+        }
+        let Some((s, e)) = line_above(b, at) else { break };
+        if is_blank(&b[s..e]) && opens_guard(&raw[s..e]) {
+            (below, at) = (below - 1, s);
+        } else if !blank && is_blank(&raw[s..e]) {
+            (below, at, blank) = (below - 1, s, true);
+        } else {
+            break;
+        }
     }
     let mut run = Vec::new();
     let mut cur = Some(nearest);
@@ -833,6 +868,29 @@ fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
     }
     let texts: Vec<String> = run.iter().rev().filter_map(|c| clean_comment(text(*c, b))).collect();
     (!texts.is_empty()).then(|| texts.join(" "))
+}
+
+/// Whether `n` starts on an `#if`, `#ifdef` or `#ifndef` line (any spacing
+/// after the `#`). Its line start comes from its column, so no line is
+/// scanned.
+fn on_opening_guard_line(n: Node, raw: &[u8]) -> bool {
+    opens_guard(&raw[n.start_byte() - n.start_position().column..])
+}
+
+/// Whether a line is an `#if`, `#ifdef` or `#ifndef` line, any spacing
+/// around the `#`.
+fn opens_guard(line: &[u8]) -> bool {
+    line.trim_ascii_start().strip_prefix(b"#").is_some_and(|d| d.trim_ascii_start().starts_with(b"if"))
+}
+
+/// The node an `#if` or `#ifdef`/`#ifndef` guard's opening line ends with:
+/// its condition, or the name it tests.
+fn guard_condition(n: Node) -> Option<Node> {
+    match n.kind() {
+        "preproc_if" => n.child_by_field_name("condition"),
+        "preproc_ifdef" => n.child_by_field_name("name"),
+        _ => None,
+    }
 }
 
 /// Where the line holding byte `at` starts.
@@ -1145,6 +1203,9 @@ mod tests {
     thread_local! {
         /// How many times this thread scanned back to a line's start.
         pub(super) static LINE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// How many times this thread looked up a node's parent to see whether
+        /// the node opens a guard.
+        pub(super) static GUARD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
     pub(crate) const CHARACTERIZATION: &str = r#"
 int sum_of_primes(int max) { int total = 0; for (int i = 1; i <= max; ++i) { for (int j = 2; j < i; ++j) { if (i % j == 0) { goto next; } } total += i; next:; } return total; }
@@ -1409,18 +1470,21 @@ add_checked(int a, int b)
         }
     }
 
-    /// A preprocessor line between a comment and a declaration ends the run,
-    /// also when a re-parse blanks the directive.
+    /// When a re-parse blanks every conditional line, an opening guard line
+    /// is still looked through and any other conditional line still ends the
+    /// run.
     #[test]
-    fn a_preprocessor_line_ends_the_run() {
-        let f = parse("/* doc */\n#ifdef X\nint f(void) { return 0; }\n#endif\n");
-        assert_eq!(f.functions[0].comment, None);
+    fn a_guard_line_a_reparse_blanks_is_still_a_guard_line() {
         // The else-if chain broken by `#ifdef A` makes the file re-parse with
         // every conditional line blanked.
-        let src = "int a(int t)\n{\n\tif (t == 1)\n\t\treturn 1;\n#ifdef A\n\telse if (t == 2)\n\t\treturn 2;\n#endif\n\telse\n\t\treturn 0;\n}\n/* doc */\n#ifdef X\nint f(void) { return 0; }\n#endif\n";
-        let f = parse(src);
-        let fun = f.functions.iter().find(|x| x.name == "f").unwrap();
-        assert_eq!(fun.comment, None);
+        let broken = "int a(int t)\n{\n\tif (t == 1)\n\t\treturn 1;\n#ifdef A\n\telse if (t == 2)\n\t\treturn 2;\n#endif\n\telse\n\t\treturn 0;\n}\n";
+        let doc = |tail: &str| {
+            let f = parse(&format!("{broken}{tail}"));
+            f.functions.iter().find(|x| x.name == "f").unwrap().comment.clone()
+        };
+        assert_eq!(doc("/* doc */\n#ifdef X\n\n#  if Y\nint f(void) { return 0; }\n#endif\n#endif\n").as_deref(), Some("doc"));
+        assert_eq!(doc("#ifdef X\n/* doc */\n#else\nint f(void) { return 0; }\n#endif\n"), None);
+        assert_eq!(doc("#ifdef X\n/* doc */\n#endif\nint f(void) { return 0; }\n"), None);
     }
 
     #[test]
@@ -1599,6 +1663,100 @@ add_checked(int a, int b)
     fn comments_after_a_value_leave_it_as_parsed() {
         let f = parse("#define V 1 /* c */ // d\nint y;\n");
         assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (1, "1"));
+    }
+
+    /// Ruling F2: a comment documents the declaration that opens the `#if`,
+    /// `#ifdef` or `#ifndef` lines below it, any spacing after the `#`.
+    #[test]
+    fn a_comment_documents_through_an_opening_guard() {
+        let f = parse("// bpo-42262 added Py_NewRef()\n#if PY_VERSION_HEX < 0x030A00A3 && !defined(Py_NewRef)\nstatic inline int _Py_NewRef(int o) { return o; }\n#endif\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("bpo-42262 added Py_NewRef()"));
+        let f = parse("/* the point */\n#  ifndef POINT\nstruct point { int x; };\n#  endif\n");
+        assert_eq!(f.structs[0].comment.as_deref(), Some("the point"));
+        let f = parse("struct s {\n  /* the size */\n#ifdef SIZED\n  int n;\n#endif\n};\n");
+        assert_eq!(f.structs[0].fields[0].comment.as_deref(), Some("the size"));
+    }
+
+    /// Nested guards are walked the same way, and a condition continued on a
+    /// second line is still the guard's line.
+    #[test]
+    fn nested_guards_are_walked_the_same_way() {
+        let f = parse("/* doc */\n#ifdef A\n#  ifndef B\n#if defined(C) && \\\n    defined(D)\nint f(void) { return 0; }\nint g(void) { return 1; }\n#endif\n#endif\n#endif\n");
+        assert_eq!(comments(&f), [("f", Some("doc")), ("g", None)]);
+    }
+
+    /// At most one blank line in all, above or below a guard line.
+    #[test]
+    fn one_blank_line_and_a_guard() {
+        for (src, want) in [
+            ("// doc\n\n#if A\nint f(void) { return 0; }\n#endif\n", Some("doc")),
+            ("// doc\n#if A\n\nint f(void) { return 0; }\n#endif\n", Some("doc")),
+            ("// doc\n#if A\n\n#ifdef B\nint f(void) { return 0; }\n#endif\n#endif\n", Some("doc")),
+            ("// doc\n\n#if A\n\nint f(void) { return 0; }\n#endif\n", None),
+            ("// doc\n\n\n#if A\nint f(void) { return 0; }\n#endif\n", None),
+        ] {
+            assert_eq!(parse(src).functions[0].comment.as_deref(), want, "{src}");
+        }
+    }
+
+    /// Any directive other than an opening guard ends the run: a `#define`
+    /// or an `#include` before the declaration, inside the guard or above it.
+    #[test]
+    fn a_define_between_ends_the_run() {
+        for src in [
+            "// doc\n#if A\n#define X 1\nint f(void) { return 0; }\n#endif\n",
+            "// doc\n#define X 1\n#if A\nint f(void) { return 0; }\n#endif\n",
+            "// doc\n#ifdef A\n#include <x.h>\nint f(void) { return 0; }\n#endif\n",
+        ] {
+            assert_eq!(parse(src).functions[0].comment, None, "{src}");
+        }
+    }
+
+    /// `#else`, `#elif` and `#endif` end the run: only the first branch's
+    /// first declaration opens the guard.
+    #[test]
+    fn an_else_or_endif_between_ends_the_run() {
+        let f = parse("// doc\n#if A\nint g(void) { return 1; }\n#else\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(comments(&f), [("f", None), ("g", Some("doc"))]);
+        let f = parse("// doc\n#if A\nint g(void) { return 1; }\n#elif B\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(comments(&f), [("f", None), ("g", Some("doc"))]);
+        for src in [
+            "// doc\n#if A\n#endif\nint f(void) { return 0; }\n",
+            "#if A\n// doc\n#endif\nint f(void) { return 0; }\n",
+            "// doc\n#if A\n#ifdef B\n#endif\nint f(void) { return 0; }\n#endif\n",
+        ] {
+            assert_eq!(parse(src).functions[0].comment, None, "{src}");
+        }
+    }
+
+    /// A guard whose first child is not a declaration documents nothing
+    /// through it, and the declaration after that child is not its first.
+    #[test]
+    fn a_guard_whose_first_child_is_not_a_declaration() {
+        let f = parse("// doc\n#if A\nREGISTER(x);\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(f.functions[0].comment, None);
+        let f = parse("// doc\n#if A\n// inner\nint f(void) { return 0; }\n#endif\n");
+        assert_eq!(f.functions[0].comment.as_deref(), Some("inner"));
+    }
+
+    /// A parent is looked up only when the node before the declaration
+    /// starts on an `#if`, `#ifdef` or `#ifndef` line: a tree-sitter parent
+    /// lookup walks down from the root, so one per declaration would cost a
+    /// long file dearly.
+    #[test]
+    fn a_parent_is_looked_up_only_after_an_opening_guard_line() {
+        let decls: String = (0..300).map(|i| format!("int g{i};\n")).collect();
+        let src = format!("typedef int if_t;\nstruct s {{\n  if_t a;\n  int b;\n}};\n{decls}#if A\n#endif\nint f(void) {{ return 0; }}\n");
+        GUARD_LOOKUPS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!(f.structs[0].fields.len(), 2);
+        assert_eq!(GUARD_LOOKUPS.with(|n| n.get()), 1, "only for f, after the #if block");
+    }
+
+    fn comments(f: &CFile) -> Vec<(&str, Option<&str>)> {
+        let mut v: Vec<(&str, Option<&str>)> = f.functions.iter().map(|g| (g.name.as_str(), g.comment.as_deref())).collect();
+        v.sort();
+        v
     }
 
     /// A node the parse runs past the define's own end (here it mis-reads the
