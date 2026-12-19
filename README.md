@@ -9,7 +9,7 @@ ontosys turns a git repository's code into a graph. It reads the Go, Rust,
 Python, TypeScript, JavaScript and C with each language's own grammar, and
 writes what it finds to `.ontosys/data/` as an RDF graph: N-Triples and Turtle
 that any RDF tool can read, described by an OWL
-[ontology](https://github.com/styk-tv/ontosys/blob/main/lib/rust/ontology/code.ttl).
+[ontology](https://github.com/styk-tv/ontosys/tree/main/lib/rust/ontology).
 
 ## Deeper than the syntax tree
 

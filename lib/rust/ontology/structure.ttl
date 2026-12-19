@@ -1,0 +1,116 @@
+# ontosys structure vocabulary: the terms the graph builder writes for the
+# declarations of Rust, Python, Go, TypeScript and JavaScript.
+#
+# Declares, as they are, the terms of http://example.org/code/ (a placeholder
+# namespace ontosys has written since its first release), the CodeOntology
+# terms it borrows and doap:Project. Every term a build writes is declared
+# before anything moves: a later move to an ontosys.io namespace maps from
+# this file. Properties carry no rdfs:domain, so using one never types its
+# subject as anything; each comment says where the property is stated.
+
+@prefix ex:   <http://example.org/code/> .
+@prefix co:   <http://codeontology.org/ontology/> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+<http://example.org/code/> a owl:Ontology ;
+    rdfs:label "ontosys structure vocabulary" ;
+    owl:versionInfo "0.19.0" .
+
+# ---- Borrowed: DOAP and CodeOntology ----------------------------------------------
+
+doap:Project a owl:Class ; rdfs:isDefinedBy <http://usefulinc.com/ns/doap#> ;
+    rdfs:label "project" ; rdfs:comment "Borrowed from DOAP. The repository a build reads: one node per build, which every file hangs on." .
+
+co:File a owl:Class ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "file" ; rdfs:comment "Borrowed from CodeOntology. A source file of Rust, Python, Go, TypeScript or JavaScript (C's are cx:SourceFile and cx:HeaderFile)." .
+co:Module a owl:Class ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "module" ; rdfs:comment "Borrowed from CodeOntology. A Rust mod, or a Go package." .
+co:Function a owl:Class ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "function" ; rdfs:comment "Borrowed from CodeOntology. A function or a method of any language but C (C's are cx:Function)." .
+co:Field a owl:Class ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "field" ; rdfs:comment "Borrowed from CodeOntology. A field of a struct, class, interface, enum variant or type." .
+co:Parameter a owl:Class ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "parameter" ; rdfs:comment "Borrowed from CodeOntology. A parameter of a function, in order." .
+
+co:hasMethod a owl:ObjectProperty ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "has method" ; rdfs:comment "Borrowed from CodeOntology. From a file, a module, an impl block or a trait to a function it holds." ; rdfs:range co:Function .
+co:hasField a owl:ObjectProperty ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "has field" ; rdfs:comment "Borrowed from CodeOntology. From a struct, trait, enum variant or type alias to one of its fields." ; rdfs:range co:Field .
+co:hasParameter a owl:ObjectProperty ; rdfs:isDefinedBy <http://codeontology.org/ontology/> ;
+    rdfs:label "has parameter" ; rdfs:comment "Borrowed from CodeOntology. From a function to one of its parameters." ; rdfs:range co:Parameter .
+
+# ---- Declarations --------------------------------------------------------------------
+
+ex:Struct a owl:Class ; rdfs:label "struct" ; rdfs:comment "A Rust struct or union, a Go struct, a Python class, a TypeScript or JavaScript class." .
+ex:Enum a owl:Class ; rdfs:label "enum" ; rdfs:comment "A Rust or TypeScript enum." .
+ex:EnumVariant a owl:Class ; rdfs:label "enum variant" ; rdfs:comment "A variant of an enum, in order." .
+ex:Trait a owl:Class ; rdfs:label "trait" ; rdfs:comment "A Rust trait, a Go interface, a TypeScript interface." .
+ex:Implementation a owl:Class ; rdfs:label "implementation" ; rdfs:comment "A Rust impl block, named by what it implements for which type; Go's methods of one receiver type." .
+ex:Import a owl:Class ; rdfs:label "import" ; rdfs:comment "A use, import or require of a file." .
+ex:TypeAlias a owl:Class ; rdfs:label "type alias" ; rdfs:comment "A type alias, or a Go named type that is not a struct or an interface." .
+ex:AssociatedType a owl:Class ; rdfs:label "associated type" ; rdfs:comment "A Rust trait's associated type." .
+ex:TypeParameter a owl:Class ; rdfs:label "type parameter" ; rdfs:comment "A generic type parameter." .
+ex:LifetimeParameter a owl:Class ; rdfs:label "lifetime parameter" ; rdfs:comment "A Rust lifetime parameter." .
+ex:ConstParameter a owl:Class ; rdfs:label "const parameter" ; rdfs:comment "A Rust const generic parameter." .
+ex:Constant a owl:Class ; rdfs:label "constant" ; rdfs:comment "A constant: a Rust, Go, TypeScript or JavaScript const; a Python module-level name in upper case." .
+ex:Variable a owl:Class ; rdfs:label "variable" ; rdfs:comment "A module-level variable: a Go var, a TypeScript or JavaScript let or var, a Python module-level name not in upper case." .
+ex:StaticVariable a owl:Class ; rdfs:label "static variable" ; rdfs:comment "A Rust static." .
+ex:Macro a owl:Class ; rdfs:label "macro" ; rdfs:comment "A Rust macro definition." .
+
+# ---- Containment ---------------------------------------------------------------------
+
+ex:hasFile a owl:ObjectProperty ; rdfs:label "has file" ; rdfs:comment "From the project to every file the build read, of every language." .
+ex:hasSubmodule a owl:ObjectProperty ; rdfs:label "has submodule" ; rdfs:comment "From a file or a module to a module it holds." ; rdfs:range co:Module .
+ex:hasStruct a owl:ObjectProperty ; rdfs:label "has struct" ; rdfs:comment "From a file or a module to a struct it holds." ; rdfs:range ex:Struct .
+ex:hasEnum a owl:ObjectProperty ; rdfs:label "has enum" ; rdfs:comment "From a file or a module to an enum it holds." ; rdfs:range ex:Enum .
+ex:hasTrait a owl:ObjectProperty ; rdfs:label "has trait" ; rdfs:comment "From a file or a module to a trait it holds." ; rdfs:range ex:Trait .
+ex:hasImport a owl:ObjectProperty ; rdfs:label "has import" ; rdfs:comment "From a file or a module to an import it makes." ; rdfs:range ex:Import .
+ex:hasVariant a owl:ObjectProperty ; rdfs:label "has variant" ; rdfs:comment "From an enum to one of its variants." ; rdfs:range ex:EnumVariant .
+ex:hasTypeParameter a owl:ObjectProperty ; rdfs:label "has type parameter" ; rdfs:comment "From a generic declaration to one of its type, lifetime or const parameters." .
+
+# ---- Where a declaration sits ----------------------------------------------------------
+
+ex:filePath a owl:DatatypeProperty ; rdfs:label "file path" ; rdfs:comment "The repository path of a file, or of the file a declaration sits in." ; rdfs:range xsd:string .
+ex:language a owl:DatatypeProperty ; rdfs:label "language" ; rdfs:comment "A file's language: Rust, Python, Go, TypeScript or JavaScript." ; rdfs:range xsd:string .
+ex:startLine a owl:DatatypeProperty ; rdfs:label "start line" ; rdfs:comment "1-based line where a declaration's name stands." ; rdfs:range xsd:integer .
+ex:endLine a owl:DatatypeProperty ; rdfs:label "end line" ; rdfs:comment "1-based last line of a declaration, where the parser knows it." ; rdfs:range xsd:integer .
+ex:startColumn a owl:DatatypeProperty ; rdfs:label "start column" ; rdfs:comment "0-based column where a declaration's name starts." ; rdfs:range xsd:integer .
+
+# ---- Facts of declarations ---------------------------------------------------------------
+
+ex:visibility a owl:DatatypeProperty ; rdfs:label "visibility" ; rdfs:comment "Rust's visibility words, as every language's is mapped to them: private, pub, pub(crate) (Python's _name), pub(super), pub(in path)." ; rdfs:range xsd:string .
+ex:documentation a owl:DatatypeProperty ; rdfs:label "documentation" ; rdfs:comment "A declaration's doc comment or docstring as written." ; rdfs:range xsd:string .
+ex:hasAttribute a owl:DatatypeProperty ; rdfs:label "has attribute" ; rdfs:comment "An attribute or decorator on a declaration, as written." ; rdfs:range xsd:string .
+ex:typeAnnotation a owl:DatatypeProperty ; rdfs:label "type annotation" ; rdfs:comment "The type written for a parameter, field, constant or variable." ; rdfs:range xsd:string .
+ex:returnType a owl:DatatypeProperty ; rdfs:label "return type" ; rdfs:comment "A function's return type as written." ; rdfs:range xsd:string .
+ex:isAsync a owl:DatatypeProperty ; rdfs:label "is async" ; rdfs:comment "Whether a function is async; stated in Rust, Python, JavaScript and TypeScript." ; rdfs:range xsd:boolean .
+ex:isConst a owl:DatatypeProperty ; rdfs:label "is const" ; rdfs:comment "Whether a Rust function is const." ; rdfs:range xsd:boolean .
+ex:isUnsafe a owl:DatatypeProperty ; rdfs:label "is unsafe" ; rdfs:comment "Whether a Rust function or trait is unsafe; an unsafe impl block states it when it is." ; rdfs:range xsd:boolean .
+ex:isExtern a owl:DatatypeProperty ; rdfs:label "is extern" ; rdfs:comment "A Rust function with an extern ABI, or declared in an extern block; stated when it is." ; rdfs:range xsd:boolean .
+ex:abi a owl:DatatypeProperty ; rdfs:label "ABI" ; rdfs:comment "The ABI an extern Rust function names (C when its block names none)." ; rdfs:range xsd:string .
+ex:isSelfParameter a owl:DatatypeProperty ; rdfs:label "is self parameter" ; rdfs:comment "A parameter that is the receiver (self); stated when it is." ; rdfs:range xsd:boolean .
+ex:isReference a owl:DatatypeProperty ; rdfs:label "is reference" ; rdfs:comment "A parameter taken by reference; stated when it is." ; rdfs:range xsd:boolean .
+ex:isMutable a owl:DatatypeProperty ; rdfs:label "is mutable" ; rdfs:comment "A mutable parameter or static; stated when it is." ; rdfs:range xsd:boolean .
+ex:isEmbedded a owl:DatatypeProperty ; rdfs:label "is embedded" ; rdfs:comment "A Go struct field that embeds its type; stated when it is." ; rdfs:range xsd:boolean .
+ex:isTupleStruct a owl:DatatypeProperty ; rdfs:label "is tuple struct" ; rdfs:comment "A Rust struct whose fields are named by position; stated when it is." ; rdfs:range xsd:boolean .
+ex:isUnitStruct a owl:DatatypeProperty ; rdfs:label "is unit struct" ; rdfs:comment "A Rust struct with no fields; stated when it is." ; rdfs:range xsd:boolean .
+ex:variantIndex a owl:DatatypeProperty ; rdfs:label "variant index" ; rdfs:comment "0-based position of an enum variant." ; rdfs:range xsd:integer .
+ex:discriminant a owl:DatatypeProperty ; rdfs:label "discriminant" ; rdfs:comment "An enum variant's explicit value as written." ; rdfs:range xsd:string .
+ex:position a owl:DatatypeProperty ; rdfs:label "position" ; rdfs:comment "0-based position of a type, lifetime or const parameter." ; rdfs:range xsd:integer .
+ex:typeBound a owl:DatatypeProperty ; rdfs:label "type bound" ; rdfs:comment "A bound on a type parameter or an associated type, as written." ; rdfs:range xsd:string .
+ex:defaultValue a owl:DatatypeProperty ; rdfs:label "default value" ; rdfs:comment "A generic parameter's default, as written." ; rdfs:range xsd:string .
+ex:defaultType a owl:DatatypeProperty ; rdfs:label "default type" ; rdfs:comment "An associated type's default, as written." ; rdfs:range xsd:string .
+ex:aliasedType a owl:DatatypeProperty ; rdfs:label "aliased type" ; rdfs:comment "The type a type alias names, or the type text a Go interface declares, as written." ; rdfs:range xsd:string .
+ex:importPath a owl:DatatypeProperty ; rdfs:label "import path" ; rdfs:comment "What an import names, as written." ; rdfs:range xsd:string .
+ex:importAlias a owl:DatatypeProperty ; rdfs:label "import alias" ; rdfs:comment "The name an import binds when it renames." ; rdfs:range xsd:string .
+ex:isGlobImport a owl:DatatypeProperty ; rdfs:label "is glob import" ; rdfs:comment "An import of everything a module exports (*); stated when it is." ; rdfs:range xsd:boolean .
+ex:forType a owl:DatatypeProperty ; rdfs:label "for type" ; rdfs:comment "The type an impl block is for, as written." ; rdfs:range xsd:string .
+ex:implements a owl:DatatypeProperty ; rdfs:label "implements" ; rdfs:comment "The trait an impl block implements, as written." ; rdfs:range xsd:string .
+ex:isNegativeImpl a owl:DatatypeProperty ; rdfs:label "is negative impl" ; rdfs:comment "An impl !Trait block; stated when it is." ; rdfs:range xsd:boolean .
+ex:isDeclarativeMacro a owl:DatatypeProperty ; rdfs:label "is declarative macro" ; rdfs:comment "A macro_rules! macro; stated when it is." ; rdfs:range xsd:boolean .
+ex:isProcMacro a owl:DatatypeProperty ; rdfs:label "is procedural macro" ; rdfs:comment "A procedural macro; stated when a parser says so (none does today)." ; rdfs:range xsd:boolean .
+ex:isAutoTrait a owl:DatatypeProperty ; rdfs:label "is auto trait" ; rdfs:comment "An auto trait; stated when a parser says so (none does today)." ; rdfs:range xsd:boolean .
+ex:calls a owl:DatatypeProperty ; rdfs:label "calls (name)" ; rdfs:comment "A callee's name as written, from a parser that lists a body's calls (none does today). The call graph is code:calls." ; rdfs:range xsd:string .

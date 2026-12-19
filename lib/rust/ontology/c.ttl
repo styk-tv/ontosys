@@ -1,0 +1,72 @@
+# ontosys C vocabulary: the terms of C builds, beside code.ttl's language-neutral ones.
+#
+# Declares terms of https://ontosys.io/ns/c# only. Properties carry no
+# rdfs:domain, so using one never types its subject as anything; each comment
+# says where the property is stated.
+
+@prefix cx:   <https://ontosys.io/ns/c#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+<https://ontosys.io/ns/c> a owl:Ontology ;
+    rdfs:label "ontosys C vocabulary" ;
+    owl:versionInfo "0.19.0" .
+
+# ---- Files -------------------------------------------------------------------
+
+cx:SourceFile a owl:Class ; rdfs:label "C source file" ; rdfs:comment "A .c translation unit." .
+cx:HeaderFile a owl:Class ; rdfs:label "C header file" ; rdfs:comment "A .h file; its prototypes and types form an interface." .
+cx:SystemHeader a owl:Class ; rdfs:label "system header" ; rdfs:comment "An #include target outside the repository." .
+
+cx:path a owl:DatatypeProperty ; rdfs:label "path" ; rdfs:comment "A file's path in the repository." ; rdfs:range xsd:string .
+cx:parseErrors a owl:DatatypeProperty ; rdfs:label "parse errors" ; rdfs:comment "tree-sitter ERROR/MISSING nodes in a file, left after macro erasure; 0 means a clean parse." ; rdfs:range xsd:integer .
+cx:includes a owl:ObjectProperty ; rdfs:label "includes" ; rdfs:comment "From a file to a file it #includes: a header of the repository or a cx:SystemHeader." .
+
+# ---- Declarations --------------------------------------------------------------
+
+cx:Function a owl:Class ; rdfs:label "C function definition" ; rdfs:comment "A function with a body, identified by file and name." .
+cx:Prototype a owl:Class ; rdfs:label "function prototype" ; rdfs:comment "A function declaration without a body: the published interface." .
+cx:Struct a owl:Class ; rdfs:label "struct" ; rdfs:comment "A struct type with named fields." .
+cx:Union a owl:Class ; rdfs:label "union" ; rdfs:comment "A union type." .
+cx:Field a owl:Class ; rdfs:label "field" ; rdfs:comment "A member of a struct or union, in declaration order." .
+cx:Enum a owl:Class ; rdfs:label "enum" ; rdfs:comment "An enumeration type." .
+cx:EnumMember a owl:Class ; rdfs:label "enum member" ; rdfs:comment "An enumerator, in declaration order." .
+cx:Typedef a owl:Class ; rdfs:label "typedef" ; rdfs:comment "A type alias (function-pointer types included)." .
+cx:Macro a owl:Class ; rdfs:label "macro" ; rdfs:comment "A #define, in a header or a source file." .
+cx:GlobalVariable a owl:Class ; rdfs:label "global variable" ; rdfs:comment "A file-scope variable definition." .
+cx:ExternalSymbol a owl:Class ; rdfs:label "external symbol" ; rdfs:comment "A called name with no unique definition in the repository (libc, or ambiguous)." .
+
+cx:definedIn a owl:ObjectProperty ; rdfs:label "defined in" ; rdfs:comment "From a function, struct, union, enum, typedef, macro or global variable to the file that defines it." .
+cx:defines a owl:ObjectProperty ; rdfs:label "defines" ; owl:inverseOf cx:definedIn ;
+    rdfs:comment "From a file to what it defines: the inverse of cx:definedIn, declared for queries (^cx:definedIn walks it), never stated in a graph." .
+cx:declaredIn a owl:ObjectProperty ; rdfs:label "declared in" ; rdfs:comment "From a prototype to the file that holds it." .
+cx:declares a owl:ObjectProperty ; rdfs:label "declares" ; rdfs:comment "From a prototype to the definitions it declares." .
+cx:line a owl:DatatypeProperty ; rdfs:label "line" ; rdfs:comment "1-based line of a prototype, struct, union, enum, typedef, macro or global variable." ; rdfs:range xsd:integer .
+cx:startLine a owl:DatatypeProperty ; rdfs:label "start line" ; rdfs:comment "1-based first line of a function definition." ; rdfs:range xsd:integer .
+cx:endLine a owl:DatatypeProperty ; rdfs:label "end line" ; rdfs:comment "1-based last line of a function definition." ; rdfs:range xsd:integer .
+
+# ---- Functions -----------------------------------------------------------------
+
+cx:signature a owl:DatatypeProperty ; rdfs:label "signature" ; rdfs:comment "Normalized return type, name and parameter types, of a function or a prototype." ; rdfs:range xsd:string .
+cx:parameters a owl:DatatypeProperty ; rdfs:label "parameters" ; rdfs:comment "A function's normalized parameter list, with names." ; rdfs:range xsd:string .
+cx:returnType a owl:DatatypeProperty ; rdfs:label "return type" ; rdfs:comment "A function's return type as written." ; rdfs:range xsd:string .
+cx:arity a owl:DatatypeProperty ; rdfs:label "arity" ; rdfs:comment "How many parameters a function takes." ; rdfs:range xsd:integer .
+cx:isStatic a owl:DatatypeProperty ; rdfs:label "is static" ; rdfs:comment "A function or global variable with internal linkage." ; rdfs:range xsd:boolean .
+cx:isInline a owl:DatatypeProperty ; rdfs:label "is inline" ; rdfs:comment "A function declared inline; stated only when it is." ; rdfs:range xsd:boolean .
+cx:bodyHash a owl:DatatypeProperty ; rdfs:label "body hash" ; rdfs:comment "FNV-1a over a function's non-comment tokens: changes iff the code (not layout or comments) changes." ; rdfs:range xsd:string .
+cx:statementCount a owl:DatatypeProperty ; rdfs:label "statement count" ; rdfs:comment "Statements in a function's body." ; rdfs:range xsd:integer .
+cx:complexity a owl:DatatypeProperty ; rdfs:label "cyclomatic complexity" ; rdfs:comment "1 + branch points of a function." ; rdfs:range xsd:integer .
+cx:calls a owl:ObjectProperty ; rdfs:label "calls" ; rdfs:comment "From a function to a function or macro it calls directly, or to a cx:ExternalSymbol." .
+cx:usesType a owl:ObjectProperty ; rdfs:label "uses type" ; rdfs:comment "From a function to a struct or union its signature or body uses." .
+
+# ---- Types and macros ------------------------------------------------------------
+
+cx:hasField a owl:ObjectProperty ; rdfs:label "has field" ; rdfs:comment "From a struct or union to one of its fields." ; rdfs:range cx:Field .
+cx:hasMember a owl:ObjectProperty ; rdfs:label "has member" ; rdfs:comment "From an enum to one of its enumerators." ; rdfs:range cx:EnumMember .
+cx:index a owl:DatatypeProperty ; rdfs:label "index" ; rdfs:comment "0-based position of a field or an enum member in its declaration." ; rdfs:range xsd:integer .
+cx:typeText a owl:DatatypeProperty ; rdfs:label "type text" ; rdfs:comment "The type of a field or a global variable as written." ; rdfs:range xsd:string .
+cx:fieldType a owl:ObjectProperty ; rdfs:label "field type" ; rdfs:comment "From a field to the struct or union its type names." .
+cx:value a owl:DatatypeProperty ; rdfs:label "value" ; rdfs:comment "A macro's replacement text, or an enum member's value as written." ; rdfs:range xsd:string .
+cx:macroParameters a owl:DatatypeProperty ; rdfs:label "macro parameters" ; rdfs:comment "A function-like macro's parameter list as written." ; rdfs:range xsd:string .
+cx:text a owl:DatatypeProperty ; rdfs:label "text" ; rdfs:comment "A typedef's declaration as written." ; rdfs:range xsd:string .

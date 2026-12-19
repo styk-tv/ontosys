@@ -65,6 +65,7 @@ What lands in `.ontosys/data/`:
 | `inputs.sha256` | One line per file read, with its sha256 |
 | `build-meta.json` | What was built, from which commit, by which ontosys, and the time and memory of each phase |
 | `graph.json`, `docs.json` | The explorer's view, and the extracted docs |
+| `code.ttl`, `c.ttl`, `structure.ttl` | The ontology: every term the graph and `complexity.nt` use is declared in one of them |
 
 After the code changes, `ontosys build` builds again.
 
@@ -133,7 +134,7 @@ prepare_url            17
 ```
 
 `--format json` or `--format csv` gives the same rows for a script. The vocabulary is described by the
-[ontology](lib/rust/ontology/code.ttl).
+[ontology](lib/rust/ontology/).
 
 From Rust: [ask it questions](ONTOSYS.LIB.md#22-ask-it-questions).
 

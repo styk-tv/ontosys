@@ -9,7 +9,6 @@ use crate::parser::markdown_parser::parse_markdown;
 use crate::graph::GraphBuilder;
 use crate::graph::docs_builder::DocsBuilder;
 use crate::ontology::TripleSet;
-use crate::grounding::vocab;
 use crate::complexity;
 use crate::lang_c::{self, CFile};
 use std::path::Path;
@@ -375,7 +374,6 @@ pub fn run(
         lang_c::rdf::to_triples(project_id, &c_files, ix, &mut triples);
         // the shared call predicate, beside cx:calls: one query across languages
         lang_c::rdf::oc_call_triples(project_id, &c_files, ix, &mut triples);
-        vocab::emit(&mut triples);
     }
     // The call model: what each call resolves to. Languages with a resolver of
     // their own state their calls in the graph; tiers B and C read the same
@@ -683,8 +681,11 @@ pub fn run(
         data_path.join("build-meta.json"),
         serde_json::to_string_pretty(&metadata)?
     )?;
-    // The vocabulary every oc: term in this build's output is declared in.
-    fs::write(data_path.join("code.ttl"), include_str!("../../ontology/code.ttl"))?;
+    // The vocabulary every term in this build's output is declared in: the
+    // language-neutral terms, C's, and the structure terms of the rest.
+    for (file, text) in crate::ontology::ONTOLOGY_FILES {
+        fs::write(data_path.join(file), text)?;
+    }
     // The C parse input in full: which macros the tree's own #defines made
     // loop headers or erased (mostly include guards, hence not in build-meta).
     let prepass_path = data_path.join("prepass.json");

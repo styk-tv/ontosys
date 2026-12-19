@@ -18,6 +18,7 @@
 //!     └── co:Parameter
 //! ```
 
+pub mod declared;
 mod entities;
 mod namespaces;
 mod properties;
@@ -25,6 +26,7 @@ pub mod redact;
 mod strict;
 mod triples;
 
+pub use declared::ONTOLOGY_FILES;
 pub use entities::*;
 pub use namespaces::*;
 pub use properties::*;

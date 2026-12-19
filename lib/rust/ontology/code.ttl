@@ -147,6 +147,11 @@ code:inFile a owl:ObjectProperty ;
     rdfs:label "in file" ;
     rdfs:comment "The file a declaration sits in, for every declaration of every language (its members, comments and C's fields too), whatever else holds it. The node is the one the project's hasFile names." .
 
+code:hasDeclaration a owl:ObjectProperty ;
+    rdfs:label "has declaration" ;
+    owl:inverseOf code:inFile ;
+    rdfs:comment "From a file to a declaration in it: the inverse of code:inFile, declared for queries (^code:inFile walks it), never stated in a graph." .
+
 code:isGenerated a owl:DatatypeProperty ;
     rdfs:label "is generated" ;
     rdfs:comment "The file's header says it is generated: a line `// Code generated … DO NOT EDIT.` before its first non-comment text (https://go.dev/s/generatedcode)." ;
@@ -297,6 +302,7 @@ code:SameCollectionNestedLoops a owl:NamedIndividual, code:FindingKind ; rdfs:la
 code:UnmemoizedMultiRecursion a owl:NamedIndividual, code:FindingKind ; rdfs:label "recursion that recomputes" .
 
 code:estimates a owl:ObjectProperty ; rdfs:label "estimates" ; rdfs:comment "The function an estimate is about." .
+code:hasEstimate a owl:ObjectProperty ; rdfs:label "has estimate" ; owl:inverseOf code:estimates ; rdfs:comment "From a function to its estimate: the inverse of code:estimates, declared for queries (^code:estimates walks it), never stated in a graph." .
 code:upperClass a owl:ObjectProperty ; rdfs:label "upper class" ; rdfs:comment "Worst-case growth, rounded up into the closed set. Absent when anything in the body is unknown." .
 code:lowerClass a owl:ObjectProperty ; rdfs:label "lower class" ; rdfs:comment "Growth of the work that runs on every path. Equal to the upper class means Theta." .
 code:degree a owl:DatatypeProperty ; rdfs:label "degree" ; rdfs:comment "Polynomial degree of the upper bound, before rounding." ; rdfs:range xsd:integer .
@@ -310,6 +316,7 @@ code:assumes a owl:ObjectProperty ; rdfs:label "assumes" ; rdfs:comment "An assu
 code:assumptionText a owl:DatatypeProperty ; rdfs:label "assumption text" ; rdfs:range xsd:string .
 code:catalogVersion a owl:DatatypeProperty ; rdfs:label "catalog version" ; rdfs:range xsd:string .
 code:inFunction a owl:ObjectProperty ; rdfs:label "in function" ; rdfs:comment "The function a loop or finding belongs to." .
+code:holds a owl:ObjectProperty ; rdfs:label "holds" ; owl:inverseOf code:inFunction ; rdfs:comment "From a function to one of its loops or findings: the inverse of code:inFunction, declared for queries (^code:inFunction walks it), never stated in a graph." .
 code:startLine a owl:DatatypeProperty ; rdfs:label "start line" ; rdfs:comment "1-based line of a loop, blocker or finding." ; rdfs:range xsd:integer .
 code:loopDepth a owl:DatatypeProperty ; rdfs:label "loop depth" ; rdfs:comment "Loops around this one, plus one." ; rdfs:range xsd:integer .
 code:boundClass a owl:ObjectProperty ; rdfs:label "bound class" .
