@@ -273,6 +273,7 @@ pub struct AssociatedType {
     pub name: String,
     pub bounds: Vec<String>,
     pub default: Option<String>,
+    pub location: Option<SourceLocation>,
 }
 
 /// Impl block

@@ -1087,6 +1087,12 @@ impl GraphBuilder {
             ));
         }
 
+        // The trait or impl block that holds it, and where it sits
+        self.triples.add(Triple::new(parent_iri.clone(), OC.iri("hasAssociatedType"), type_iri.clone()));
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&type_iri, loc);
+        }
+
         Ok(())
     }
 

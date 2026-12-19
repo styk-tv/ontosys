@@ -147,6 +147,10 @@ code:inFile a owl:ObjectProperty ;
     rdfs:label "in file" ;
     rdfs:comment "The file a declaration sits in, for every declaration of every language (its members, comments and C's fields too), whatever else holds it. The node is the one the project's hasFile names." .
 
+code:hasAssociatedType a owl:ObjectProperty ;
+    rdfs:label "has associated type" ;
+    rdfs:comment "From a Rust trait or impl block to one of its associated types." .
+
 code:hasDeclaration a owl:ObjectProperty ;
     rdfs:label "has declaration" ;
     owl:inverseOf code:inFile ;

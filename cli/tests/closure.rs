@@ -169,6 +169,7 @@ fn rust_trait_methods_sit_under_their_trait() {
         "src/lib.rs",
         concat!(
             "pub trait Shape {\n",
+            "    type Unit;\n",
             "    const SIDES: u32;\n",
             "    fn area(&self) -> f64;\n",
             "    fn describe(&self) -> String {\n",
@@ -197,6 +198,10 @@ fn rust_trait_methods_sit_under_their_trait() {
     assert!(!functions.iter().any(|f| f.contains("~")), "{functions:?}");
     assert!(functions.contains(&format!("<{file}/fn/inner>")), "{functions:?}");
     assert!(nt.contains(&format!("<{file}/const/SIDES> ")), "SIDES moved");
+    // an associated type is the trait's, and sits in the file
+    let unit = format!("<{file}/trait/Shape/type/Unit>");
+    assert!(pairs(&nt, "<https://ontosys.io/ns/code#hasAssociatedType>").contains(&(shape.as_str(), unit.as_str())), "{nt}");
+    assert!(pairs(&nt, IN_FILE).contains(&(unit.as_str(), format!("<{file}>").as_str())), "{nt}");
     // complexity still attaches to the method where it now sits
     let cx = read(&data, "complexity.nt");
     assert!(cx.contains(&format!("<{file}/trait/Shape/fn/describe/estimate> ")), "{cx}");

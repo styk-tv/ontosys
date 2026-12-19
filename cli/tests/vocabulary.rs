@@ -1,5 +1,6 @@
-//! Every term a build uses is declared by the ontology files the build writes
-//! beside its graph, and the graph carries none of those declarations itself.
+//! A build of every language is one connected whole, every term it uses is
+//! declared by the ontology files the build writes beside its graph, and the
+//! graph carries none of those declarations itself.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -249,4 +250,15 @@ fn the_graph_carries_no_vocabulary_declarations() {
     let nt = read(&data, "graph.nt");
     let declarations: Vec<&str> = nt.lines().filter(|l| l.contains("> <http://www.w3.org/2002/07/owl#")).collect();
     assert!(declarations.is_empty(), "{} declarations, e.g. {}", declarations.len(), declarations[0]);
+}
+
+#[test]
+fn every_language_builds_one_connected_graph() {
+    let data = every_language("closed");
+    let texts = ["graph.nt", "complexity.nt", "build.nt"].map(|f| read(&data, f));
+    let c = ontosys::closure::check(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(c.nodes > 150, "{} nodes", c.nodes);
+    assert!(c.islands.is_empty(), "{} islands: {:#?}", c.island_nodes(), c.islands);
+    let meta: serde_json::Value = serde_json::from_str(&read(&data, "build-meta.json")).unwrap();
+    assert_eq!(meta["closure"]["island_nodes"], 0);
 }

@@ -509,6 +509,7 @@ impl<'a> RsFile<'a> {
                         None => Vec::new(),
                     },
                     default: t.child_by_field_name("default_type").map(|x| self.one_line(x)),
+                    location: t.child_by_field_name("name").map(|x| self.loc(x, t)),
                 }));
             }
         }
@@ -542,6 +543,7 @@ impl<'a> RsFile<'a> {
                     name: t.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
                     bounds: Vec::new(),
                     default: t.child_by_field_name("type").map(|x| self.one_line(x)),
+                    location: t.child_by_field_name("name").map(|x| self.loc(x, t)),
                 }));
             }
         }
