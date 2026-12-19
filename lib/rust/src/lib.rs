@@ -43,6 +43,7 @@
 //! command reports while it runs goes through [`report`].
 
 pub mod capabilities;
+pub mod closure;
 pub mod commands;
 pub mod complexity;
 pub mod graph;
