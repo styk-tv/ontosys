@@ -127,14 +127,7 @@ impl GraphBuilder {
         let path = loc.file.to_string_lossy().replace('\\', "/");
         let iri = Iri::new(format!("{}/file/{}", project_iri.as_str(), iri_segment(&path)));
         if self.files_emitted.insert(path.clone()) {
-            let language = match path.rsplit('.').next().unwrap_or("") {
-                "rs" => "Rust",
-                "py" => "Python",
-                "ts" | "tsx" => "TypeScript",
-                "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
-                "go" => "Go",
-                _ => "",
-            };
+            let language = language_of(&path);
             // Go names its tests: `_test.go`
             if language == "Go" && path.ends_with("_test.go") {
                 self.triples.add(Triple::new(iri.clone(), OC.iri("isTest"), Literal::boolean(true)));
@@ -504,13 +497,10 @@ impl GraphBuilder {
             trait_iri.clone(),
         ));
 
-        // Add unsafe marker
-        if node.is_unsafe {
-            self.triples.add(Triple::new(
-                trait_iri.clone(),
-                CODE.iri("isUnsafe"),
-                Literal::boolean(true),
-            ));
+        // An unsafe trait is Rust's
+        let language = node.location.as_ref().map(|l| language_of(&l.file.to_string_lossy()));
+        if states_flag(language, "Rust", node.is_unsafe) {
+            self.triples.add(Triple::new(trait_iri.clone(), CODE.iri("isUnsafe"), Literal::boolean(node.is_unsafe)));
         }
 
         // Add auto marker
@@ -660,29 +650,17 @@ impl GraphBuilder {
             func_iri.clone(),
         ));
 
-        // Add modifiers
-        if node.is_async {
-            self.triples.add(Triple::new(
-                func_iri.clone(),
-                CODE.iri("isAsync"),
-                Literal::boolean(true),
-            ));
-        }
-
-        if node.is_const {
-            self.triples.add(Triple::new(
-                func_iri.clone(),
-                CODE.iri("isConst"),
-                Literal::boolean(true),
-            ));
-        }
-
-        if node.is_unsafe {
-            self.triples.add(Triple::new(
-                func_iri.clone(),
-                CODE.iri("isUnsafe"),
-                Literal::boolean(true),
-            ));
+        // Modifiers, each once, in the languages that have it: async in
+        // Rust, Python, JavaScript and TypeScript; const and unsafe in Rust.
+        let language = node.location.as_ref().map(|l| language_of(&l.file.to_string_lossy()));
+        for (set, flag, languages) in [
+            (node.is_async, "isAsync", &["Rust", "Python", "JavaScript", "TypeScript"][..]),
+            (node.is_const, "isConst", &["Rust"][..]),
+            (node.is_unsafe, "isUnsafe", &["Rust"][..]),
+        ] {
+            if languages.iter().any(|l| states_flag(language, l, set)) {
+                self.triples.add(Triple::new(func_iri.clone(), CODE.iri(flag), Literal::boolean(set)));
+            }
         }
 
         if node.is_extern {
@@ -1238,6 +1216,29 @@ impl GraphBuilder {
 
 // Helper functions
 
+/// The language a file is read as, by its extension; `""` for none ontosys
+/// builds with this builder.
+fn language_of(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "rs" => "Rust",
+        "py" => "Python",
+        "ts" | "tsx" => "TypeScript",
+        "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+        "go" => "Go",
+        _ => "",
+    }
+}
+
+/// Whether a flag of `has` (the language that has it) is stated, `false`
+/// included, for a node read as `language`. A node of no known language
+/// states only what is set.
+fn states_flag(language: Option<&str>, has: &str, set: bool) -> bool {
+    match language {
+        Some(l) if !l.is_empty() => l == has,
+        _ => set,
+    }
+}
+
 fn convert_visibility(vis: &crate::parser::Visibility) -> crate::ontology::Visibility {
     match vis {
         crate::parser::Visibility::Private => crate::ontology::Visibility::Private,
@@ -1261,6 +1262,60 @@ fn visibility_to_string(vis: &crate::parser::Visibility) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A flag is stated once, with its value, in the languages that have it:
+    /// Rust's async, const and unsafe; async in Python, JavaScript and
+    /// TypeScript; none in Go. A trait is unsafe only in Rust.
+    #[test]
+    fn a_function_carries_only_its_languages_flags() {
+        let f = |name: &str, file: &str, (is_async, is_const, is_unsafe): (bool, bool, bool)| {
+            AstNode::Function(FunctionNode {
+                name: name.into(), visibility: crate::parser::Visibility::Public, generics: vec![], parameters: vec![],
+                return_type: None, is_async, is_const, is_unsafe, is_extern: false, abi: None, body_calls: vec![],
+                doc_comment: None, attributes: vec![], location: Some(SourceLocation::new(file, 1, 0, 1, 10)),
+            })
+        };
+        let t = |name: &str, file: &str, is_unsafe: bool| {
+            AstNode::Trait(TraitNode {
+                declared_type: None, name: name.into(), visibility: crate::parser::Visibility::Public, generics: vec![],
+                supertraits: vec![], items: vec![], is_unsafe, is_auto: false, doc_comment: None, attributes: vec![],
+                location: Some(SourceLocation::new(file, 3, 0, 3, 10)),
+            })
+        };
+        let nodes = vec![
+            f("go", "a.rs", (true, false, false)),
+            f("raw", "a.rs", (false, false, true)),
+            f("plain", "a.rs", (false, false, false)),
+            f("fetch", "b.py", (true, false, false)),
+            f("sync", "b.py", (false, false, false)),
+            f("run", "c.go", (false, false, false)),
+            f("load", "d.ts", (false, false, false)),
+            t("Raw", "a.rs", true),
+            t("Plain", "a.rs", false),
+            t("Reader", "c.go", false),
+        ];
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let flags = |s: &str| -> Vec<String> {
+            let mut v: Vec<String> = triples
+                .iter()
+                .filter(|t| t.subject.to_string().ends_with(&format!("{s}>")))
+                .filter(|t| ["isAsync", "isConst", "isUnsafe"].iter().any(|f| t.predicate.as_str().ends_with(f)))
+                .map(|t| format!("{} {}", t.predicate.as_str().rsplit('/').next().unwrap(), t.object.to_string().split('"').nth(1).unwrap()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(flags("a.rs/fn/go"), ["isAsync true", "isConst false", "isUnsafe false"]);
+        assert_eq!(flags("a.rs/fn/raw"), ["isAsync false", "isConst false", "isUnsafe true"]);
+        assert_eq!(flags("a.rs/fn/plain"), ["isAsync false", "isConst false", "isUnsafe false"]);
+        assert_eq!(flags("b.py/fn/fetch"), ["isAsync true"]);
+        assert_eq!(flags("b.py/fn/sync"), ["isAsync false"]);
+        assert_eq!(flags("c.go/fn/run"), Vec::<String>::new());
+        assert_eq!(flags("d.ts/fn/load"), ["isAsync false"]);
+        assert_eq!(flags("a.rs/trait/Raw"), ["isUnsafe true"]);
+        assert_eq!(flags("a.rs/trait/Plain"), ["isUnsafe false"]);
+        assert_eq!(flags("c.go/trait/Reader"), Vec::<String>::new());
+    }
 
     /// Every named node can be placed: file, lines (finding: constants, statics,
     /// type aliases and imports used to carry no location at all).

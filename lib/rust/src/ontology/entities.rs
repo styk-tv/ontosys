@@ -395,8 +395,10 @@ impl Trait {
         self
     }
 
+    /// An unset flag is not stated: whether the language has it is the
+    /// caller's to say (the graph builder states `false` where it does).
     pub fn to_triples(&self) -> Vec<Triple> {
-        vec![
+        let mut out = vec![
             self.type_triple(),
             Triple::new(self.iri.clone(), rdfs::label(), Literal::string(&self.name)),
             Triple::new(
@@ -404,12 +406,11 @@ impl Trait {
                 CODE.iri("visibility"),
                 Literal::string(self.visibility.as_str()),
             ),
-            Triple::new(
-                self.iri.clone(),
-                CODE.iri("isUnsafe"),
-                Literal::boolean(self.is_unsafe),
-            ),
-        ]
+        ];
+        if self.is_unsafe {
+            out.push(Triple::new(self.iri.clone(), CODE.iri("isUnsafe"), Literal::boolean(true)));
+        }
+        out
     }
 }
 
@@ -541,8 +542,10 @@ impl Function {
         self
     }
 
+    /// An unset flag is not stated: whether the language has it is the
+    /// caller's to say (the graph builder states `false` where it does).
     pub fn to_triples(&self) -> Vec<Triple> {
-        vec![
+        let mut out = vec![
             self.type_triple(),
             Triple::new(self.iri.clone(), rdfs::label(), Literal::string(&self.name)),
             Triple::new(
@@ -550,22 +553,13 @@ impl Function {
                 CODE.iri("visibility"),
                 Literal::string(self.visibility.as_str()),
             ),
-            Triple::new(
-                self.iri.clone(),
-                CODE.iri("isAsync"),
-                Literal::boolean(self.is_async),
-            ),
-            Triple::new(
-                self.iri.clone(),
-                CODE.iri("isConst"),
-                Literal::boolean(self.is_const),
-            ),
-            Triple::new(
-                self.iri.clone(),
-                CODE.iri("isUnsafe"),
-                Literal::boolean(self.is_unsafe),
-            ),
-        ]
+        ];
+        for (set, flag) in [(self.is_async, "isAsync"), (self.is_const, "isConst"), (self.is_unsafe, "isUnsafe")] {
+            if set {
+                out.push(Triple::new(self.iri.clone(), CODE.iri(flag), Literal::boolean(true)));
+            }
+        }
+        out
     }
 }
 
