@@ -21,11 +21,24 @@ pub struct MarkdownFile {
 
 /// Parse a Markdown file, extracting headings and preserving full content.
 ///
-/// Detects ATX-style headings (`# `, `## `, etc.) at the start of lines.
+/// Detects ATX-style headings (`# `, `## `, etc.) at the start of lines. No
+/// line of a fenced code block, its fence lines included, is a heading.
 pub fn parse_markdown(source: &str) -> MarkdownFile {
     let mut headings = Vec::new();
+    // The open fence's character and length
+    let mut fence: Option<(u8, usize)> = None;
 
     for (line_num, line) in source.lines().enumerate() {
+        if let Some((ch, len)) = fence {
+            if closes_fence(line, ch, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opening_fence(line) {
+            fence = Some(open);
+            continue;
+        }
         let trimmed = line.trim();
 
         // ATX-style headings: count leading '#' characters
@@ -51,6 +64,31 @@ pub fn parse_markdown(source: &str) -> MarkdownFile {
         headings,
         content: source.to_string(),
     }
+}
+
+/// A line's fence run, after an indent of 0 to 3 spaces: its character and
+/// length, and the rest of the line.
+fn fence_run(line: &str) -> Option<(u8, usize, &str)> {
+    let rest = line.trim_start_matches(' ');
+    if line.len() - rest.len() > 3 {
+        return None;
+    }
+    let ch = *rest.as_bytes().first().filter(|c| matches!(c, b'`' | b'~'))?;
+    let len = rest.bytes().take_while(|&c| c == ch).count();
+    Some((ch, len, &rest[len..]))
+}
+
+/// CommonMark's opening code fence: 3 or more backticks or tildes; a backtick
+/// fence's info string holds no backtick.
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
+    let (ch, len, info) = fence_run(line)?;
+    (len >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, len))
+}
+
+/// A closing fence for one of `ch` and `len`: the same character, at least as
+/// many, nothing but whitespace after.
+fn closes_fence(line: &str, ch: u8, len: usize) -> bool {
+    fence_run(line).is_some_and(|(c, n, rest)| c == ch && n >= len && rest.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -96,6 +134,30 @@ mod tests {
         let source = "Just text\nMore text\n";
         let result = parse_markdown(source);
         assert!(result.headings.is_empty());
+    }
+
+    fn heading_texts(source: &str) -> Vec<String> {
+        parse_markdown(source).headings.into_iter().map(|h| h.text).collect()
+    }
+
+    #[test]
+    fn a_hash_inside_a_fence_is_not_a_heading() {
+        assert_eq!(heading_texts("## Real\n\n```bash\n# not a heading\n```\n"), vec!["Real"]);
+    }
+
+    #[test]
+    fn tilde_fences_and_longer_closers() {
+        assert_eq!(heading_texts("~~~~\n# no\n~~~\n# still no\n~~~~\n# Yes\n"), vec!["Yes"]);
+    }
+
+    #[test]
+    fn an_unclosed_fence_runs_to_the_end() {
+        assert_eq!(heading_texts("# A\n```\n# no\n"), vec!["A"]);
+    }
+
+    #[test]
+    fn a_fence_indented_four_spaces_is_not_a_fence() {
+        assert_eq!(heading_texts("    ```\n# Yes\n"), vec!["Yes"]);
     }
 
     #[test]
