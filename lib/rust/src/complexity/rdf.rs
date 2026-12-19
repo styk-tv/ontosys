@@ -198,6 +198,7 @@ pub fn tier_c_triples(
         }
         for (k, b) in e.blockers.iter().enumerate() {
             let bi = Iri::new(format!("{}/blocker/{}", fi.as_str(), k + 1));
+            put(out, &ei, "hasBlocker", bi.clone().into());
             put(
                 out,
                 &bi,
@@ -520,6 +521,8 @@ mod tests {
             has(&p, "reason", &format!("<{OC}BlockedCallee>"))
                 && has(&p, "blockedCallee", &format!("<{}>", iri("u")))
         );
+        let p_est = format!("{}/estimate", iri("p"));
+        assert!(has(&p_est, "hasBlocker", &format!("<{p}>")), "{nt}");
         let f1 = format!("{}/finding/1", iri("count_a"));
         assert!(
             has(

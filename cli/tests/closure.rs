@@ -137,10 +137,28 @@ fn every_declaration_links_to_its_file() {
         }
     }
 
-    // What is still cut off is what the later changes close: blockers, and
-    // the vocabulary declarations C's graph carries.
-    let later = ["Blocker", "http://www.w3.org/2002/07/owl#"];
+    // What is still cut off is what the later changes close: the vocabulary
+    // declarations C's graph carries.
+    let later = ["http://www.w3.org/2002/07/owl#"];
     let c = closure(&data);
     let rest: Vec<&String> = c.islands.keys().filter(|k| !later.iter().any(|l| k.contains(l))).collect();
     assert!(rest.is_empty(), "cut off: {rest:?}\n{:?}", c.islands);
+}
+
+#[test]
+fn blockers_hang_on_their_estimate() {
+    let data = build("blockers", &[(
+        "src/run.c",
+        "int apply(int (*fn)(int), int x) { return fn(x); }\nint spin(int x) { again: if (x) { x--; goto again; } return x; }\n",
+    )]);
+    let nt = read(&data, "complexity.nt");
+    let blockers = typed(&nt, "https://ontosys.io/ns/code#Blocker");
+    assert!(blockers.len() >= 2, "{nt}");
+    let has_blocker = pairs(&nt, "<https://ontosys.io/ns/code#hasBlocker>");
+    for b in &blockers {
+        let estimate = format!("{}/estimate>", b.split("/blocker/").next().unwrap());
+        assert!(has_blocker.iter().any(|&(e, o)| e == estimate && o == b), "missing: {estimate} hasBlocker {b}");
+    }
+    let c = closure(&data);
+    assert!(!c.islands.keys().any(|k| k.ends_with("#Blocker")), "{:?}", c.islands);
 }

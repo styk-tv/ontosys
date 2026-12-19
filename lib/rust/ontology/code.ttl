@@ -305,6 +305,7 @@ code:exactForm a owl:DatatypeProperty ; rdfs:label "exact form" ; rdfs:comment "
 code:sizeExpression a owl:DatatypeProperty ; rdfs:label "size expression" ; rdfs:comment "A bounding expression as written (separate inputs keep separate variables)." ; rdfs:range xsd:string .
 code:basis a owl:DatatypeProperty ; rdfs:label "basis" ; rdfs:comment "exact-shape (both bounds stated), partial (lower bound only) or unknown (parse errors)." ; rdfs:range xsd:string .
 code:blockedBy a owl:ObjectProperty ; rdfs:label "blocked by" ; rdfs:comment "A reason the upper bound is missing." .
+code:hasBlocker a owl:ObjectProperty ; rdfs:label "has blocker" ; rdfs:comment "One construct, as its own node, that keeps the upper bound unknown." ; rdfs:range code:Blocker .
 code:assumes a owl:ObjectProperty ; rdfs:label "assumes" ; rdfs:comment "An assumption kind the bound rests on, including those of callees." .
 code:assumptionText a owl:DatatypeProperty ; rdfs:label "assumption text" ; rdfs:range xsd:string .
 code:catalogVersion a owl:DatatypeProperty ; rdfs:label "catalog version" ; rdfs:range xsd:string .
@@ -349,6 +350,7 @@ code:GrowthEstimateShape a sh:NodeShape ;
                 [ sh:path code:exactForm ; sh:maxCount 1 ; sh:datatype xsd:string ] ,
                 [ sh:path code:sizeExpression ; sh:datatype xsd:string ; sh:maxLength 200 ] ,
                 [ sh:path code:assumptionText ; sh:datatype xsd:string ; sh:maxLength 200 ] ,
+                [ sh:path code:hasBlocker ; sh:class code:Blocker ] ,
                 [ sh:path code:catalogVersion ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ] ;
     sh:or ( [ sh:property [ sh:path code:basis ; sh:in ( "partial" "unknown" ) ] ]
             [ sh:property [ sh:path code:upperClass ; sh:minCount 1 ] ] ) .
