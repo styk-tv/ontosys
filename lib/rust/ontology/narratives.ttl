@@ -1,0 +1,208 @@
+# ontosys narratives vocabulary: the terms of narratives.jsonl, the texts of a
+# repository (comments and docs) and the links that place them.
+#
+# Declares terms of https://ontosys.io/ns/code# only, beside code.ttl's; it
+# reuses code:Comment, code:text and code:inFile from there, and ex:hasFile,
+# ex:filePath, ex:startLine and ex:endLine from structure.ttl, without
+# declaring them again. Properties carry no rdfs:domain, so using one never
+# types its subject as anything.
+
+@prefix code: <https://ontosys.io/ns/code#> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+# ---- Nodes ------------------------------------------------------------------
+
+code:Person a owl:Class ;
+    rdfs:label "person" ;
+    rdfs:comment "One person a text names, known only by an id: the first 16 hex digits of the sha256 of the repository's salt, the name and the address. The node has links and nothing else: no label, name or address. In stored text the person is written [person:<id>]. Nothing maps an id back to a person." .
+
+code:TextFile a owl:Class ;
+    rdfs:label "text file" ;
+    rdfs:comment "A file narratives were read from that the code graph holds no File node for. The project names it with ex:hasFile, as it names every file the build read." .
+
+code:NarrativesRead a owl:Class ;
+    rdfs:label "narratives read" ;
+    rdfs:comment "What one build read as narratives and what it proved about them: the totals found, kept and checked, whether the clone was shallow, and the submodules it did not read. Every total is stated on every build, zeros included." .
+
+code:UnreadSubmodule a owl:Class ;
+    rdfs:label "unread submodule" ;
+    rdfs:comment "A submodule whose files were not read for narratives: its path (ex:filePath) and the commit its gitlink records." .
+
+# ---- Closed sets ------------------------------------------------------------
+
+code:CommentPosition a owl:Class ;
+    rdfs:label "comment position" ;
+    rdfs:comment "Where a comment run sits relative to the code around it (closed set). The first that holds, in this order: Trailing, Doc, InsideBody, AboveDeclaration, FileHeader, Elsewhere." .
+
+code:Trailing a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "trailing" ;
+    rdfs:comment "Code ends on the run's first line, before the run." .
+code:Doc a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "doc" ;
+    rdfs:comment "A doc comment by its language's syntax or convention: Rust ///, /** */, //! and /*! */; JavaScript and TypeScript /** */; a Python docstring; in Go and C, a run outside a function body that ends on the line before a declaration (in C, or one blank line above it)." .
+code:InsideBody a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "inside body" ;
+    rdfs:comment "A function, method, closure or lambda that starts on an earlier line encloses the run." .
+code:AboveDeclaration a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "above declaration" ;
+    rdfs:comment "A plain comment run that ends on the line before a declaration; only attribute or decorator lines may sit between them." .
+code:FileHeader a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "file header" ;
+    rdfs:comment "The run is the first thing in its file." .
+code:Elsewhere a owl:NamedIndividual, code:CommentPosition ;
+    rdfs:label "elsewhere" ;
+    rdfs:comment "None of the other positions holds." .
+
+code:NarrativeKind a owl:Class ;
+    rdfs:label "narrative kind" ;
+    rdfs:comment "What a text says it is, from fixed markers only (closed set). A text may have several kinds, or none." .
+
+code:Caution a owl:NamedIndividual, code:NarrativeKind ;
+    rdfs:label "caution" ;
+    rdfs:comment "A warning to the reader: SAFETY:, WARNING:, Do not, or a whole line # Safety or # Panics." .
+code:Task a owl:NamedIndividual, code:NarrativeKind ;
+    rdfs:label "task" ;
+    rdfs:comment "Work left to do: TODO, FIXME, HACK or XXX." .
+code:Deprecated a owl:NamedIndividual, code:NarrativeKind ;
+    rdfs:label "deprecated" ;
+    rdfs:comment "The code is deprecated: @deprecated, a line starting Deprecated:, or DEPRECATED." .
+code:Licence a owl:NamedIndividual, code:NarrativeKind ;
+    rdfs:label "licence" ;
+    rdfs:comment "A legal notice: SPDX-License-Identifier or Copyright. It is kept as written." .
+code:Generated a owl:NamedIndividual, code:NarrativeKind ;
+    rdfs:label "generated" ;
+    rdfs:comment "The file says it is generated: a line Code generated … DO NOT EDIT." .
+
+code:UnlinkedReason a owl:Class ;
+    rdfs:label "unlinked reason" ;
+    rdfs:comment "Why a narrative has no primary link where its position calls for one (closed set)." .
+
+code:InSyntaxError a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "in syntax error" ;
+    rdfs:comment "The run, or the head of the declaration it points at, lies inside a part of the file that does not parse." .
+code:FileChangedSinceCommit a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "file changed since commit" ;
+    rdfs:comment "The working file's bytes differ from the committed ones narratives were read from, so the graph's lines may not be the text's." .
+code:NotInGraph a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "not in graph" ;
+    rdfs:comment "The file, or the declaration the rule points at, is not one the code graph holds; for example a doc comment on a local variable." .
+
+# ---- Links ------------------------------------------------------------------
+
+code:documents a owl:ObjectProperty ;
+    rdfs:label "documents" ;
+    rdfs:comment "From a doc comment to the declaration it documents, by its language's rule. The declaration's own documentation holds the comment's text." .
+
+code:precedes a owl:ObjectProperty ;
+    rdfs:label "precedes" ;
+    rdfs:comment "From a plain comment run to the declaration that starts right after it. It states position only, never that the comment documents the declaration." .
+
+code:commentsInside a owl:ObjectProperty ;
+    rdfs:label "comments inside" ;
+    rdfs:comment "From a narrative to the innermost declaration whose lines enclose it, other than the one it documents." .
+
+code:position a owl:ObjectProperty ;
+    rdfs:label "position" ;
+    rdfs:comment "Where the comment run sits; one of the code:CommentPosition set." ;
+    rdfs:range code:CommentPosition .
+
+code:kind a owl:ObjectProperty ;
+    rdfs:label "kind" ;
+    rdfs:comment "What the text says it is; one per kind found." ;
+    rdfs:range code:NarrativeKind .
+
+code:unlinkedBecause a owl:ObjectProperty ;
+    rdfs:label "unlinked because" ;
+    rdfs:comment "Why the narrative has no primary link; stated only in place of a missing one." ;
+    rdfs:range code:UnlinkedReason .
+
+code:mentionsPerson a owl:ObjectProperty ;
+    rdfs:label "mentions person" ;
+    rdfs:comment "From a narrative to a person its text names; the text holds [person:<id>] where the name was." ;
+    rdfs:range code:Person .
+
+code:sameRunAs a owl:ObjectProperty ;
+    rdfs:label "same run as" ;
+    rdfs:comment "From a Go narrative to the comment group the code graph holds for the same lines. The two texts differ: the group's follows Go's doc rule, the narrative keeps the whole run." ;
+    rdfs:range code:Comment .
+
+code:ofBuild a owl:ObjectProperty ;
+    rdfs:label "of build" ;
+    rdfs:comment "From the narratives read to the build it belongs to." ;
+    rdfs:range code:Build .
+
+code:submoduleNotRead a owl:ObjectProperty ;
+    rdfs:label "submodule not read" ;
+    rdfs:comment "From the narratives read to a submodule whose files it did not read." ;
+    rdfs:range code:UnreadSubmodule .
+
+# ---- Spans ------------------------------------------------------------------
+
+code:blob a owl:DatatypeProperty ;
+    rdfs:label "blob" ;
+    rdfs:comment "The git blob id of the committed file the text was read from." ;
+    rdfs:range xsd:string .
+
+code:startByte a owl:DatatypeProperty ;
+    rdfs:label "start byte" ;
+    rdfs:comment "The byte offset in the blob where the text's first comment token starts." ;
+    rdfs:range xsd:integer .
+
+code:endByte a owl:DatatypeProperty ;
+    rdfs:label "end byte" ;
+    rdfs:comment "The byte offset in the blob just after the text's last comment token." ;
+    rdfs:range xsd:integer .
+
+# ---- The narratives read ----------------------------------------------------
+
+code:gitlink a owl:DatatypeProperty ;
+    rdfs:label "gitlink" ;
+    rdfs:comment "The commit a submodule's gitlink records in the superproject's tree." ;
+    rdfs:range xsd:string .
+
+code:shallow a owl:DatatypeProperty ;
+    rdfs:label "shallow" ;
+    rdfs:comment "Whether the repository was a shallow clone; its person ids then differ from a full clone's, because the salt comes from its boundary commits." ;
+    rdfs:range xsd:boolean .
+
+code:commentsFound a owl:DatatypeProperty ;
+    rdfs:label "comments found" ;
+    rdfs:comment "Comment runs a separate count found in the files read." ;
+    rdfs:range xsd:integer .
+
+code:commentsKept a owl:DatatypeProperty ;
+    rdfs:label "comments kept" ;
+    rdfs:comment "Comment runs written as narratives." ;
+    rdfs:range xsd:integer .
+
+code:textsDiffering a owl:DatatypeProperty ;
+    rdfs:label "texts differing" ;
+    rdfs:comment "Stored texts that differ from the text git holds at their span." ;
+    rdfs:range xsd:integer .
+
+code:linksFailed a owl:DatatypeProperty ;
+    rdfs:label "links failed" ;
+    rdfs:comment "Links that did not re-derive from their rule, or that disagree with the graph's documentation; they are not written." ;
+    rdfs:range xsd:integer .
+
+code:unlinkedCount a owl:DatatypeProperty ;
+    rdfs:label "unlinked count" ;
+    rdfs:comment "Narratives with a reason in place of their primary link." ;
+    rdfs:range xsd:integer .
+
+code:islands a owl:DatatypeProperty ;
+    rdfs:label "islands" ;
+    rdfs:comment "Nodes not connected to the project, over the graph, the complexity and build records and the narratives together." ;
+    rdfs:range xsd:integer .
+
+code:blobsMissing a owl:DatatypeProperty ;
+    rdfs:label "blobs missing" ;
+    rdfs:comment "Blobs the local repository does not hold (a partial clone). They are counted, never fetched." ;
+    rdfs:range xsd:integer .
+
+code:lossyFiles a owl:DatatypeProperty ;
+    rdfs:label "lossy files" ;
+    rdfs:comment "Files whose bytes are not all UTF-8; their texts were read with each invalid sequence replaced by U+FFFD." ;
+    rdfs:range xsd:integer .

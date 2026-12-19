@@ -49,6 +49,7 @@ pub mod complexity;
 pub mod graph;
 pub mod journal;
 pub mod lang_c;
+pub mod narratives;
 pub mod ontology;
 pub mod parser;
 pub mod pipeline;
