@@ -27,11 +27,14 @@ pub(crate) fn load_document(iri: &str) -> Result<LoadedDocument, Box<dyn std::er
 }
 
 /// The triples of narratives lines (one JSON-LD object per line), as
-/// N-Triples in line order. A line that does not parse, or that names a
-/// context other than [`CONTEXT_IRI`], is an error.
+/// N-Triples in line order. Blank lines are skipped. A line that does not
+/// parse, or whose `@context` is anything but the string [`CONTEXT_IRI`]
+/// given once (another IRI, an inline object, an array, none at all), is an
+/// error that names the line.
 pub fn to_ntriples(jsonl: &str) -> anyhow::Result<String> {
     let mut out = RdfSerializer::from_format(RdfFormat::NTriples).for_writer(Vec::new());
     for (n, line) in jsonl.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        shipped_context(line).map_err(|e| anyhow::anyhow!("narratives line {}: {e}", n + 1))?;
         let parser = RdfParser::from_format(RdfFormat::JsonLd { profile: JsonLdProfile::Streaming.into() })
             .for_slice(line)
             .with_document_loader(load_document);
@@ -41,6 +44,45 @@ pub fn to_ntriples(jsonl: &str) -> anyhow::Result<String> {
         }
     }
     Ok(String::from_utf8(out.finish()?)?)
+}
+
+/// Whether a line is a JSON object whose `@context` is the string
+/// [`CONTEXT_IRI`], given once; if not, what is wrong.
+fn shipped_context(line: &str) -> Result<(), String> {
+    match serde_json::from_str::<LineContext>(line) {
+        Ok(LineContext(Some(c))) if c == CONTEXT_IRI => Ok(()),
+        Ok(LineContext(Some(c))) => Err(format!("the @context is {c}, not \"{CONTEXT_IRI}\"")),
+        Ok(LineContext(None)) => Err(format!("no @context; every line names \"{CONTEXT_IRI}\"")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A line's `@context`, read without building the rest of the line. Only a
+/// JSON object deserializes into it.
+struct LineContext(Option<serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for LineContext {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = LineContext;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LineContext, A::Error> {
+                let mut context = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "@context" {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else if context.replace(map.next_value()?).is_some() {
+                        return Err(serde::de::Error::duplicate_field("@context"));
+                    }
+                }
+                Ok(LineContext(context))
+            }
+        }
+        d.deserialize_map(Object)
+    }
 }
 
 #[cfg(test)]
@@ -111,6 +153,106 @@ mod tests {
     fn any_other_context_is_refused() {
         let line = r#"{"@context":"https://example.com/ctx.jsonld","type":"Comment","id":"https://x/y"}"#;
         let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.contains("https://example.com/ctx.jsonld"), "{err}");
+    }
+
+    const LINE: &str = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x"}"#;
+
+    /// One line that uses every term of the context, and the exact triples it
+    /// gives: a change to any one mapping (a link that becomes a literal, a
+    /// term that moves to another IRI, a reverse that is no longer reversed)
+    /// changes the set.
+    #[test]
+    fn every_context_entry_maps_as_it_says() {
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub"}"#;
+        let used: serde_json::Value = serde_json::from_str(line).unwrap();
+        let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
+        for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
+            assert!(used.get(term).is_some(), "the line does not use {term}");
+        }
+        let s = "<https://ontosys.io/id/p/narrative/a.rs/1>";
+        let (c, x, i) = ("https://ontosys.io/ns/code#", "http://example.org/code/", "https://ontosys.io/id/p/");
+        let xsd = "http://www.w3.org/2001/XMLSchema#";
+        let want: BTreeSet<String> = [
+            format!("{s} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{c}Comment> ."),
+            format!("{s} <{c}text> \"x\" ."),
+            format!("{s} <{x}filePath> \"a.rs\" ."),
+            format!("{s} <{x}startLine> \"3\"^^<{xsd}integer> ."),
+            format!("{s} <{x}endLine> \"4\"^^<{xsd}integer> ."),
+            format!("{s} <{c}shallow> \"true\"^^<{xsd}boolean> ."),
+            format!("<{i}project> <{x}hasFile> {s} ."),
+            format!("{s} <{c}inFile> <{i}file/a.rs> ."),
+            format!("{s} <{c}documents> <{i}e/1> ."),
+            format!("{s} <{c}precedes> <{i}e/2> ."),
+            format!("{s} <{c}commentsInside> <{i}e/3> ."),
+            format!("{s} <{c}position> <{c}Doc> ."),
+            format!("{s} <{c}kind> <{c}Task> ."),
+            format!("{s} <{c}kind> <{c}Caution> ."),
+            format!("{s} <{c}unlinkedBecause> <{c}NotInGraph> ."),
+            format!("{s} <{c}mentionsPerson> <{i}person/abc> ."),
+            format!("{s} <{c}sameRunAs> <{i}narrative/a.rs/2> ."),
+            format!("{s} <{c}ofBuild> <{i}build/1> ."),
+            format!("{s} <{c}submoduleNotRead> <{i}file/sub> ."),
+        ]
+        .into_iter()
+        .collect();
+        let got: BTreeSet<String> = to_ntriples(line).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn a_blank_line_between_lines_is_skipped() {
+        let other = LINE.replace("a.rs/1", "a.rs/2");
+        let both = to_ntriples(&format!("{LINE}\n  \n{other}\n")).unwrap();
+        assert_eq!(both, to_ntriples(LINE).unwrap() + &to_ntriples(&other).unwrap());
+    }
+
+    /// The streaming profile wants `type` right after `@context`, so this
+    /// third line (blank lines count) fails in the JSON-LD parser itself.
+    #[test]
+    fn an_error_names_its_line_blank_lines_counted() {
+        let bad = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","id":"https://x/y","type":"Comment"}"#;
+        let err = to_ntriples(&format!("{LINE}\n\n{bad}\n")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 3: "), "{err}");
+    }
+
+    #[test]
+    fn an_inline_context_is_refused() {
+        let line = r#"{"@context":{"@vocab":"http://other.example/"},"type":"Comment","id":"https://x/y"}"#;
+        let err = to_ntriples(&format!("{LINE}\n{line}")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 2: the @context is {"), "{err}");
+    }
+
+    #[test]
+    fn an_array_context_is_refused() {
+        let line = r#"{"@context":["https://ontosys.io/ns/narratives.jsonld",{"text":"http://other.example/t"}],"type":"Comment","id":"https://x/y","text":"x"}"#;
+        let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: the @context is ["), "{err}");
+    }
+
+    #[test]
+    fn a_line_with_no_context_is_refused() {
+        let err = to_ntriples(r#"{"type":"Comment","id":"https://x/y","text":"x"}"#).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: no @context"), "{err}");
+    }
+
+    #[test]
+    fn a_context_given_twice_is_refused() {
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","@context":{"text":"http://other.example/t"},"type":"Comment","id":"https://x/y"}"#;
+        let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: ") && err.contains("duplicate field `@context`"), "{err}");
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_is_refused() {
+        let err = to_ntriples(&format!("[{LINE}]")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: invalid type: sequence"), "{err}");
+    }
+
+    #[test]
+    fn the_loader_serves_only_the_shipped_context() {
+        assert_eq!(load_document(CONTEXT_IRI).unwrap().content, CONTEXT.as_bytes());
+        let err = load_document("https://example.com/ctx.jsonld").err().unwrap().to_string();
         assert!(err.contains("https://example.com/ctx.jsonld"), "{err}");
     }
 }

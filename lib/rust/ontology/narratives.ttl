@@ -47,7 +47,7 @@ code:InsideBody a owl:NamedIndividual, code:CommentPosition ;
     rdfs:comment "A function, method, closure or lambda that starts on an earlier line encloses the run." .
 code:AboveDeclaration a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "above declaration" ;
-    rdfs:comment "A plain comment run that ends on the line before a declaration; only attribute or decorator lines may sit between them." .
+    rdfs:comment "A plain comment run that ends on the line before a declaration. Only attribute, decorator or comment lines may sit between them; in C, also one blank line." .
 code:FileHeader a owl:NamedIndividual, code:CommentPosition ;
     rdfs:label "file header" ;
     rdfs:comment "The run is the first thing in its file." .
