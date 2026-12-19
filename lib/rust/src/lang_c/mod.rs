@@ -277,26 +277,9 @@ fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mu
                     file.includes.insert(t.to_string());
                 }
             }
-            "preproc_def" => {
+            "preproc_def" | "preproc_function_def" => {
                 if let Some(n) = ch.child_by_field_name("name") {
-                    file.macros.push(CMacro {
-                        name: text(n, b).to_string(),
-                        params: None,
-                        value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                        line: ch.start_position().row + 1,
-                        end_line: last_line(ch),
-                    });
-                }
-            }
-            "preproc_function_def" => {
-                if let Some(n) = ch.child_by_field_name("name") {
-                    file.macros.push(CMacro {
-                        name: text(n, b).to_string(),
-                        params: ch.child_by_field_name("parameters").map(|p| norm_ws(text(p, b))),
-                        value: ch.child_by_field_name("value").map(|v| norm_ws(text(v, b))).unwrap_or_default(),
-                        line: ch.start_position().row + 1,
-                        end_line: last_line(ch),
-                    });
+                    file.macros.push(define(ch, n, b, raw));
                 }
             }
             "expression_statement" => top_level_call(ch, b, file),
@@ -305,6 +288,83 @@ fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mu
             _ => {}
         }
     }
+}
+
+/// A `#define`, read to its last line as the C preprocessor reads it.
+/// tree-sitter-c ends one at a block comment that more of the definition
+/// follows (a backslash continuation, or code on the same line); the end is
+/// then the preprocessor's, and the value runs on to it, the comment kept.
+/// A define the parse already ends right keeps its value as parsed.
+fn define(ch: Node, name: Node, b: &[u8], raw: &[u8]) -> CMacro {
+    let params = ch.child_by_field_name("parameters");
+    let value = ch.child_by_field_name("value");
+    let mut text_value = value.map(|v| norm_ws(text(v, b))).unwrap_or_default();
+    let first = ch.start_byte();
+    let end = directive_end(raw, first);
+    let line = ch.start_position().row + 1;
+    let end_line = last_line(ch).max(line + raw[first..end].iter().filter(|&&c| c == b'\n').count());
+    let tail = value.or(params).unwrap_or(name).end_byte();
+    if b.get(tail..end).is_some_and(|rest| !only_comments_and_space(rest)) {
+        let from = value.map_or(tail, |v| v.start_byte());
+        text_value = norm_ws(&String::from_utf8_lossy(&b[from..end]));
+    }
+    CMacro { name: text(name, b).to_string(), params: params.map(|p| norm_ws(text(p, b))), value: text_value, line, end_line }
+}
+
+/// The end (the byte before its last newline) of the directive whose line
+/// starts at `start`, as the C preprocessor reads it: a backslash-newline
+/// continues it, and so does a block comment still open at a line's end.
+/// Quotes are skipped, so a `/*` inside a string opens nothing.
+fn directive_end(raw: &[u8], start: usize) -> usize {
+    let mut at = start;
+    let mut in_block = false;
+    loop {
+        let line_end = raw[at..].iter().position(|&c| c == b'\n').map_or(raw.len(), |p| at + p);
+        let line = &raw[at..line_end];
+        let mut j = 0;
+        while j < line.len() {
+            if in_block {
+                match line[j..].windows(2).position(|w| w == b"*/") {
+                    Some(k) => (in_block, j) = (false, j + k + 2),
+                    None => j = line.len(),
+                }
+            } else if line[j..].starts_with(b"//") {
+                break;
+            } else if line[j..].starts_with(b"/*") {
+                (in_block, j) = (true, j + 2);
+            } else if matches!(line[j], b'"' | b'\'') {
+                let quote = line[j];
+                j += 1;
+                while j < line.len() && line[j] != quote {
+                    j += if line[j] == b'\\' { 2 } else { 1 };
+                }
+                j += 1;
+            } else {
+                j += 1;
+            }
+        }
+        if line_end == raw.len() || !(in_block || line.trim_ascii_end().ends_with(b"\\")) {
+            return line_end;
+        }
+        at = line_end + 1;
+    }
+}
+
+/// Whether these bytes hold nothing but whitespace, backslashes and comments.
+fn only_comments_and_space(s: &[u8]) -> bool {
+    let mut j = 0;
+    while j < s.len() {
+        if s[j].is_ascii_whitespace() || s[j] == b'\\' {
+            j += 1;
+        } else if s[j..].starts_with(b"/*") {
+            j = s[j + 2..].windows(2).position(|w| w == b"*/").map_or(s.len(), |k| j + 2 + k + 2);
+        } else if s[j..].starts_with(b"//") {
+            j = s[j..].iter().position(|&c| c == b'\n').map_or(s.len(), |k| j + k);
+        } else {
+            return false;
+        }
+    }
+    true
 }
 
 fn top_level_call(node: Node, b: &[u8], file: &mut CFile) {
@@ -1471,5 +1531,84 @@ add_checked(int a, int b)
     fn a_comment_of_rules_only_is_no_comment() {
         assert_eq!(clean_comment("/* ======== */"), None);
         assert_eq!(parse("int x;\n/* ---- */\nint f(void) { return 0; }\n").functions[0].comment, None);
+    }
+
+    /// tree-sitter-c ends a `#define` at a block comment that more of the
+    /// definition follows; the preprocessor reads on to the last continuation
+    /// line, and so does the macro's end and its value.
+    #[test]
+    fn a_macro_ends_at_its_last_continuation_line_past_a_comment() {
+        let f = parse("#define set(ci,st)  \\\n  check(((st) & 7) == (st),   /* must fit */  \\\n            ((ci)->s = (st)))\n\nint after;\n");
+        let m = f.macros.iter().find(|m| m.name == "set").unwrap();
+        assert_eq!((m.line, m.end_line), (1, 3));
+        assert_eq!(m.value, "check(((st) & 7) == (st), /* must fit */ \\ ((ci)->s = (st)))");
+        let f = parse("#define X 1 /* c */ \\\n  + 2\nint y;\n");
+        assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (2, "1 /* c */ \\ + 2"));
+    }
+
+    /// Code after a comment on a define's last line is part of the value
+    /// even when the line count was right.
+    #[test]
+    fn a_macro_value_goes_on_past_a_comment_on_its_line() {
+        let f = parse("#define X 1 /* c */ + 2\n#define Y 1 /* multi\n line */ + 2\nint y;\n");
+        let got: Vec<(&str, usize, &str)> = f.macros.iter().map(|m| (m.name.as_str(), m.end_line, m.value.as_str())).collect();
+        assert_eq!(got, [("X", 1, "1 /* c */ + 2"), ("Y", 3, "1 /* multi line */ + 2")]);
+    }
+
+    /// A comment that ends the line, a plain continuation and a `//` comment
+    /// continued by a backslash were already read to the right end.
+    #[test]
+    fn macros_the_parse_ends_right_are_as_they_were() {
+        let f = parse("#define X 1 /* c */\n#define M(a) \\\n  (a)\n#define Y\n#define Z 1 // c \\\n 2\nint y;\n");
+        let got: Vec<(&str, usize, usize, &str)> = f.macros.iter().map(|m| (m.name.as_str(), m.line, m.end_line, m.value.as_str())).collect();
+        assert_eq!(got, [("M", 2, 3, "(a)"), ("X", 1, 1, "1"), ("Y", 4, 4, ""), ("Z", 5, 6, "1 // c \\ 2")]);
+    }
+
+    /// Quotes are skipped, escapes in them included, so a `/*` or `//` in a
+    /// string opens nothing; a `/*` inside a `//` comment opens nothing
+    /// either. A file can end inside a directive.
+    #[test]
+    fn a_directive_ends_where_the_preprocessor_ends_it() {
+        let end_line = |src: &str| src[..directive_end(src.as_bytes(), 0)].matches('\n').count() + 1;
+        assert_eq!(end_line("#define S \"a /* b\" 1\nint y;\n"), 1);
+        assert_eq!(end_line("#define Q \"\\\" /*\" 2\nint y;\n"), 1);
+        assert_eq!(end_line("#define C '\\'' /* c */ \\\n  + 3\nint y;\n"), 2);
+        assert_eq!(end_line("#define W 1 // a /* b\nint y;\n"), 1);
+        assert_eq!(end_line("#define B 1 /* a\n b */ + 2\nint y;\n"), 2);
+        assert_eq!(end_line("#define E 1 \\\n  + 2 \\"), 2);
+        assert_eq!(end_line("#define O 1 /* open\n"), 2);
+    }
+
+    /// A file that ends inside a define's continuation, with no newline.
+    #[test]
+    fn a_define_at_the_end_of_the_file_ends_there() {
+        let f = parse("int y;\n#define E 1 /* c */ \\\n  + 2 \\");
+        assert_eq!((f.macros[0].line, f.macros[0].end_line, f.macros[0].value.as_str()), (2, 3, "1 /* c */ \\ + 2 \\"));
+    }
+
+    #[test]
+    fn only_comments_and_space_are_nothing_more() {
+        assert!(only_comments_and_space(b" /* c */ // d\n  \\ /* open"));
+        assert!(!only_comments_and_space(b" /* c */ + 2"));
+        assert!(!only_comments_and_space(b" // d\n x"));
+    }
+
+    /// Only comments after the parsed value leave it as it is, a `//` one
+    /// included.
+    #[test]
+    fn comments_after_a_value_leave_it_as_parsed() {
+        let f = parse("#define V 1 /* c */ // d\nint y;\n");
+        assert_eq!((f.macros[0].end_line, f.macros[0].value.as_str()), (1, "1"));
+    }
+
+    /// A node the parse runs past the define's own end (here it mis-reads the
+    /// define above a declaration) keeps the parse's end: the preprocessor's
+    /// end only ever moves an end later.
+    #[test]
+    fn a_macro_the_parse_runs_long_keeps_the_parse_end() {
+        let src = "#define pushvfstring(L, argp, fmt, msg)\t\\\n  { va_start(argp, fmt); \\\n  msg = luaO_pushvfstring(L, fmt, argp); \\\n  va_end(argp); \\\n  if (msg == NULL) luaD_throw(L, LUA_ERRMEM);  /* only after 'va_end' */ }\n\n\nLUAI_FUNC int luaO_utf8esc (char *buff, l_uint32 x);\n";
+        let f = parse(src);
+        let got: Vec<(&str, usize, usize)> = f.macros.iter().map(|m| (m.name.as_str(), m.line, m.end_line)).collect();
+        assert_eq!(got, [("LUAI_FUNC", 1, 8)]);
     }
 }
