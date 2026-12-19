@@ -30,7 +30,7 @@ fn read(data: &Path, file: &str) -> String {
 }
 
 fn closure(data: &Path) -> ontosys::closure::Closure {
-    ontosys::closure::check(&[&read(data, "graph.nt"), &read(data, "complexity.nt")])
+    ontosys::closure::check(&[&read(data, "graph.nt"), &read(data, "complexity.nt"), &read(data, "build.nt")])
 }
 
 /// Subjects of `rdf:type <class>`.
@@ -200,4 +200,29 @@ fn rust_trait_methods_sit_under_their_trait() {
     // complexity still attaches to the method where it now sits
     let cx = read(&data, "complexity.nt");
     assert!(cx.contains(&format!("<{file}/trait/Shape/fn/describe/estimate> ")), "{cx}");
+}
+
+#[test]
+fn the_build_hangs_on_the_project_and_the_same_inputs_give_the_same_node() {
+    let data = build("node", &[("app.py", "def f():\n    return 1\n"), ("notes.txt", "not read\n")]);
+    let first = read(&data, "build.nt");
+    let link = pairs(&first, "<https://ontosys.io/ns/code#build>");
+    assert_eq!(link.len(), 1, "{first}");
+    assert_eq!(link[0].0, "<http://example.org/data/project/node>");
+    assert!(link[0].1.starts_with("<https://ontosys.io/id/node/build/"), "{first}");
+    assert!(first.contains("<https://ontosys.io/ns/code#notRead>"), "the .txt file is not read: {first}");
+    let c = closure(&data);
+    assert!(c.islands.is_empty(), "{:?}", c.islands);
+
+    let repo = data.parent().unwrap().parent().unwrap();
+    let ontosys = |args: &[&str]| assert!(Command::new(env!("CARGO_BIN_EXE_ontosys")).args(args).current_dir(repo).output().unwrap().status.success());
+    ontosys(&["build"]);
+    assert_eq!(read(&data, "build.nt"), first, "a rebuild of the same inputs");
+
+    fs::write(repo.join("app.py"), "def f():\n    return 2\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(repo).output().unwrap().status.success());
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qam", "c2"]);
+    ontosys(&["build"]);
+    let second = read(&data, "build.nt");
+    assert_ne!(pairs(&second, "<https://ontosys.io/ns/code#build>")[0].1, link[0].1, "other inputs, another node");
 }

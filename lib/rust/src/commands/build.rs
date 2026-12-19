@@ -608,6 +608,26 @@ pub fn run(
 
     // Save build metadata
     let (ontosys_commit, ontosys_dirty) = tool_commit();
+    // The build as a node of its own: only what the inputs decide.
+    let build_facts = crate::graph::build_node::BuildFacts {
+        commit: git_head.clone(),
+        working_tree_dirty: git_dirty,
+        ontosys_version: env!("CARGO_PKG_VERSION").to_string(),
+        ontosys_commit: ontosys_commit.to_string(),
+        ontosys_dirty,
+        languages: target_languages.iter().map(|l| l.name().to_string()).collect(),
+        files_read: inputs_manifest_text.lines().count(),
+        files_parsed: parsed_count + c_files.len(),
+        files_failed: errors,
+        not_read: unparsed.clone(),
+        c_parse_error_nodes: (!c_files.is_empty()).then_some(c_errors),
+        inputs_sha256: sha256_hex(inputs_manifest_text.as_bytes()),
+        graph_sha256: graph_sha256.clone(),
+        complexity_sha256: complexity_sha256.clone(),
+        catalog_version: catalog.version.clone(),
+        redact_emails: config.redact_emails,
+    };
+    complexity::output::write_canonical(&data_path.join("build.nt"), build_facts.to_triples(project_id))?;
     let (phases_ms, slowest_functions) = crate::journal::summary();
     let metadata = BuildMetadata {
         phases_ms,

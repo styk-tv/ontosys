@@ -234,7 +234,8 @@ fn every_term_a_build_uses_is_declared() {
     for (f, text) in ["code.ttl", "c.ttl", "structure.ttl"].iter().zip(&ontologies) {
         assert!(!text.is_empty(), "{f} is not written beside the graph");
     }
-    let graphs = [read(&data, "graph.nt"), read(&data, "complexity.nt")];
+    let graphs = [read(&data, "graph.nt"), read(&data, "complexity.nt"), read(&data, "build.nt")];
+    assert!(!graphs[2].is_empty(), "no build.nt");
     let missing = ontosys::ontology::declared::undeclared(
         &graphs.iter().map(String::as_str).collect::<Vec<_>>(),
         &ontologies.iter().map(String::as_str).collect::<Vec<_>>(),

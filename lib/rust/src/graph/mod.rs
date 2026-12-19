@@ -3,6 +3,7 @@
 //! Transforms AST nodes into RDF triples following the CodeOntology.
 
 mod builder;
+pub mod build_node;
 pub mod go_members;
 pub mod py_members;
 pub mod js_members;

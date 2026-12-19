@@ -157,6 +157,31 @@ code:isGenerated a owl:DatatypeProperty ;
     rdfs:comment "The file's header says it is generated: a line `// Code generated … DO NOT EDIT.` before its first non-comment text (https://go.dev/s/generatedcode)." ;
     rdfs:range xsd:boolean .
 
+# ---- The build (build.nt) --------------------------------------------------------
+
+code:Build a owl:Class ;
+    rdfs:label "build" ;
+    rdfs:comment "One build of a repository: what it read and skipped, from which commit, by which ontosys. Its IRI is the project's and the first 16 hex digits of inputsSha256, so two builds of the same inputs are one node. Only what the inputs decide is stated; times and memory stay in build-meta.json." .
+code:build a owl:ObjectProperty ; rdfs:label "build" ; rdfs:comment "From the project to the build that wrote the graph." ; rdfs:range code:Build .
+code:commit a owl:DatatypeProperty ; rdfs:label "commit" ; rdfs:comment "HEAD's commit when the build started; absent outside a repository or before its first commit." ; rdfs:range xsd:string .
+code:workingTreeDirty a owl:DatatypeProperty ; rdfs:label "working tree dirty" ; rdfs:comment "Whether the working tree differed from HEAD (.ontosys/ excluded)." ; rdfs:range xsd:boolean .
+code:ontosysVersion a owl:DatatypeProperty ; rdfs:label "ontosys version" ; rdfs:range xsd:string .
+code:ontosysCommit a owl:DatatypeProperty ; rdfs:label "ontosys commit" ; rdfs:comment "The ontosys commit the binary was built from (unknown outside git)." ; rdfs:range xsd:string .
+code:ontosysDirty a owl:DatatypeProperty ; rdfs:label "ontosys dirty" ; rdfs:comment "Whether that ontosys tree had uncommitted changes when the binary was built." ; rdfs:range xsd:boolean .
+code:readsLanguage a owl:DatatypeProperty ; rdfs:label "reads language" ; rdfs:comment "A language the build read, by name; one per language." ; rdfs:range xsd:string .
+code:filesRead a owl:DatatypeProperty ; rdfs:label "files read" ; rdfs:comment "Every file the build read: the lines of inputs.sha256." ; rdfs:range xsd:integer .
+code:filesParsed a owl:DatatypeProperty ; rdfs:label "files parsed" ; rdfs:comment "Source files parsed, of every language." ; rdfs:range xsd:integer .
+code:filesFailed a owl:DatatypeProperty ; rdfs:label "files failed" ; rdfs:comment "Source files that did not parse at all." ; rdfs:range xsd:integer .
+code:cParseErrorNodes a owl:DatatypeProperty ; rdfs:label "C parse error nodes" ; rdfs:comment "tree-sitter ERROR/MISSING nodes across the C files; stated when there is C." ; rdfs:range xsd:integer .
+code:notRead a owl:ObjectProperty ; rdfs:label "not read" ; rdfs:comment "From a build to an extension of files inside the repository it did not read." ; rdfs:range code:UnreadExtension .
+code:UnreadExtension a owl:Class ; rdfs:label "unread extension" ; rdfs:comment "The files of one extension a build did not read, and how many." .
+code:extension a owl:DatatypeProperty ; rdfs:label "extension" ; rdfs:range xsd:string .
+code:fileCount a owl:DatatypeProperty ; rdfs:label "file count" ; rdfs:range xsd:integer .
+code:inputsSha256 a owl:DatatypeProperty ; rdfs:label "inputs sha256" ; rdfs:comment "sha256 of inputs.sha256's bytes: every file the build read." ; rdfs:range xsd:string .
+code:graphSha256 a owl:DatatypeProperty ; rdfs:label "graph sha256" ; rdfs:comment "sha256 of graph.nt's bytes." ; rdfs:range xsd:string .
+code:complexitySha256 a owl:DatatypeProperty ; rdfs:label "complexity sha256" ; rdfs:comment "sha256 of complexity.nt's bytes." ; rdfs:range xsd:string .
+code:redactEmails a owl:DatatypeProperty ; rdfs:label "redact emails" ; rdfs:comment "Whether e-mail addresses were redacted from the graph." ; rdfs:range xsd:boolean .
+
 # ---- Calls (graph.nt) -----------------------------------------------------------
 
 code:calls a owl:ObjectProperty ;

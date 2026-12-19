@@ -62,6 +62,7 @@ What lands in `.ontosys/data/`:
 | `graph.nt` | The graph as canonical N-Triples: sorted, no duplicates, the same bytes for the same input |
 | `graph.ttl` | The same graph as Turtle |
 | `complexity.nt` | Fan-in and fan-out, loop depth through calls, and growth estimates |
+| `build.nt` | The build as a node the project links: its commit, the ontosys that built it, the files it read and did not read, and the sha256 of each output; the same bytes for the same inputs |
 | `inputs.sha256` | One line per file read, with its sha256 |
 | `build-meta.json` | What was built, from which commit, by which ontosys, and the time and memory of each phase |
 | `graph.json`, `docs.json` | The explorer's view, and the extracted docs |

@@ -9,7 +9,14 @@ use std::path::Path;
 
 /// Write `triples` canonically to `path`; returns the sha256 of the bytes.
 /// Nothing is written when the text would not pass a strict loader.
-pub fn write_complexity(path: &Path, mut triples: TripleSet) -> anyhow::Result<String> {
+pub fn write_complexity(path: &Path, triples: TripleSet) -> anyhow::Result<String> {
+    write_canonical(path, triples)
+}
+
+/// Write `triples` to `path` by graph.nt's rules (sorted, deduplicated,
+/// strict); returns the sha256 of the bytes. Nothing is written when the
+/// text would not pass a strict loader.
+pub fn write_canonical(path: &Path, mut triples: TripleSet) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     triples.canonicalize();
     let nt = triples.to_ntriples();
@@ -20,8 +27,9 @@ pub fn write_complexity(path: &Path, mut triples: TripleSet) -> anyhow::Result<S
             .take(5)
             .map(|v| format!("line {}: {}", v.line, v.reason))
             .collect();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         anyhow::bail!(
-            "complexity.nt is not strict N-Triples: {} line(s) refused, e.g. {}",
+            "{name} is not strict N-Triples: {} line(s) refused, e.g. {}",
             bad.len(),
             shown.join("; ")
         );
