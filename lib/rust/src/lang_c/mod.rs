@@ -732,9 +732,10 @@ fn strip_span(outer_text: &str, outer: Node, inner: &Node, _b: &[u8]) -> String 
 /// The doc of declaration `n`: the whole run of comments that ends on the
 /// line directly above its head, or above one blank line directly above its
 /// head. The head is `n` with the lines above it that the parse did not see
-/// and that are code as written: attribute macros the prepass erased or the
-/// re-parse blanked (`NOINLINE`, `__attribute__((noinline))`). A preprocessor
-/// line between the run and the head ends it.
+/// and that are code as written: an attribute macro the prepass erased
+/// (`NOINLINE` where `#define NOINLINE __attribute__((noinline))`), or a
+/// column-0 macro line the re-parse blanked (`JEMALLOC_FORMAT_PRINTF(2, 3)`).
+/// A preprocessor line between the run and the head ends it.
 ///
 /// In a run each comment starts its own line and starts on the line after the
 /// one before it ends. A comment with code before it on its line is that
@@ -742,6 +743,9 @@ fn strip_span(outer_text: &str, outer: Node, inner: &Node, _b: &[u8]) -> String 
 /// one space, top first. `raw` is the text as written, `b` the text parsed;
 /// they have the same length.
 fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
+    // Nothing to read unless a comment comes right before it; the line scans
+    // below cost a long line's length each.
+    let nearest = n.prev_named_sibling().filter(|c| c.kind() == "comment")?;
     let raw = if raw.len() == b.len() { raw } else { b };
     let mut head = line_start(b, n.start_byte());
     let mut head_row = n.start_position().row;
@@ -758,7 +762,7 @@ fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
         below -= 1;
     }
     let mut run = Vec::new();
-    let mut cur = n.prev_named_sibling();
+    let mut cur = Some(nearest);
     while let Some(c) = cur {
         if c.kind() != "comment" || c.end_position().row + 1 != below || !starts_own_line(c, raw) {
             break;
@@ -773,6 +777,8 @@ fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
 
 /// Where the line holding byte `at` starts.
 fn line_start(b: &[u8], at: usize) -> usize {
+    #[cfg(test)]
+    tests::LINE_SCANS.with(|n| n.set(n.get() + 1));
     b[..at.min(b.len())].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1)
 }
 
@@ -1075,6 +1081,11 @@ pub fn loop_macros_as_while(src: &str, names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many times this thread scanned back to a line's start.
+        pub(super) static LINE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     pub(crate) const CHARACTERIZATION: &str = r#"
 int sum_of_primes(int max) { int total = 0; for (int i = 1; i <= max; ++i) { for (int j = 2; j < i; ++j) { if (i % j == 0) { goto next; } } total += i; next:; } return total; }
 const char *get_words(int n) { switch (n) { case 1: return "one"; case 2: return "two"; default: return "lots"; } }
@@ -1255,6 +1266,51 @@ add_checked(int a, int b)
     fn one_blank_line_is_allowed_in_c() {
         let f = parse("/* far */\n\nint f(void) { return 0; }\n");
         assert_eq!(f.functions[0].comment.as_deref(), Some("far"));
+    }
+
+    /// A declaration with no comment right before it costs no line scan:
+    /// thousands of fields on one generated line stay linear.
+    #[test]
+    fn no_line_is_scanned_when_nothing_above_is_a_comment() {
+        let fields: String = (0..3000).map(|i| format!("int f{i}; ")).collect();
+        let src = format!("struct s {{ {fields}}};\nenum e {{ {} }};\nint g(void) {{ return 0; }}\n", (0..3000).map(|i| format!("M{i},")).collect::<String>());
+        LINE_SCANS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!((f.structs[0].fields.len(), f.enums[0].members.len()), (3000, 3000));
+        assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
+    }
+
+    /// An enum member's leading comment wins over its trailing one.
+    #[test]
+    fn an_enum_members_leading_comment_wins_over_its_trailing_one() {
+        let f = parse("enum e {\n  /* lead A */\n  A, /* tail A */\n  /* lead B */\n  B /* tail B */\n};\n");
+        let m = &f.enums[0].members;
+        assert_eq!(m[0].comment.as_deref(), Some("lead A"));
+        assert_eq!(m[1].comment.as_deref(), Some("lead B"));
+    }
+
+    /// What happens today: a member's trailing comment is its doc only when no
+    /// comma comes between. tree-sitter-c puts the comma right after the
+    /// member, so `A, /* about A */` gives A nothing, while the last member,
+    /// written with no comma, keeps `/* about B */`.
+    #[test]
+    fn an_enum_members_trailing_comment_counts_only_with_no_comma_between() {
+        let f = parse("enum e {\n  A, /* about A */\n  B /* about B */\n};\n");
+        let m = &f.enums[0].members;
+        assert_eq!(m[0].comment, None);
+        assert_eq!(m[1].comment.as_deref(), Some("about B"));
+    }
+
+    /// A column-0 `NAME(args)` line the re-parse blanks (here the file
+    /// re-parses for its broken else-if chain) is part of the head.
+    #[test]
+    fn a_column_0_macro_line_the_reparse_blanks_is_part_of_the_head() {
+        let src = "int a(int t)\n{\n\tif (t == 1)\n\t\treturn 1;\n#ifdef A\n\telse if (t == 2)\n\t\treturn 2;\n#endif\n\telse\n\t\treturn 0;\n}\n/* doc */\nJEMALLOC_FORMAT_PRINTF(2, 3)\nstatic void f(const char *fmt, ...) { }\n";
+        assert!(flatten_for_reparse(src).contains("\n                            \nstatic void f"), "the re-parse blanks the line");
+        let f = parse(src);
+        assert_eq!(f.parse_errors, 0, "the re-parse is the parse kept");
+        let fun = f.functions.iter().find(|x| x.name == "f").unwrap();
+        assert_eq!((fun.start_line, fun.comment.as_deref()), (14, Some("doc")));
     }
 
     #[test]
