@@ -16,24 +16,32 @@ pub const ONTOLOGY_FILES: [(&str, &str); 3] = [
     ("structure.ttl", include_str!("../../ontology/structure.ttl")),
 ];
 use oxigraph::io::{RdfFormat, RdfParser};
-use oxigraph::model::NamedOrBlankNode;
-use std::collections::{BTreeSet, HashSet};
+use oxigraph::model::{NamedOrBlankNode, Term};
+use std::collections::{BTreeMap, BTreeSet};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const W3C: &str = "http://www.w3.org/";
 
-/// The terms the N-Triples `graphs` use that the Turtle `ontologies` do not
-/// declare. An ontology file that does not parse panics: it ships with ontosys.
-pub fn undeclared(graphs: &[&str], ontologies: &[&str]) -> BTreeSet<String> {
-    let mut declared: HashSet<String> = HashSet::new();
+/// Every term the Turtle `ontologies` declare (give a type), with the types
+/// they give it. An ontology file that does not parse panics: it ships with
+/// ontosys.
+pub fn declared_terms(ontologies: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut declared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ttl in ontologies {
         for q in RdfParser::from_format(RdfFormat::Turtle).for_slice(ttl.as_bytes()) {
             let q = q.expect("a shipped ontology file parses");
-            if let (RDF_TYPE, NamedOrBlankNode::NamedNode(s)) = (q.predicate.as_str(), &q.subject) {
-                declared.insert(s.as_str().to_string());
+            if let (RDF_TYPE, NamedOrBlankNode::NamedNode(s), Term::NamedNode(t)) = (q.predicate.as_str(), &q.subject, &q.object) {
+                declared.entry(s.as_str().to_string()).or_default().insert(t.as_str().to_string());
             }
         }
     }
+    declared
+}
+
+/// The terms the N-Triples `graphs` use that the Turtle `ontologies` do not
+/// declare. An ontology file that does not parse panics: it ships with ontosys.
+pub fn undeclared(graphs: &[&str], ontologies: &[&str]) -> BTreeSet<String> {
+    let declared = declared_terms(ontologies);
     let vocabulary = [&CO, &CODE, &CX, &DOAP, &OC];
     let is_term = |iri: &str| vocabulary.iter().any(|ns| iri.starts_with(ns.prefix()));
     let mut used: BTreeSet<&str> = BTreeSet::new();
@@ -52,7 +60,7 @@ pub fn undeclared(graphs: &[&str], ontologies: &[&str]) -> BTreeSet<String> {
             }
         }
     }
-    used.into_iter().filter(|t| !declared.contains(*t)).map(str::to_string).collect()
+    used.into_iter().filter(|t| !declared.contains_key(*t)).map(str::to_string).collect()
 }
 
 #[cfg(test)]
@@ -89,6 +97,19 @@ mod tests {
             <urn:e> <https://ontosys.io/ns/code#inFunction> <http://example.org/data/project/p> .\n\
             <urn:e> <https://ontosys.io/ns/code#inFunction> <https://ontosys.io/id/p/fn/f> .\n";
         assert_eq!(undeclared(&[nt], &[ONTOLOGY]), set(&["https://ontosys.io/ns/code#ON"]));
+    }
+
+    /// Each term an ontology gives a type, with every type it gives it.
+    #[test]
+    fn declared_terms_lists_each_typed_term_with_its_types() {
+        let more = "@prefix code: <https://ontosys.io/ns/code#> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+            code:ON a code:GrowthClass , owl:NamedIndividual .\n[] a owl:Class .\n";
+        let d = declared_terms(&[ONTOLOGY, more]);
+        let code = |l: &str| format!("https://ontosys.io/ns/code#{l}");
+        let owl = |l: &str| format!("http://www.w3.org/2002/07/owl#{l}");
+        assert_eq!(d.keys().cloned().collect::<Vec<_>>(), [code("Loop"), code("ON"), code("inFunction")], "a blank node is no term");
+        assert_eq!(d[&code("ON")], [code("GrowthClass"), owl("NamedIndividual")].into_iter().collect::<BTreeSet<_>>());
+        assert_eq!(d[&code("inFunction")], [owl("ObjectProperty")].into_iter().collect::<BTreeSet<_>>());
     }
 
     #[test]
