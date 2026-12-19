@@ -1233,4 +1233,10 @@ mod tests {
         assert!(nodes.iter().any(|n| n.name() == "ok"));
         assert!(macro_snippets("bar!{ ü").is_empty());
     }
+
+    #[test]
+    fn a_struct_doc_reaches_the_struct() {
+        let n = parse("/// A point.\npub struct P;\n");
+        assert_eq!(doc_of(&n, "P").as_deref(), Some("A point."));
+    }
 }

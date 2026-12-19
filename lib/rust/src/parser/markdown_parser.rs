@@ -166,4 +166,9 @@ mod tests {
         let result = parse_markdown(source);
         assert!(result.headings.is_empty());
     }
+
+    #[test]
+    fn seven_hashes_are_not_a_heading() {
+        assert_eq!(heading_texts("####### Seven\n###### Six\n"), vec!["Six"]);
+    }
 }

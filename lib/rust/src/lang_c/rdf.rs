@@ -879,4 +879,13 @@ mod tests {
         assert_eq!(calls.resolve("ZU", "inc/hash.h"), CCall::Macro(vec![instance_iri("p", "macro", "inc/macros.h/ZU")]));
         assert_eq!(calls.resolve("ZU", "src/b.c"), CCall::Outside, "b.c includes nothing that defines it");
     }
+
+    #[test]
+    fn field_enum_and_member_comments_are_rdfs_comments() {
+        let nt = c_graph("struct s {\n  int a; /* the a */\n};\n/* An enum. */\nenum e {\n  /* the first */\n  X\n};\n");
+        let comment = "<http://www.w3.org/2000/01/rdf-schema#comment>";
+        for (tail, text) in [("struct/t.c/s/field/a>", "the a"), ("enum/t.c/e>", "An enum."), ("enum/t.c/e/member/X>", "the first")] {
+            assert!(nt.contains(&format!("{tail} {comment} \"{text}\"")), "{tail}\n{nt}");
+        }
+    }
 }

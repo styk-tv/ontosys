@@ -436,4 +436,12 @@ mod tests {
         let base = "http://example.org/data/file/proj/lib_rs";
         assert_eq!(find_nearest_entity_iri(2, &nodes, base).as_deref(), Some("http://example.org/data/file/proj/lib_rs/trait/Shape/fn/area"));
     }
+
+    /// A file's doc names the file itself, not an entity inside it.
+    #[test]
+    fn a_file_doc_names_the_file_itself() {
+        let base = "http://example.org/data/file/proj/src_lib_rs";
+        let node = AstNode::FileDoc(FileDocNode { text: "Top.".to_string(), location: None });
+        assert_eq!(build_entity_iri(base, &node), base);
+    }
 }

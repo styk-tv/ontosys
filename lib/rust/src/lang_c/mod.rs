@@ -1372,4 +1372,89 @@ add_checked(int a, int b)
         assert_eq!(h(a), h(b));
         assert_ne!(h(a), h(c));
     }
+
+    #[test]
+    fn a_parser_that_cannot_parse_gives_one_error_and_nothing_else() {
+        let f = extract_with(&mut Parser::new(), "t.c", "int f(void) { return 0; }\n", None, true);
+        assert_eq!((f.parse_errors, f.functions.len()), (1, 0));
+    }
+
+    /// Flattening blanks the column-0 `BAR(int a)` line, the function's own
+    /// name: that re-parse has more errors, so the first parse is kept.
+    #[test]
+    fn a_reparse_no_cleaner_than_the_first_is_not_taken() {
+        let src = "static int\nBAR(int a)\n{ return a; }\nint g( {\n";
+        let f = parse(src);
+        assert_eq!(f.parse_errors, 1);
+        assert_eq!(f.functions.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["BAR"]);
+    }
+
+    #[test]
+    fn an_empty_file_has_no_header_comment() {
+        let f = parse("");
+        assert_eq!((f.header_comment.as_deref(), f.parse_errors), (None, 0));
+    }
+
+    #[test]
+    fn a_parenthesized_function_name_is_not_taken() {
+        assert!(parse("int (f)(void) { return 0; }\n").functions.is_empty());
+    }
+
+    #[test]
+    fn fields_inside_conditionals_are_collected() {
+        let f = parse("struct S {\n  int a;\n#ifdef X\n  int b;\n#endif\n};\n");
+        let fields: Vec<(&str, usize)> = f.structs[0].fields.iter().map(|x| (x.name.as_str(), x.line)).collect();
+        assert_eq!(fields, [("a", 2), ("b", 4)]);
+    }
+
+    #[test]
+    fn a_declaration_with_no_declarator_names_nothing() {
+        let f = parse("struct S;\n");
+        assert!(f.globals.is_empty() && f.top_level_calls.is_empty() && f.structs.is_empty());
+    }
+
+    /// `FOO(bar);` parses as a call; with a storage class it parses as a
+    /// declaration of `bar` with type `FOO`. Both are macro calls.
+    #[test]
+    fn a_macro_call_at_file_scope_is_a_call_not_a_variable() {
+        let f = parse("FOO(bar);\nstatic DEFINE_MUTEX(lock);\n");
+        assert!(f.globals.is_empty());
+        let calls: Vec<(String, String)> = f.top_level_calls.into_iter().collect();
+        assert_eq!(calls, [("DEFINE_MUTEX".to_string(), "lock".to_string()), ("FOO".to_string(), "bar".to_string())]);
+    }
+
+    #[test]
+    fn extern_and_header_variables_are_not_globals() {
+        let globals = |path: &str, src: &str| extract(&mut new_parser(), path, src, None).globals.len();
+        assert_eq!(globals("t.c", "int x;\n"), 1);
+        assert_eq!(globals("t.c", "extern int x;\n"), 0);
+        assert_eq!(globals("t.h", "int x;\n"), 0);
+    }
+
+    #[test]
+    fn an_unnamed_parameter_keeps_its_type_and_a_comment_is_no_parameter() {
+        let f = parse("void f(int *, int a /* the a */) {}\n");
+        let params: Vec<(&str, &str)> = f.functions[0].params.iter().map(|p| (p.name.as_str(), p.type_text.as_str())).collect();
+        assert_eq!(params, [("", "int *"), ("a", "int")]);
+    }
+
+    #[test]
+    fn anonymous_enums_and_enum_references_are_no_enums() {
+        let f = parse("enum { A, B };\nenum E e;\n");
+        assert!(f.enums.is_empty());
+        assert_eq!(f.globals.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(), ["e"]);
+    }
+
+    #[test]
+    fn a_typedef_with_a_body_is_its_type_not_a_typedef() {
+        let f = parse("typedef struct { int a; } T;\n");
+        assert_eq!(f.structs.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["T"]);
+        assert!(f.typedefs.is_empty());
+    }
+
+    #[test]
+    fn a_comment_of_rules_only_is_no_comment() {
+        assert_eq!(clean_comment("/* ======== */"), None);
+        assert_eq!(parse("int x;\n/* ---- */\nint f(void) { return 0; }\n").functions[0].comment, None);
+    }
 }

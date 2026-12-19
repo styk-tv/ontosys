@@ -793,4 +793,10 @@ def g():
         assert_eq!(clean_doc("One line"), "One line");
         assert_eq!(clean_doc("\n\n  x\n  "), "x");
     }
+
+    #[test]
+    fn a_class_docstring_documents_the_class() {
+        let n = parse("class C:\n    \"\"\"About C.\"\"\"\n    x = 1\n");
+        assert_eq!(doc_of(&n, "C").as_deref(), Some("About C."));
+    }
 }

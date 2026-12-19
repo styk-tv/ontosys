@@ -1618,4 +1618,11 @@ mod tests {
         });
         assert!(has_type_param);
     }
+
+    #[test]
+    fn an_enum_variant_keeps_its_doc() {
+        let nt = graph_of(&[("src/lib.rs", "pub enum E {\n    /// The first.\n    A,\n    B,\n}\n")]);
+        assert!(nt.contains("/variant/A> <http://example.org/code/documentation> \"The first.\""), "{nt}");
+        assert!(!nt.contains("/variant/B> <http://example.org/code/documentation>"), "{nt}");
+    }
 }

@@ -460,4 +460,15 @@ mod tests {
         assert_eq!(node.kind(), "struct");
         assert_eq!(node.name(), "Test");
     }
+
+    /// One node of every kind, from Rust source.
+    #[test]
+    fn every_node_kind_has_its_name_and_kind() {
+        let src = "//! File doc.\nuse std::fmt;\nmod m {}\npub struct S;\npub enum E { A }\npub trait T {}\nimpl T for S {}\nfn f() {}\nconst C: u8 = 1;\nstatic ST: u8 = 1;\ntype Al = u8;\nmacro_rules! mac { () => {} }\n";
+        let nodes = crate::parser::RustParser::new().unwrap().parse_file(std::path::Path::new("lib.rs"), src).unwrap();
+        let mut got: Vec<(&str, &str)> = nodes.iter().map(|n| (n.kind(), n.name())).collect();
+        got.sort();
+        assert_eq!(got, [("const", "C"), ("enum", "E"), ("file_doc", ""), ("function", "f"), ("impl", "S"), ("macro", "mac"),
+                         ("module", "m"), ("static", "ST"), ("struct", "S"), ("trait", "T"), ("type_alias", "Al"), ("use", "std::fmt")]);
+    }
 }
