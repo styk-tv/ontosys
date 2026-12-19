@@ -828,6 +828,11 @@ fn leading_comment(n: Node, b: &[u8], raw: &[u8]) -> Option<String> {
         guards.push((p.row, guard.start_byte() - p.column, prev.end_position().row));
         top = guard;
     };
+    // A comment that ends on the row the declaration (or its outermost
+    // guard) starts on is code's trailing comment, never the run's.
+    if nearest.end_position().row >= top.start_position().row {
+        return None;
+    }
     let mut head = line_start(b, n.start_byte());
     let mut head_row = n.start_position().row;
     while let Some((s, e)) = line_above(b, head) {
@@ -1398,6 +1403,20 @@ add_checked(int a, int b)
         LINE_SCANS.with(|n| n.set(0));
         let f = parse(&src);
         assert_eq!((f.structs[0].fields.len(), f.enums[0].members.len()), (3000, 3000));
+        assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
+    }
+
+    /// A comment that ends on the row its declaration starts on can never be
+    /// in the declaration's run, so finding that costs no line scan: 3,000
+    /// fields, each with a trailing comment, on one line.
+    #[test]
+    fn a_trailing_comment_on_the_declarations_row_costs_no_scan() {
+        let fields: String = (0..3000).map(|i| format!("int f{i}; /* c{i} */ ")).collect();
+        let src = format!("struct s {{ {fields}}};\n");
+        LINE_SCANS.with(|n| n.set(0));
+        let f = parse(&src);
+        assert_eq!(f.structs[0].fields.len(), 3000);
+        assert_eq!(f.structs[0].fields[2999].comment.as_deref(), Some("c2999"));
         assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
     }
 
