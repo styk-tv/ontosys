@@ -161,6 +161,26 @@ mod tests {
     }
 
     #[test]
+    fn a_backtick_in_a_backtick_info_string_makes_no_fence() {
+        assert_eq!(heading_texts("```a`b\n# Yes\n"), vec!["Yes"]);
+    }
+
+    #[test]
+    fn a_closer_with_text_after_it_does_not_close() {
+        assert_eq!(heading_texts("```\n# no\n``` x\n# still no\n```\n# Yes\n"), vec!["Yes"]);
+    }
+
+    #[test]
+    fn a_closer_of_the_other_character_does_not_close() {
+        assert_eq!(heading_texts("```\n# no\n~~~\n# still no\n```\n# Yes\n"), vec!["Yes"]);
+    }
+
+    #[test]
+    fn a_fence_indented_three_spaces_is_a_fence() {
+        assert_eq!(heading_texts("   ```\n# no\n```\n# Yes\n"), vec!["Yes"]);
+    }
+
+    #[test]
     fn heading_without_space_is_not_heading() {
         let source = "#hashtag is not a heading\n";
         let result = parse_markdown(source);

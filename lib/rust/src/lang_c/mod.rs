@@ -1280,13 +1280,28 @@ add_checked(int a, int b)
         assert_eq!(LINE_SCANS.with(|n| n.get()), 0);
     }
 
-    /// An enum member's leading comment wins over its trailing one.
+    /// An enum member's leading comment wins over its trailing one. A's
+    /// trailing comment comes after its comma, so it never counts (see the
+    /// next test); B is the last member and C's comment comes before its
+    /// comma, so both of them have a trailing comment that would win if it
+    /// were tried first.
     #[test]
     fn an_enum_members_leading_comment_wins_over_its_trailing_one() {
-        let f = parse("enum e {\n  /* lead A */\n  A, /* tail A */\n  /* lead B */\n  B /* tail B */\n};\n");
+        let f = parse(
+            "enum e {\n  /* lead A */\n  A, /* tail A */\n  /* lead C */\n  C /* tail C */,\n  /* lead B */\n  B /* tail B */\n};\n",
+        );
         let m = &f.enums[0].members;
         assert_eq!(m[0].comment.as_deref(), Some("lead A"));
-        assert_eq!(m[1].comment.as_deref(), Some("lead B"));
+        assert_eq!(m[1].comment.as_deref(), Some("lead C"));
+        assert_eq!(m[2].comment.as_deref(), Some("lead B"));
+    }
+
+    /// The same member with no leading comment: its trailing comment, before
+    /// the comma, is its doc. So C above is a member whose order is tested.
+    #[test]
+    fn a_trailing_comment_before_the_comma_is_a_members_doc() {
+        let f = parse("enum e {\n  C /* tail C */,\n  B\n};\n");
+        assert_eq!(f.enums[0].members[0].comment.as_deref(), Some("tail C"));
     }
 
     /// What happens today: a member's trailing comment is its doc only when no
