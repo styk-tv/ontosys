@@ -1,79 +1,17 @@
-[package]
-name = "ontosys"
-version = "0.16.0"
+[workspace]
+resolver = "2"
+members = ["lib/rust", "cli", "web"]
+# `cargo build` / `cargo install --path cli` give the library and the command
+# line; the explorer is built only when the `web` feature asks for it.
+default-members = ["lib/rust", "cli"]
+
+[workspace.package]
+version = "0.17.0"
 edition = "2021"
-description = "Multi-language code knowledge graph system - extracts semantic information from repositories into RDF"
 license = "MIT"
-readme = "README.md"
+authors = ["Peter Styk"]
+homepage = "https://styk.tv"
 repository = "https://github.com/styk-tv/ontosys"
-keywords = ["rdf", "knowledge-graph", "ast", "code-analysis", "ontology"]
-categories = ["development-tools", "command-line-utilities"]
-
-[[bin]]
-name = "ontosys"
-path = "src/main.rs"
-
-[dependencies]
-# NOTE: C is parsed with tree-sitter (src/lang_c/); Rust/Python/TypeScript are
-# still line-based (src/parser/). RDF is emitted by hand (src/ontology/triples.rs).
-# The oxigraph / rio_* crates were declared but never imported, so they are not
-# listed — re-add a crate in the same commit that first uses it.
-
-# CLI
-clap = { version = "4.5", features = ["derive", "env"] }
-indicatif = "0.17"
-console = "0.15"
-
-# Serialization
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-
-# Async runtime
-tokio = { version = "1", features = ["full"] }
-
-# Error handling
-thiserror = "2.0"
-anyhow = "1.0"
-
-# Utilities
-walkdir = "2.5"
-ignore = "0.4"
-open = "5"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-chrono = "0.4"
-rayon = "1.10"
-# the build journal's peak memory (getrusage)
-libc = "0.2"
-
-# Type-level programming utilities
-frunk = "0.4"
-static_assertions = "1.1"
-
-# Web server for visualization
-axum = "0.7"
-tower-http = { version = "0.6", features = ["fs", "cors"] }
-# C syntax trees (src/lang_c/) and project grounding sources (src/grounding/)
-tree-sitter = "0.27.0"
-tree-sitter-c = "0.24.2"
-# Complexity for the other languages (src/complexity/profiles/)
-tree-sitter-rust = "0.24.2"
-tree-sitter-python = "0.25.0"
-tree-sitter-javascript = "0.25.0"
-tree-sitter-typescript = "0.23.2"
-# Go syntax trees (src/parser/go_parser.rs) and Go's complexity profile
-tree-sitter-go = "0.25.0"
-oxigraph = { version = "0.5", default-features = false }
-# build-meta digests: graph_sha256, inputs_sha256 (already in the tree via oxigraph)
-sha2 = "0.11"
-
-[dev-dependencies]
-tempfile = "3.14"
-pretty_assertions = "1.4"
-tower = { version = "0.5", features = ["util"] }
-
-[features]
-default = []
 
 # Tuned for a small single-file release binary that still builds fast in CI.
 # `lto = "thin"` is deliberate: full LTO shrinks a little more but serializes the
@@ -83,11 +21,3 @@ default = []
 strip = true
 lto = "thin"
 panic = "abort"
-
-[[example]]
-name = "ingest_repo"
-path = "examples/ingest_repo.rs"
-
-[[example]]
-name = "type_state_demo"
-path = "examples/type_state_demo.rs"

@@ -1,0 +1,392 @@
+# Changelog
+
+## 0.17 — a library on crates.io
+
+- **ontosys is a library.** Everything the command does is a function in the
+  `ontosys` crate (`ontosys::commands`): build a repository's graph, query it,
+  compare two builds, from your own Rust code. The library pulls in no web
+  server and no async runtime.
+- **Messages go through one place.** Commands report through
+  `ontosys::report`. The command line draws them as before; a program using
+  the library can route them into its own logging or silence them.
+- **`ontosys serve` is optional when building from source.** The release
+  binaries include it; `cargo install` builds it with `--features web`.
+- **`build --incremental` is hidden from the help.** It never changed what a
+  build reads. It is still accepted, so scripts that pass it keep working.
+- **Dependencies are at their current releases**, and `cargo audit` finds no
+  advisories. Dates are handled by jiff, as chrono is no longer maintained.
+
+## 0.15 — builds that say what they are doing
+
+- **A build journal.** `.ontosys/cache/build.log` is written line by line as a
+  build runs: each phase's start and end with its time and the peak memory so
+  far, what call resolution is about to do per language, progress every 10
+  seconds, and the name of any function still being resolved after 10 seconds.
+  `build-meta.json` keeps `phases_ms`, `slowest_functions` and
+  `c_error_files`. A build that seems stuck says where.
+- **Rust workspaces whose modules re-export each other build in under a
+  minute.** Looking a name up through `pub use m::*` chains walked the same
+  chains again for every name, exponentially in their depth; a 2,078-file
+  workspace did not finish in 15 minutes. Each lookup is now worked out once.
+  It builds in 49 seconds, and other repositories' graphs are byte-identical.
+- **C++ headers are not read as C.** A `.h` file only C++, CUDA or HIP sources
+  include is counted as not read (`.h (c++)`) instead of being parsed as C
+  into error nodes. A Python and C++ framework went from 304,149 C error nodes
+  to 16,926; a C library's graph is unchanged.
+- **The graph is sorted on every core**, with the same bytes: the sort phase of
+  a 6.8M-statement graph went from 16 to 8 seconds.
+
+## 0.14 — large Python repositories build in a minute
+
+- **Finding the module an import names is a lookup, not a scan of every
+  file.** Resolving a Python import walked every file path of the build, for
+  every import a call went through. On a 7,300-file Python repository the
+  build took 9 minutes 13 seconds; it now takes 48 seconds, and its
+  `graph.nt` and `complexity.nt` are byte-identical to before: nothing the
+  graph states changes, only how long it takes to state it.
+
+## 0.13 — Go types on one line
+
+- **Go types written over several lines are stated on one line, as Go writes
+  them.** An interface or struct type, wherever it is written (an interface's
+  `code:aliasedType`, a field's or parameter's `code:typeAnnotation`, an
+  alias), is its keyword and its members separated by `; `:
+  `interface{runtime.Object; GetDependencies() []Dependency}`. A parameter
+  list is its declarations separated by `, `. Comments inside the type are
+  left out; an interface method's doc is already that method's. Before, the
+  members were joined by spaces, so where one ended and the next began was
+  lost. On six Go repositories only these values change, and the text of 34
+  API interfaces matches an independent extractor's exactly.
+
+## 0.12 — every language's record types, and their links
+
+- **Python class attributes are members.** A class body's `name: T = value`,
+  `name: T` and `name = value` become fields (`co:Field`). Each field has its
+  annotation as written, its value as written (`oc:initializer`, e.g. a
+  pydantic `Field(...)`), the string after it as its doc, and its place.
+  Annotations state their wrappers and the class inside (`oc:typeShape`:
+  `optional` for `Optional[T]` and `T | None`, `list`, `map`; `oc:baseType`).
+  A class of the repository is linked (`oc:typeRef`) through imports, aliases
+  and re-exports, and through the import it is written with (`oc:typeVia`).
+  Measured against jedi on requests, flask, click and opentelemetry-python:
+  - 331 links, none wrong;
+  - every class jedi finds in a `.py` file is linked;
+  - 59 links are forward references in the same module, which jedi cannot
+    resolve and the source confirms;
+  - 9 classes declared only in protobuf `.pyi` stubs are not linked, since
+    ontosys reads `.py`.
+- **TypeScript and JavaScript members.** Members are an interface's
+  properties, a class's fields, and a constructor's `this.x = value` (typed
+  by a JSDoc `@type`). Each has its declared type, JSDoc, decorators,
+  modifiers, value and place; `name?:` is `oc:isOptional`. Types state
+  their shape (`T[]`, `Array`, `Set` are list; `Record`, `Map`, index
+  signatures are map; `| undefined`, `| null` are optional) and the name
+  inside. A class, interface, type alias or enum of the repository is linked
+  (`oc:typeRef`) through imports, re-exports and `export *`, and the import
+  it is written through too (`oc:typeVia`). Measured against the TypeScript
+  compiler on opentelemetry-js: 673 links, all right, and every repository
+  type it names is linked.
+- **Go package clauses and interfaces state what a reader of the API needs.**
+  A package clause keeps the comment groups above it (`oc:precededBy`), such
+  as a `+groupName=` block separated from the package doc by a blank line,
+  and states where its doc sits (`oc:docStartLine`, `oc:docEndLine`). A Go
+  interface states its declared type text (`code:aliasedType`).
+- **JSDoc `@typedef`s are types.** In a JavaScript file, a
+  `@typedef {Object} Name` with its `@property` lines is a type alias with
+  members: each property's type, `[optional]`, `[name=default]` (as
+  `oc:initializer`) and description. A typedef is importable, so
+  `const { Address: Addr } = require("./common")` links to it.
+- **One import node per imported name.**
+  - `import Def, { A, B as C } from "m"` is three imports: `default`, `A`,
+    and `B` aliased `C`. `const { A, B: C } = require("m")` is two.
+  - Each import states the name it takes from its module (`oc:importedName`);
+    Python's and Rust's imports state it too.
+  - TypeScript and JavaScript import IRIs change accordingly.
+- **Rust fields state what their type names.**
+  - Each field gets its wrappers outer to inner (`Option` is optional;
+    `Vec`, the sets, arrays and slices are list; `HashMap` and `BTreeMap`
+    are map; `&`, `Box`, `Rc` and `Arc` are pointer) and the path inside
+    them.
+  - A struct, enum, trait or type alias of the repository is linked by the
+    call resolver's own `use` and module resolution, read in the module the
+    struct is declared in (inline `mod`s included). The `use` the path is
+    written through is linked too.
+  - A `cfg` choice links to neither alternative: two declarations of one
+    name, or a repository type against an outside one.
+  - Type aliases of one name in one file (`cfg` alternatives) are now two
+    nodes, not one with merged facts.
+  - Measured against rust-analyzer on fd, ripgrep, bat and tokio: 907 links,
+    none wrong.
+
+## 0.11 — record types read whole, identities that survive edits
+
+- **Every named type keeps its doc comment as written**, marker lines
+  included. Type aliases had lost theirs in every language: a Go
+  `type Mode string` above `+kubebuilder:validation:Enum=a;b` had no
+  documentation.
+- **Members carry their place** (`code:filePath`, `code:startLine`,
+  `code:endLine`), and **values keep their initializer as written**
+  (`oc:initializer`, up to 4096 bytes, `oc:initializerTruncated` beyond).
+  The Python, TypeScript and Rust parsers no longer clip or flatten values.
+  `diff` now sees a changed value: requests 2.33.1's header-validation fix
+  (`$` → `\Z`) shows as four changed constants.
+- **Go fields state what their type names.**
+  - Each field gets the wrappers its declared type carries, outer to inner
+    (`oc:typeShape`: pointer, list, map), and the name inside (`oc:baseType`).
+  - When the scanned tree declares that name, the field links to the
+    declaration (`oc:typeRef`), and to the import it is written through
+    (`oc:typeVia`).
+  - Names resolve by Go's rules: the field's package, its imports, dot
+    imports, and the `go.mod` owning an import path, nested modules included.
+    A struct's type parameter is never a package type.
+  - Every Go file links to its `go.mod` (`oc:inModule`, `oc:modulePath`).
+  - Measured against `go/types` on six repositories: of 5,420 fields naming a
+    type the repository declares, every one links to that declaration and none
+    is missed. The shapes of 14,530 fields agree.
+- **Go declarations keep what controller-gen reads.**
+  - Each declaration keeps the comment groups above its doc (`oc:precededBy`
+    → `oc:Comment`, with their lines), such as the `+genclient` and
+    `+kubebuilder:resource` block above a CRD type.
+  - Each declaration states where its doc sits (`oc:docStartLine`,
+    `oc:docEndLine`).
+  - A spec in a `type ( … )` or `const ( … )` group without its own doc takes
+    the group's.
+  - A dot import keeps its alias `.`.
+  - Files say whether they are tests (`oc:isTest`) or generated
+    (`oc:isGenerated`).
+- **One import node per import.** A path imported twice in one file (two
+  aliases, two `cfg` branches, two TypeScript statements) was one node with
+  merged facts. It is now one node per import.
+- **No line in any identity.** Two definitions of one name in one file were
+  told apart by their start line (`send~L634`), so any edit above them changed
+  their IRI, their parameters' IRIs and the IRIs of the outside symbols that
+  listed them, and `diff` and `impact` reported them as removed and added.
+  Every language but C was affected; Python most (methods of one name in
+  several classes, functions nested in tests). Now:
+  - a name used once in its file keeps its plain IRI;
+  - when several definitions share a name, each is named by what holds it
+    (`send~HTTPAdapter`, `cli~test_basic`, `new~inherent-for-Point`);
+  - a name still shared after that gets an ordinal in order of appearance
+    (`x~C~2`).
+
+  On 14 repositories in five languages, the new graph is the old one with
+  only those IRIs renamed: the same triples and the same call edges. Go and C
+  graphs without such names are byte-identical.
+- **`diff` compares a call to an outside symbol by the name it calls.** A
+  symbol's IRI also says which functions it may be, so a new method of that
+  name anywhere re-keyed it, and every caller showed as changed. Those callers
+  are no longer listed; the new method is, and `impact` lists them as its
+  possible callers.
+
+  Together, the two changes shrink the diffs of consecutive releases. Each
+  line shows the entities reported before → after; the rest is real change:
+
+  - requests 2.33.0→2.33.1: 130 → 5
+  - flask 3.1.2→3.1.3: 501 → 52
+  - click 8.5.0→8.5.1: 3,006 → 489
+  - fd 10.5.1→10.5.2: 26 → 13
+- **Explorer: what the panel's *draw* button puts on the canvas keeps its
+  change.** In a comparison (`serve --compare`), entities drawn from a panel
+  group were coloured unchanged until selected; now they are ringed as
+  changed, added or removed from the start. An end-to-end test covers it.
+- **Documentation**: a short README for newcomers, and `docs/` with
+  install, usage (every command run on a real project, with its output and
+  screenshots of the explorer), output (what the graph holds, and how accurate
+  it is), reference (the former README's detail) and development. The
+  Ontology Mappings and Namespace Prefixes sections now match the graphs
+  ontosys writes.
+- **`serve --port` has no short form.** `-p` was both `--port` and the global
+  `--path`: a debug build panicked on `ontosys serve`, and in a release build
+  `serve -p` meant the port. `-p` is now `--path` in every command. A test
+  checks the whole command-line definition.
+- `build --help` lists every language (`c`, `go` were missing).
+
+## 0.10 — every language read with tree-sitter, and its calls
+
+- **Go** (`.go`) is read with tree-sitter: package clause, imports, functions,
+  methods (grouped per file and receiver type), structs with fields, embedded
+  fields and tags, interfaces and embedded interfaces, defined types and
+  aliases, constants and variables, generics — each with its real span. New
+  predicate `code:isEmbedded` (on a `Field`); struct tags are `code:hasAttribute`
+  on the field. The Go commit changed no other language's graph; the changes to
+  Rust, Python, TypeScript and JavaScript are listed below.
+- **Go complexity**: a Go profile for the engine (cyclomatic, cognitive,
+  loops with their header parts, calls, exits, closures), loop bounds for
+  `for` and `range` forms, fan-in, fan-out and call cycles. A method recurses
+  through its receiver, not by bare name.
+- **Go call edges** (`code:calls`, new in graph.nt): a call the source settles
+  (a function of the same package, a function of an imported package that lives
+  in the repository, a method on the method's own receiver) is an edge to that
+  function; a call it does not settle points at a `code:ExternalSymbol`, which
+  lists the repository methods it may be as `code:candidates` and links to none.
+  The source writes the type of a method's receiver as a parameter, `var`,
+  literal, `new`, assertion, struct field (embedded fields too), the declared
+  result of a function or method, or the element of what a `range` or an
+  index reads: that settles the method, a promoted one, a field that holds a
+  function, a type outside the repository, or the implementers of an
+  interface (candidates, never linked). `go.mod` files are read and are
+  inputs of the build. New terms
+  `code:calls`, `code:ExternalSymbol`, `code:candidates` in `ontology/code.ttl`.
+  Rust, JS/TS and C state no `code:calls` yet.
+- **`ontosys diff` for every language.** An entity of any class has its own
+  section (functions, structs and classes, enums, traits and interfaces, type
+  aliases, constants, variables, imports, fields, parameters, modules, files)
+  instead of "other (count only)"; the line and column facts of the non-C
+  graph are ignored, so a comment added above a function no longer changes it;
+  a function that changed file with the same name and `oc:definitionSha256` is
+  a move; `--json` gains `file`, `parent` and a `moves` list. The terms
+  ontosys owns print with prefixes (`co:`, `code:`, `oc:`): a C report shows
+  `code changed` for `oc:definitionSha256` and `oc:statementCount` for the
+  full IRI it used to print. Nothing else in a C report moves.
+- **Python is read with tree-sitter** (it was line-based). Classes, functions
+  and methods now have real end lines (to the last statement, as `ast` says)
+  and the docstring they contain (the line reader gave a docstring to the
+  *next* definition); parameters, return types and multi-line decorators are
+  whole; every name an import binds is its own import (`import a, b`,
+  `from m import (p, q)`, `from __future__ import …`); a keyword argument of a
+  class (`metaclass=M`) is no longer a base. Names, kinds and IRIs of
+  definitions and module-level bindings are unchanged: on four repositories
+  (21,000 functions in one) no function, class, constant or variable is lost,
+  and the entities lost are imports and parameters the line reader got
+  wrong (`import x  # comment`, `t.Any]`, `*`). Measured against Python's own
+  `ast`: every definition, span, import and binding matches on three
+  repositories.
+- **TypeScript and JavaScript are read with tree-sitter** (they were line-based,
+  and never saw a class method). Methods, accessors, constructors and the functions
+  that variables, object properties and class fields hold are declared, with real
+  end lines and JSDoc; every import form is an import (a multi-line
+  `import {\n  a,\n} from 'x'` was one named `{`), and `export … from` and
+  `require` are too; a function-local `const` is no longer a module constant,
+  `export type { … }` is no longer a type alias named `{`. Names, kinds and IRIs of
+  classes, interfaces, type aliases, enums, functions and module constants are
+  unchanged: nothing of those is lost; what is lost is the line reader's mistakes
+  (7,939 function-local constants on opentelemetry-js, 229 non-functions read as
+  functions). Measured against TypeScript's own parser: every declaration, span,
+  import and binding matches on four repositories, and the complexity scan's
+  functions that found no declaration (60% of TypeScript functions on
+  opentelemetry-js, 17% on a mixed repository) now all have one.
+- **Rust is read with tree-sitter** (it was line-based, and never saw a field, a
+  variant, a `static`, a type alias, a macro, or where anything ends). Structs with
+  their fields (a tuple's by position), enums with their variants, traits (their
+  associated types), impl blocks, functions and methods with real spans, generics,
+  parameters, return type and modifiers, every `use` as one statement (a multi-line
+  `use a::{\n    b,\n}` was one named `a::{`), `mod`, `const`, `static`, type aliases,
+  `macro_rules!` (now with a location and its doc), doc comments and attributes.
+  Items a macro declares are read: `cfg_net! { pub fn f() {} }`,
+  `thread_local! { … }`, a closure given to a macro call, and what a
+  `macro_rules!` template declares without naming it by a fragment. Names, kinds and
+  IRIs of functions, structs, enums, traits, constants, modules and imports are
+  unchanged; what changes is the line reader's mistakes: an impl with generics
+  (`impl<T> Foo<T>`) was named `inherent-for-` and is `inherent-for-Foo`. Measured
+  against `syn` on five repositories: every declaration, span, field, variant and
+  macro `syn` sees agrees, and what it cannot open (a closure given to a macro call,
+  a template) is declared besides. Kept / fixed / lost on those: 79 declarations the old reader had are
+  gone: 45 are `fn $name()` of a template (no function), 28 are in a comment or a
+  string, 3 are in a DSL (`quote!`, `proptest!`), 3 are methods of a type a template
+  names by a fragment. New: fields, variants, statics, type aliases, macros,
+  associated types, and every declaration in a multi-line construct.
+- **C states `code:calls`** beside `cx:calls` (which is unchanged), so one query
+  traces calls across every language. A call links only where C's linking makes
+  the definition certain: the caller's translation unit (the file, a `.c` file it
+  includes, a header's `static inline` it includes through its headers, unless
+  under `#if` while another definition could be linked), else the one definition
+  with external linkage; two or more are candidates (`cx:calls` keeps its
+  nearest-directory guess). `impact` and `claims` read `code:calls` on a C graph
+  that states them, and so does the complexity model: fan-in, fan-out, cycles and
+  growth estimates of C now rest on `code:calls`'s answer (a call `cx:calls`
+  guesses is ambiguous; a macro is the call only where the file sees it, object-like
+  aliases included; a call in a macro body is read from the macro's file). On Lua
+  16 more functions have exact bounds; on Redis 122 more and 65 fewer, and 8 bounds
+  move from O(1) to O(n) that a macro of an unincluded header had stood for.
+  Measured against clang on Lua and Redis: of 14,206 edges within a translation
+  unit none is wrong.
+- **Rust call edges** (`code:calls`, as for Go): a call the source settles (a
+  function of the module or nested in the caller, a name `use` brings through the
+  module tree, globs, re-exports and workspace crates, `Type::f()` and `Self::f()`
+  found the way Rust finds them, and `x.m()` where the source writes the type of
+  `x`: `self`, a parameter, a `let`, a field, a return type, through `?`, `Box`,
+  `Rc`, `Arc`) is an edge; a call on a generic, `impl Trait` or `dyn Trait` lists
+  the impls as candidates and links to none. Code inside macros is read where it
+  reads as code: the complexity scan now gives facts to functions an item macro
+  declares (`cfg_rt! { pub fn spawn() }`), with the file's lines. Measured against
+  rust-analyzer on five repositories: of 19,218 judged edges none is wrong (one
+  disagreement is a file rust-analyzer reads as cfg-disabled); 73% to 96% of
+  rust-analyzer's edges are ours.
+- **Python call edges** (`code:calls`, as for Go): a call the source settles
+  (a function of the module, a nested function, an imported name, a class
+  constructor through its bases, `self.m()`, `super().m()`, `Class.m()`, and
+  `obj.m()` where the source writes the type of `obj`) is an edge; a call it
+  does not settle points at an external symbol listing the candidates. Fan-in,
+  fan-out, cycles and the growth estimates read the same answer. Measured
+  against `jedi`: of 5,731 judged edges on four repositories none is wrong.
+  A method on a value of unwritten type used to be linked when the method's
+  name was unique in the repository; it is now a candidate.
+- **JavaScript and TypeScript call edges** (`code:calls`, as for Go and Python):
+  a call the source settles (a function of the module, a nested function, an
+  imported name through `import`, `require` and any chain of re-exports, a
+  package of the repository through its `package.json`, a constructor through
+  `extends`, `this.m()`, `super.m()`, `Class.m()`, and `obj.m()` where the source
+  writes the type of `obj`) is an edge; a call it does not settle points at an
+  external symbol listing the candidates, and a call on an interface lists its
+  implementers and links to none. Measured against the TypeScript compiler on
+  three repositories: all 2,316 edges are functions the compiler names; 95.7% of
+  the compiler's edges on the largest are ours. A method on a value of unwritten
+  type used to be linked when the method's name was unique in the repository; it
+  is now a candidate.
+- **`ontosys claims`**: the claims doc comments make (complexity, recursion,
+  deprecation; for Go, `returns an error` and `panics`), each checked against
+  the graph: confirmed, contradicted (only when the facts prove the opposite),
+  or unknown with the reason. **`impact --meaning`** says which claims a change
+  breaks or fixes and which documents name each changed function (by issue
+  number, code-formatted name or path).
+- **`ontosys impact OLD NEW`**: for every function two builds differ in, the
+  functions that call it, nearest first (`--hops`, `--max`), each marked when
+  the change touched it too, and the functions that may call it through a
+  value of unwritten type. Stated for every language ontosys reads.
+  `--history` adds the commits behind each changed function's lines (git
+  blame in the old repository: date, subject, body without trailers or
+  addresses, `#123` references, line count; no author is read).
+- `diff`: a function whose IRI moved only because its line did (two of one
+  name in a file) is a shift, not a move and not a change.
+- A `vendor/` directory holding `modules.txt` is skipped.
+- tree-sitter-go 0.25 does not know Go 1.26's `new(value)`; such a file is
+  read a second time with the call renamed (see Known Limitations).
+- Loop classification and the cognitive-nesting rule take new, optional
+  per-grammar hooks; the other grammars' results are unchanged.
+- `ontosys init` lists `go` among the default languages. An existing
+  `config.json` keeps the languages it names: add `"go"` to read Go.
+
+## 0.9 — generic, with function complexity
+
+- **No project-specific code.** The PostgreSQL grounding layer is removed
+  (`pg:`/`pgcat:` terms, its views in serve, diff and the explorer). The C
+  prepass derives loop and erased macros from the scanned tree's own
+  `#define`s; C call resolution uses paths only. Any repository, or a
+  carved-out part of one, builds the same way.
+- **Complexity** for C, Rust, Python, JavaScript, TypeScript and TSX:
+  structure per function in graph.nt; call graph, growth estimates (upper
+  and lower classes read from the syntax, each with the assumptions it rests
+  on and every unknown with its reason; see Known Limitations), loops,
+  blockers, findings and claims in the new `data/complexity.nt`; the
+  vocabulary and SHACL shapes in `ontology/code.ttl`; a cost catalog
+  (callbacks and growing arguments included) with a per-repository overlay
+  that may state the repository's own functions and macros; an unlock list,
+  the overlay's and claims' sha256 and per-phase timings in build-meta.
+- **`ontosys survey`**: read every `.ontosys/` on a machine into a private
+  ledger; progression report; rebuild in a temporary clone.
+- build-meta names the ontosys commit that wrote it.
+- C: `#define`s are extracted from `.c` files too; function-pointer
+  parameters keep their names.
+
+## 0.8
+
+- Line-based parsers no longer claim an end line they do not know.
+- build-meta records `git_head`, `git_dirty`, `graph_sha256`,
+  `inputs_sha256` and `unparsed_by_extension`; `data/inputs.sha256` lists
+  every file the build read.
+
+## 0.7
+
+- Non-C IRIs are file-scoped and percent-encoded; a build refuses to write a
+  graph a strict N-Triples loader would refuse.
+- Email addresses in literals can be redacted.

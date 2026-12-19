@@ -1,0 +1,66 @@
+[package]
+name = "ontosys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Multi-language code knowledge graph system - extracts semantic information from repositories into RDF"
+readme = "../../README.md"
+keywords = ["rdf", "knowledge-graph", "ast", "code-analysis", "ontology"]
+categories = ["development-tools"]
+# The release-binary installer is not part of the library.
+exclude = ["install.sh"]
+
+[dependencies]
+# NOTE: C is parsed with tree-sitter (src/lang_c/); Rust/Python/TypeScript are
+# still line-based (src/parser/). RDF is emitted by hand (src/ontology/triples.rs).
+# Re-add a crate in the same commit that first uses it.
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Error handling
+anyhow = "1.0"
+
+# Utilities
+ignore = "0.4"
+# timestamps in build-meta, docs.json, config.json and the survey ledger (UTC only)
+jiff = { version = "1.1", default-features = false, features = ["std"] }
+rayon = "1.10"
+# the build journal's peak memory (getrusage)
+libc = "0.2"
+
+# Type-level programming utilities (src/pipeline/states.rs)
+frunk = "0.5"
+
+# C syntax trees (src/lang_c/) and project grounding sources (src/grounding/)
+tree-sitter = "0.27.0"
+tree-sitter-c = "0.24.2"
+# Complexity for the other languages (src/complexity/profiles/)
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+# Go syntax trees (src/parser/go_parser.rs) and Go's complexity profile
+tree-sitter-go = "0.25.0"
+# the query store (src/commands/store.rs) and canonical N-Triples
+oxigraph = { version = "0.5", default-features = false }
+# build-meta digests: graph_sha256, inputs_sha256
+sha2 = "0.11"
+
+[dev-dependencies]
+tempfile = "3.14"
+pretty_assertions = "1.4"
+# the dev probes (examples/ts_probe.rs, ts_region.rs) and the survey tests
+walkdir = "3.1"
+
+[[example]]
+name = "ingest_repo"
+path = "examples/ingest_repo.rs"
+
+[[example]]
+name = "type_state_demo"
+path = "examples/type_state_demo.rs"

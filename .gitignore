@@ -34,15 +34,15 @@ build/
 # Private working documents (SPEC*) are never tracked.
 SPEC*
 # ...but on a case-insensitive file system SPEC* also matches test fixtures named spec.*
-!tests/fixtures/**/spec.*
+!cli/tests/fixtures/**/spec.*
 # The docs layer embeds every .md verbatim (SPEC* included) into
 # .ontosys/data/docs.json, so the graph output stays untracked too.
 .ontosys/
 
 # UI test tooling
-tests/ui/node_modules/
-tests/ui/test-results/
-tests/ui/playwright-report/
+web/tests/ui/node_modules/
+web/tests/ui/test-results/
+web/tests/ui/playwright-report/
 
 # Private working notes (catalog cards, drafts), as in sporaxis.
 _WIP/

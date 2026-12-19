@@ -26,10 +26,16 @@ jobs:
       - run: cargo fmt --all --check
         continue-on-error: true # formatting is not yet clean across the tree
 
-      - run: cargo test --locked --all-targets
+      - run: cargo test --locked --workspace --all-features --all-targets
+
+      # The default build: the library and the command line, without the explorer.
+      - run: cargo check --locked --all-targets
+
+      # What crates.io would receive: packaged on its own and built from the package.
+      - run: cargo package --locked -p ontosys
 
   # Explorer UI: pure decision logic (node:test) + end-to-end against `ontosys serve`
-  # on the fixture graph (tests/fixtures). API contract tests run in `test` above.
+  # on the fixture graph (web/tests/fixtures). API contract tests run in `test` above.
   ui:
     runs-on: ubuntu-22.04
     steps:
@@ -42,21 +48,21 @@ jobs:
         with:
           cache-on-failure: true
 
-      - run: cargo build --release --locked --bin ontosys
+      - run: cargo build --release --locked -p ontosys-cli --features web --bin ontosys
 
       - uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: UI logic (unit)
-        run: node --test tests/ui/logic.test.cjs
+        run: node --test web/tests/ui/logic.test.cjs
 
       - name: Install Playwright
-        working-directory: tests/ui
+        working-directory: web/tests/ui
         run: npm ci && npx playwright install --with-deps chromium
 
       - name: UI end-to-end
-        working-directory: tests/ui
+        working-directory: web/tests/ui
         env:
           CI: "1"
         run: npx playwright test --reporter=line

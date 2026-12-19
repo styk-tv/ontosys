@@ -1,0 +1,24 @@
+[package]
+name = "ontosys-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "The ontosys explorer: a local web server over a built code knowledge graph"
+publish = false
+
+[dependencies]
+ontosys = { path = "../lib/rust" }
+anyhow = "1.0"
+serde_json = "1.0"
+oxigraph = { version = "0.5", default-features = false }
+axum = "0.8"
+tower-http = { version = "0.7", features = ["cors"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net"] }
+open = "5"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

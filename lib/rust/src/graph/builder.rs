@@ -1,0 +1,1522 @@
+//! # Graph Builder
+//!
+//! Transforms AST nodes into RDF triples following CodeOntology mappings.
+//!
+//! ## Ontology Mappings
+//!
+//! | Rust Construct | RDF Class              | Properties                    |
+//! |----------------|------------------------|-------------------------------|
+//! | struct         | code:Struct            | hasField, visibility          |
+//! | enum           | code:Enum              | hasVariant, visibility        |
+//! | trait          | code:Trait             | hasMethod, supertraits        |
+//! | impl           | code:Implementation    | implements, forType           |
+//! | fn             | co:Function            | hasParameter, returnType      |
+//! | mod            | co:Module              | contains, visibility          |
+//! | use            | code:Import            | importPath, importAlias       |
+
+use crate::ontology::*;
+use crate::parser::*;
+use crate::pipeline::PipelineError;
+
+/// Builder for constructing RDF graphs from AST nodes
+pub struct GraphBuilder {
+    project_id: String,
+    triples: TripleSet,
+    /// Files already given a File node
+    files_emitted: std::collections::HashSet<String>,
+    /// IRIs already minted for definitions, so two definitions never share one
+    claimed: std::collections::HashSet<String>,
+    /// Per file, the definitions that can hold another one (classes, impl
+    /// blocks, traits, modules, functions), with their spans
+    holders: std::collections::HashMap<String, Vec<Holder>>,
+    /// IRIs that more than one definition would take (from a counting pass)
+    shared: std::collections::HashSet<String>,
+    /// In the counting pass: how many definitions take each IRI
+    counting: Option<std::collections::HashMap<String, usize>>,
+}
+
+/// The most of an initializer's text the graph keeps.
+const INITIALIZER_MAX: usize = 4096;
+
+/// A definition that can hold others: its name and where it starts and ends
+/// (line, column).
+struct Holder {
+    name: String,
+    start: (usize, usize),
+    end: (usize, usize),
+}
+
+/// What an impl block is called: its trait (or `inherent`) and its type.
+fn impl_name(node: &ImplNode) -> String {
+    format!(
+        "{}-for-{}",
+        node.trait_name.as_deref().unwrap_or("inherent"),
+        node.self_type.as_deref().unwrap_or("unknown")
+    )
+}
+
+fn file_key(loc: &SourceLocation) -> String {
+    loc.file.to_string_lossy().replace('\\', "/")
+}
+
+/// Every definition that can hold another, per file. A definition without a
+/// known end holds nothing.
+fn holders_of(nodes: &[AstNode]) -> std::collections::HashMap<String, Vec<Holder>> {
+    fn add(out: &mut std::collections::HashMap<String, Vec<Holder>>, name: String, loc: Option<&SourceLocation>) {
+        let Some(loc) = loc else { return };
+        let Some(end_line) = loc.end_line else { return };
+        out.entry(file_key(loc)).or_default().push(Holder {
+            name,
+            start: (loc.start_line, loc.start_column),
+            end: (end_line, loc.end_column),
+        });
+    }
+    fn walk(out: &mut std::collections::HashMap<String, Vec<Holder>>, nodes: &[AstNode]) {
+        for node in nodes {
+            match node {
+                AstNode::Module(m) => {
+                    add(out, m.name.clone(), m.location.as_ref());
+                    walk(out, &m.items);
+                }
+                AstNode::Struct(s) => add(out, s.name.clone(), s.location.as_ref()),
+                AstNode::Enum(e) => add(out, e.name.clone(), e.location.as_ref()),
+                AstNode::Trait(t) => {
+                    add(out, t.name.clone(), t.location.as_ref());
+                    for item in &t.items {
+                        if let TraitItem::Method(f) = item {
+                            add(out, f.name.clone(), f.location.as_ref());
+                        }
+                    }
+                }
+                AstNode::Impl(i) => {
+                    add(out, impl_name(i), i.location.as_ref());
+                    for item in &i.items {
+                        if let ImplItem::Method(f) = item {
+                            add(out, f.name.clone(), f.location.as_ref());
+                        }
+                    }
+                }
+                AstNode::Function(f) => add(out, f.name.clone(), f.location.as_ref()),
+                _ => {}
+            }
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    walk(&mut out, nodes);
+    out
+}
+
+impl GraphBuilder {
+    pub fn new(project_id: impl Into<String>) -> Self {
+        Self {
+            project_id: project_id.into(),
+            triples: TripleSet::new(),
+            files_emitted: std::collections::HashSet::new(),
+            claimed: std::collections::HashSet::new(),
+            holders: std::collections::HashMap::new(),
+            shared: std::collections::HashSet::new(),
+            counting: None,
+        }
+    }
+
+    /// The parent for a top-level node: the file it was read from, so the same
+    /// name defined in two files is two nodes. A node with no location hangs
+    /// off the project.
+    fn file_scope(&mut self, project_iri: &Iri, loc: Option<&SourceLocation>) -> Iri {
+        let Some(loc) = loc else { return project_iri.clone() };
+        let path = loc.file.to_string_lossy().replace('\\', "/");
+        let iri = Iri::new(format!("{}/file/{}", project_iri.as_str(), iri_segment(&path)));
+        if self.files_emitted.insert(path.clone()) {
+            let language = match path.rsplit('.').next().unwrap_or("") {
+                "rs" => "Rust",
+                "py" => "Python",
+                "ts" | "tsx" => "TypeScript",
+                "js" | "jsx" | "mjs" | "cjs" => "JavaScript",
+                "go" => "Go",
+                _ => "",
+            };
+            // Go names its tests: `_test.go`
+            if language == "Go" && path.ends_with("_test.go") {
+                self.triples.add(Triple::new(iri.clone(), OC.iri("isTest"), Literal::boolean(true)));
+            }
+            let file = File { iri: iri.clone(), path, language: language.to_string() };
+            self.triples.extend(file.to_triples());
+            self.triples.add(Triple::new(project_iri.clone(), containment::has_file(), iri.clone()));
+        }
+        iri
+    }
+
+    /// Make `iri` unique among definitions, never by line, so code that only
+    /// moves within its file keeps its identity. An IRI one definition takes
+    /// is kept. When several would take it, each is named by what holds it
+    /// (`send~HTTPAdapter`, `cli~test_basic`, `new~inherent-for-Point`); one
+    /// that nothing holds keeps the IRI; what is still shared (a getter and a
+    /// setter, a redefinition) gets an ordinal in order of appearance (`~2`).
+    fn claim(&mut self, iri: Iri, loc: Option<&SourceLocation>) -> Iri {
+        let base = iri.as_str().to_string();
+        if let Some(counts) = self.counting.as_mut() {
+            let n = counts.entry(base.clone()).or_insert(0);
+            *n += 1;
+            return if *n == 1 { iri } else { Iri::new(format!("{base}~{n}")) };
+        }
+        let first = match loc.filter(|_| self.shared.contains(&base)).and_then(|l| self.holder_of(l)) {
+            Some(holder) => format!("{base}~{}", iri_segment(&holder)),
+            None => base,
+        };
+        let mut candidate = first.clone();
+        let mut n = 2;
+        while !self.claimed.insert(candidate.clone()) {
+            candidate = format!("{first}~{n}");
+            n += 1;
+        }
+        Iri::new(candidate)
+    }
+
+    /// The innermost definition that holds the one at `loc` (not itself).
+    fn holder_of(&self, loc: &SourceLocation) -> Option<String> {
+        let at = (loc.start_line, loc.start_column);
+        self.holders
+            .get(&file_key(loc))?
+            .iter()
+            .filter(|h| h.start != at && h.start <= at && at <= h.end)
+            .max_by_key(|h| h.start)
+            .map(|h| h.name.clone())
+    }
+
+    /// Build a graph from a collection of AST nodes
+    pub fn build_from_ast(mut self, nodes: &[AstNode]) -> Result<TripleSet, PipelineError> {
+        // A counting pass finds the IRIs that more than one definition would take.
+        let mut probe = GraphBuilder::new(self.project_id.clone());
+        probe.counting = Some(std::collections::HashMap::new());
+        probe.emit(nodes)?;
+        let counts = probe.counting.take().unwrap_or_default();
+        self.shared = counts.into_iter().filter(|(_, n)| *n > 1).map(|(iri, _)| iri).collect();
+        self.holders = holders_of(nodes);
+        self.emit(nodes)?;
+        Ok(self.triples)
+    }
+
+    fn emit(&mut self, nodes: &[AstNode]) -> Result<(), PipelineError> {
+        // Create the project entity
+        let project = Project::new(&self.project_id, &self.project_id);
+        self.triples.extend(project.to_triples());
+
+        // Process each top-level AST node
+        for node in nodes {
+            let scope = self.file_scope(&project.iri, node.location());
+            self.process_node(node, &scope)?;
+        }
+        Ok(())
+    }
+
+    fn process_node(&mut self, node: &AstNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        match node {
+            AstNode::Module(m) => self.process_module(m, parent_iri),
+            AstNode::Use(u) => self.process_use(u, parent_iri),
+            AstNode::Struct(s) => self.process_struct(s, parent_iri),
+            AstNode::Enum(e) => self.process_enum(e, parent_iri),
+            AstNode::Trait(t) => self.process_trait(t, parent_iri),
+            AstNode::Impl(i) => self.process_impl(i, parent_iri),
+            AstNode::Function(f) => self.process_function(f, parent_iri),
+            AstNode::Const(c) => self.process_const(c, parent_iri),
+            AstNode::Static(s) => self.process_static(s, parent_iri),
+            AstNode::TypeAlias(t) => self.process_type_alias(t, parent_iri),
+            AstNode::Macro(m) => self.process_macro(m, parent_iri),
+        }
+    }
+
+    fn process_module(&mut self, node: &ModuleNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let module = Module::new(parent_iri, &node.name)
+            .with_visibility(convert_visibility(&node.visibility));
+
+        let module_iri = module.iri.clone();
+
+        // A generated file says so in its header; the flag goes on the file.
+        if node.is_generated {
+            self.triples.add(Triple::new(parent_iri.clone(), OC.iri("isGenerated"), Literal::boolean(true)));
+        }
+
+        // Add type and basic triples
+        self.triples.extend(module.to_triples());
+
+        // Add containment relationship
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_submodule(),
+            module_iri.clone(),
+        ));
+
+        // Add documentation if present
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                module_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Add location if present
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&module_iri, loc);
+        }
+
+        // Process child items
+        for item in &node.items {
+            self.process_node(item, &module_iri)?;
+        }
+
+        Ok(())
+    }
+
+    fn process_use(&mut self, node: &UseNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let mut import = Import::new(parent_iri, &node.path);
+        // one statement importing several names is several imports
+        if let Some(key) = &node.key {
+            import.iri = Import::new(parent_iri, key).iri;
+        }
+        // a path imported twice in one file (two aliases, two cfg branches) is two imports
+        import.iri = self.claim(import.iri.clone(), node.location.as_ref());
+        let import_iri = import.iri.clone();
+
+        self.triples.extend(import.to_triples());
+
+        // Add containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_import(),
+            import_iri.clone(),
+        ));
+
+        // Add glob marker if present
+        if node.is_glob {
+            self.triples.add(Triple::new(
+                import_iri.clone(),
+                CODE.iri("isGlobImport"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if let Some(name) = &node.imported_name {
+            self.triples.add(Triple::new(import_iri.clone(), OC.iri("importedName"), Literal::string(name)));
+        }
+
+        // Add alias if present
+        if let Some(alias) = &node.alias {
+            self.triples.add(Triple::new(
+                import_iri.clone(),
+                CODE.iri("importAlias"),
+                Literal::string(alias),
+            ));
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&import_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_struct(&mut self, node: &StructNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let mut strct = Struct::new(parent_iri, &node.name)
+            .with_visibility(convert_visibility(&node.visibility));
+        strct.iri = self.claim(strct.iri.clone(), node.location.as_ref());
+
+        let struct_iri = strct.iri.clone();
+
+        self.triples.extend(strct.to_triples());
+
+        // Add containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_struct(),
+            struct_iri.clone(),
+        ));
+
+        // Add tuple struct marker
+        if node.is_tuple {
+            self.triples.add(Triple::new(
+                struct_iri.clone(),
+                CODE.iri("isTupleStruct"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Add unit struct marker
+        if node.is_unit {
+            self.triples.add(Triple::new(
+                struct_iri.clone(),
+                CODE.iri("isUnitStruct"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Process generics
+        self.add_generics(&struct_iri, &node.generics);
+
+        // Process fields
+        for field in &node.fields {
+            self.process_field(field, &struct_iri)?;
+        }
+
+        // Add documentation
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                struct_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Add attributes
+        for attr in &node.attributes {
+            self.add_attribute(&struct_iri, attr);
+        }
+
+        // Add location
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&struct_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_enum(&mut self, node: &EnumNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let mut enm = Enum::new(parent_iri, &node.name)
+            .with_visibility(convert_visibility(&node.visibility));
+        enm.iri = self.claim(enm.iri.clone(), node.location.as_ref());
+
+        let enum_iri = enm.iri.clone();
+
+        self.triples.extend(enm.to_triples());
+
+        // Add containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_enum(),
+            enum_iri.clone(),
+        ));
+
+        // Process generics
+        self.add_generics(&enum_iri, &node.generics);
+
+        // Process variants
+        for (idx, variant) in node.variants.iter().enumerate() {
+            self.process_enum_variant(variant, &enum_iri, idx)?;
+        }
+
+        // Add documentation
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                enum_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Add location
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&enum_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_enum_variant(
+        &mut self,
+        variant: &EnumVariant,
+        enum_iri: &Iri,
+        index: usize,
+    ) -> Result<(), PipelineError> {
+        let variant_iri = Iri::new(format!("{}/variant/{}", enum_iri.as_str(), iri_segment(&variant.name)));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            variant_iri.clone(),
+            rdf::type_(),
+            CODE.iri("EnumVariant"),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            variant_iri.clone(),
+            rdfs::label(),
+            Literal::string(&variant.name),
+        ));
+
+        // Position
+        self.triples.add(Triple::new(
+            variant_iri.clone(),
+            CODE.iri("variantIndex"),
+            Literal::integer(index as i64),
+        ));
+
+        // Containment
+        self.triples.add(Triple::new(
+            enum_iri.clone(),
+            CODE.iri("hasVariant"),
+            variant_iri.clone(),
+        ));
+
+        // Discriminant
+        if let Some(disc) = &variant.discriminant {
+            self.triples.add(Triple::new(
+                variant_iri.clone(),
+                CODE.iri("discriminant"),
+                Literal::string(disc),
+            ));
+        }
+
+        // Documentation
+        if let Some(doc) = &variant.doc_comment {
+            self.triples.add(Triple::new(
+                variant_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Process variant fields
+        for field in &variant.fields {
+            self.process_field(field, &variant_iri)?;
+        }
+
+        Ok(())
+    }
+
+    fn process_trait(&mut self, node: &TraitNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let mut trt = Trait::new(parent_iri, &node.name)
+            .with_visibility(convert_visibility(&node.visibility));
+        trt.iri = self.claim(trt.iri.clone(), node.location.as_ref());
+
+        let trait_iri = trt.iri.clone();
+
+        // the type text as declared (a Go interface's `interface { … }`)
+        if let Some(t) = &node.declared_type {
+            self.triples.add(Triple::new(trait_iri.clone(), CODE.iri("aliasedType"), Literal::string(t)));
+        }
+
+        self.triples.extend(trt.to_triples());
+
+        // Add containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_trait(),
+            trait_iri.clone(),
+        ));
+
+        // Add unsafe marker
+        if node.is_unsafe {
+            self.triples.add(Triple::new(
+                trait_iri.clone(),
+                CODE.iri("isUnsafe"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Add auto marker
+        if node.is_auto {
+            self.triples.add(Triple::new(
+                trait_iri.clone(),
+                CODE.iri("isAutoTrait"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Process supertraits
+        for supertrait in &node.supertraits {
+            self.triples.add(Triple::new(
+                trait_iri.clone(),
+                reference::extends(),
+                Literal::string(supertrait), // Ideally would be an IRI
+            ));
+        }
+
+        // Process generics
+        self.add_generics(&trait_iri, &node.generics);
+
+        // Process trait items
+        for item in &node.items {
+            match item {
+                TraitItem::Method(f) => {
+                    self.process_function(f, &trait_iri)?;
+                }
+                TraitItem::Field(f) => {
+                    self.process_field(f, &trait_iri)?;
+                }
+                TraitItem::Type(t) => {
+                    self.process_associated_type(t, &trait_iri)?;
+                }
+                TraitItem::Const(c) => {
+                    self.process_const(c, &trait_iri)?;
+                }
+            }
+        }
+
+        // Add documentation
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                trait_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Add location
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&trait_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_impl(&mut self, node: &ImplNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        // Named by what it implements, not by a processing-order counter, so the
+        // IRI is stable across builds.
+        let impl_id = iri_segment(&impl_name(node));
+        let impl_iri = Iri::new(format!("{}/impl/{}", parent_iri.as_str(), impl_id));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            impl_iri.clone(),
+            rdf::type_(),
+            CODE.iri("Implementation"),
+        ));
+
+        // Self type
+        if let Some(self_type) = &node.self_type {
+            self.triples.add(Triple::new(
+                impl_iri.clone(),
+                CODE.iri("forType"),
+                Literal::string(self_type),
+            ));
+        }
+
+        // Trait impl
+        if let Some(trait_name) = &node.trait_name {
+            self.triples.add(Triple::new(
+                impl_iri.clone(),
+                reference::implements(),
+                Literal::string(trait_name),
+            ));
+        }
+
+        // Unsafe
+        if node.is_unsafe {
+            self.triples.add(Triple::new(
+                impl_iri.clone(),
+                CODE.iri("isUnsafe"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Negative impl (! impl)
+        if node.is_negative {
+            self.triples.add(Triple::new(
+                impl_iri.clone(),
+                CODE.iri("isNegativeImpl"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Process generics
+        self.add_generics(&impl_iri, &node.generics);
+
+        // Process impl items
+        for item in &node.items {
+            match item {
+                ImplItem::Method(f) => {
+                    self.process_function(f, &impl_iri)?;
+                }
+                ImplItem::Type(t) => {
+                    self.process_associated_type(t, &impl_iri)?;
+                }
+                ImplItem::Const(c) => {
+                    self.process_const(c, &impl_iri)?;
+                }
+            }
+        }
+
+        // Add location
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&impl_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_function(&mut self, node: &FunctionNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let mut func = Function::new(parent_iri, &node.name)
+            .with_visibility(convert_visibility(&node.visibility));
+        func.iri = self.claim(func.iri.clone(), node.location.as_ref());
+
+        let func_iri = func.iri.clone();
+
+        self.triples.extend(func.to_triples());
+
+        // Add containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_function(),
+            func_iri.clone(),
+        ));
+
+        // Add modifiers
+        if node.is_async {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                CODE.iri("isAsync"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if node.is_const {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                CODE.iri("isConst"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if node.is_unsafe {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                CODE.iri("isUnsafe"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if node.is_extern {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                CODE.iri("isExtern"),
+                Literal::boolean(true),
+            ));
+            if let Some(abi) = &node.abi {
+                self.triples.add(Triple::new(
+                    func_iri.clone(),
+                    CODE.iri("abi"),
+                    Literal::string(abi),
+                ));
+            }
+        }
+
+        // Return type
+        if let Some(ret_type) = &node.return_type {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                reference::return_type(),
+                Literal::string(ret_type),
+            ));
+        }
+
+        // Process generics
+        self.add_generics(&func_iri, &node.generics);
+
+        // Process parameters
+        for (index, param) in node.parameters.iter().enumerate() {
+            self.process_parameter(param, index, &func_iri)?;
+        }
+
+        // Process function calls (call graph)
+        for call in &node.body_calls {
+            self.process_function_call(call, &func_iri)?;
+        }
+
+        // Add documentation
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                func_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Add attributes
+        for attr in &node.attributes {
+            self.add_attribute(&func_iri, attr);
+        }
+
+        // Add location
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&func_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_parameter(&mut self, param: &ParameterNode, index: usize, func_iri: &Iri) -> Result<(), PipelineError> {
+        // Positional: the same signature yields the same IRIs in every build.
+        let param_iri = Iri::new(format!("{}/param/{}", func_iri.as_str(), index));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            param_iri.clone(),
+            rdf::type_(),
+            CO.iri("Parameter"),
+        ));
+
+        // Name
+        self.triples.add(Triple::new(
+            param_iri.clone(),
+            rdfs::label(),
+            Literal::string(&param.name),
+        ));
+
+        // Containment
+        self.triples.add(Triple::new(
+            func_iri.clone(),
+            containment::has_parameter(),
+            param_iri.clone(),
+        ));
+
+        // Type annotation
+        if let Some(ty) = &param.type_annotation {
+            self.triples.add(Triple::new(
+                param_iri.clone(),
+                CODE.iri("typeAnnotation"),
+                Literal::string(ty),
+            ));
+        }
+
+        // Self parameter
+        if param.is_self {
+            self.triples.add(Triple::new(
+                param_iri.clone(),
+                CODE.iri("isSelfParameter"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Mutable
+        if param.is_mutable {
+            self.triples.add(Triple::new(
+                param_iri.clone(),
+                CODE.iri("isMutable"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Reference
+        if param.is_reference {
+            self.triples.add(Triple::new(
+                param_iri.clone(),
+                CODE.iri("isReference"),
+                Literal::boolean(true),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn process_function_call(&mut self, call: &FunctionCall, caller_iri: &Iri) -> Result<(), PipelineError> {
+        // Create a call relationship
+        self.triples.add(Triple::new(
+            caller_iri.clone(),
+            reference::calls(),
+            Literal::string(&call.callee), // Ideally would resolve to an IRI
+        ));
+
+        Ok(())
+    }
+
+    fn process_field(&mut self, field: &FieldNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let field_entity = Field::new(parent_iri, &field.name)
+            .with_visibility(convert_visibility(&field.visibility));
+
+        let field_iri = field_entity.iri.clone();
+
+        self.triples.extend(field_entity.to_triples());
+
+        // Containment
+        self.triples.add(Triple::new(
+            parent_iri.clone(),
+            containment::has_field(),
+            field_iri.clone(),
+        ));
+
+        // Type annotation
+        if let Some(ty) = &field.type_annotation {
+            self.triples.add(Triple::new(
+                field_iri.clone(),
+                CODE.iri("typeAnnotation"),
+                Literal::string(ty),
+            ));
+        }
+
+        // Embedded field (Go): named by its type
+        if field.is_embedded {
+            self.triples.add(Triple::new(
+                field_iri.clone(),
+                CODE.iri("isEmbedded"),
+                Literal::boolean(true),
+            ));
+        }
+
+        // Documentation
+        if let Some(doc) = &field.doc_comment {
+            self.triples.add(Triple::new(
+                field_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        // Attributes (a Go struct tag)
+        for attr in &field.attributes {
+            self.add_attribute(&field_iri, attr);
+        }
+
+        if let Some(value) = &field.initializer {
+            self.add_initializer(&field_iri, value);
+        }
+
+        if field.is_optional {
+            self.triples.add(Triple::new(field_iri.clone(), OC.iri("isOptional"), Literal::boolean(true)));
+        }
+
+        if let Some(loc) = &field.location {
+            self.add_location_triples(&field_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_const(&mut self, node: &ConstNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let const_iri = self.claim(
+            Iri::new(format!("{}/const/{}", parent_iri.as_str(), iri_segment(&node.name))),
+            node.location.as_ref(),
+        );
+
+        // Type triple: a constant, or a module-level variable
+        self.triples.add(Triple::new(
+            const_iri.clone(),
+            rdf::type_(),
+            CODE.iri(if node.is_variable { "Variable" } else { "Constant" }),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            const_iri.clone(),
+            rdfs::label(),
+            Literal::string(&node.name),
+        ));
+
+        // Visibility
+        self.triples.add(Triple::new(
+            const_iri.clone(),
+            CODE.iri("visibility"),
+            Literal::string(visibility_to_string(&node.visibility)),
+        ));
+
+        // Type annotation
+        if let Some(ty) = &node.type_annotation {
+            self.triples.add(Triple::new(
+                const_iri.clone(),
+                CODE.iri("typeAnnotation"),
+                Literal::string(ty),
+            ));
+        }
+
+        // Documentation
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                const_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        if let Some(value) = &node.value {
+            self.add_initializer(&const_iri, value);
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&const_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    /// The text a value is initialized with, as written. Past
+    /// `INITIALIZER_MAX` bytes it is cut (at a character boundary) and marked
+    /// `initializerTruncated`, so a large table cannot swell the graph.
+    fn add_initializer(&mut self, iri: &Iri, value: &str) {
+        let mut end = value.len().min(INITIALIZER_MAX);
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.triples.add(Triple::new(iri.clone(), OC.iri("initializer"), Literal::string(&value[..end])));
+        if end < value.len() {
+            self.triples.add(Triple::new(iri.clone(), OC.iri("initializerTruncated"), Literal::boolean(true)));
+        }
+    }
+
+    fn process_static(&mut self, node: &StaticNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let static_iri = Iri::new(format!("{}/static/{}", parent_iri.as_str(), iri_segment(&node.name)));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            static_iri.clone(),
+            rdf::type_(),
+            CODE.iri("StaticVariable"),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            static_iri.clone(),
+            rdfs::label(),
+            Literal::string(&node.name),
+        ));
+
+        // Mutable
+        if node.is_mutable {
+            self.triples.add(Triple::new(
+                static_iri.clone(),
+                CODE.iri("isMutable"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&static_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_type_alias(&mut self, node: &TypeAliasNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        // two aliases of one name (cfg alternatives) are two nodes
+        let alias_iri = self.claim(Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name))), node.location.as_ref());
+
+        // Type triple
+        self.triples.add(Triple::new(
+            alias_iri.clone(),
+            rdf::type_(),
+            CODE.iri("TypeAlias"),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            alias_iri.clone(),
+            rdfs::label(),
+            Literal::string(&node.name),
+        ));
+
+        // Aliased type
+        self.triples.add(Triple::new(
+            alias_iri.clone(),
+            CODE.iri("aliasedType"),
+            Literal::string(&node.aliased_type),
+        ));
+
+        // Its doc comment as written, marker lines included
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(alias_iri.clone(), metadata::documentation(), Literal::string(doc)));
+        }
+
+        for field in &node.fields {
+            self.process_field(field, &alias_iri)?;
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&alias_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_macro(&mut self, node: &MacroNode, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let macro_iri = Iri::new(format!("{}/macro/{}", parent_iri.as_str(), iri_segment(&node.name)));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            macro_iri.clone(),
+            rdf::type_(),
+            CODE.iri("Macro"),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            macro_iri.clone(),
+            rdfs::label(),
+            Literal::string(&node.name),
+        ));
+
+        // Macro kind
+        if node.is_declarative {
+            self.triples.add(Triple::new(
+                macro_iri.clone(),
+                CODE.iri("isDeclarativeMacro"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if node.is_proc_macro {
+            self.triples.add(Triple::new(
+                macro_iri.clone(),
+                CODE.iri("isProcMacro"),
+                Literal::boolean(true),
+            ));
+        }
+
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(
+                macro_iri.clone(),
+                metadata::documentation(),
+                Literal::string(doc),
+            ));
+        }
+
+        if let Some(loc) = &node.location {
+            self.add_location_triples(&macro_iri, loc);
+        }
+
+        Ok(())
+    }
+
+    fn process_associated_type(&mut self, node: &AssociatedType, parent_iri: &Iri) -> Result<(), PipelineError> {
+        let type_iri = Iri::new(format!("{}/type/{}", parent_iri.as_str(), iri_segment(&node.name)));
+
+        // Type triple
+        self.triples.add(Triple::new(
+            type_iri.clone(),
+            rdf::type_(),
+            CODE.iri("AssociatedType"),
+        ));
+
+        // Label
+        self.triples.add(Triple::new(
+            type_iri.clone(),
+            rdfs::label(),
+            Literal::string(&node.name),
+        ));
+
+        // Bounds
+        for bound in &node.bounds {
+            self.triples.add(Triple::new(
+                type_iri.clone(),
+                CODE.iri("typeBound"),
+                Literal::string(bound),
+            ));
+        }
+
+        // Default
+        if let Some(default) = &node.default {
+            self.triples.add(Triple::new(
+                type_iri.clone(),
+                CODE.iri("defaultType"),
+                Literal::string(default),
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn add_generics(&mut self, parent_iri: &Iri, generics: &[GenericParam]) {
+        for (idx, generic) in generics.iter().enumerate() {
+            let generic_iri = Iri::new(format!(
+                "{}/generic/{}",
+                parent_iri.as_str(),
+                iri_segment(&generic.name)
+            ));
+
+            // Type triple
+            let type_class = match generic.kind {
+                GenericKind::Type => CODE.iri("TypeParameter"),
+                GenericKind::Lifetime => CODE.iri("LifetimeParameter"),
+                GenericKind::Const => CODE.iri("ConstParameter"),
+            };
+
+            self.triples.add(Triple::new(
+                generic_iri.clone(),
+                rdf::type_(),
+                type_class,
+            ));
+
+            // Label
+            self.triples.add(Triple::new(
+                generic_iri.clone(),
+                rdfs::label(),
+                Literal::string(&generic.name),
+            ));
+
+            // Position
+            self.triples.add(Triple::new(
+                generic_iri.clone(),
+                CODE.iri("position"),
+                Literal::integer(idx as i64),
+            ));
+
+            // Containment
+            self.triples.add(Triple::new(
+                parent_iri.clone(),
+                reference::has_type_parameter(),
+                generic_iri.clone(),
+            ));
+
+            // Bounds
+            for bound in &generic.bounds {
+                self.triples.add(Triple::new(
+                    generic_iri.clone(),
+                    CODE.iri("typeBound"),
+                    Literal::string(bound),
+                ));
+            }
+
+            // Default
+            if let Some(default) = &generic.default {
+                self.triples.add(Triple::new(
+                    generic_iri.clone(),
+                    CODE.iri("defaultValue"),
+                    Literal::string(default),
+                ));
+            }
+        }
+    }
+
+    fn add_location_triples(&mut self, subject: &Iri, loc: &SourceLocation) {
+        self.triples.add(Triple::new(
+            subject.clone(),
+            metadata::start_line(),
+            Literal::integer(loc.start_line as i64),
+        ));
+
+        if let Some(end_line) = loc.end_line {
+            self.triples.add(Triple::new(
+                subject.clone(),
+                metadata::end_line(),
+                Literal::integer(end_line as i64),
+            ));
+        }
+
+        self.triples.add(Triple::new(
+            subject.clone(),
+            metadata::start_column(),
+            Literal::integer(loc.start_column as i64),
+        ));
+
+        self.triples.add(Triple::new(
+            subject.clone(),
+            metadata::file_path(),
+            Literal::string(loc.file.to_string_lossy()),
+        ));
+
+        // Where the doc comment itself sits
+        if let Some((first, last)) = loc.doc_lines {
+            self.triples.add(Triple::new(subject.clone(), OC.iri("docStartLine"), Literal::integer(first as i64)));
+            self.triples.add(Triple::new(subject.clone(), OC.iri("docEndLine"), Literal::integer(last as i64)));
+        }
+
+        // The comment groups above the declaration's doc, nearest first: each
+        // its own node, so its lines say how far it sits from the declaration.
+        for (i, g) in loc.preceding.iter().enumerate() {
+            let c = Iri::new(format!("{}/comment/{}", subject.as_str(), i + 1));
+            self.triples.add(Triple::new(subject.clone(), OC.iri("precededBy"), c.clone()));
+            self.triples.add(Triple::new(c.clone(), rdf::type_(), OC.iri("Comment")));
+            self.triples.add(Triple::new(c.clone(), OC.iri("text"), Literal::string(&g.text)));
+            self.triples.add(Triple::new(c.clone(), metadata::start_line(), Literal::integer(g.start_line as i64)));
+            self.triples.add(Triple::new(c.clone(), metadata::end_line(), Literal::integer(g.end_line as i64)));
+            self.triples.add(Triple::new(c, metadata::file_path(), Literal::string(loc.file.to_string_lossy())));
+        }
+    }
+
+    fn add_attribute(&mut self, subject: &Iri, attr: &str) {
+        self.triples.add(Triple::new(
+            subject.clone(),
+            metadata::has_attribute(),
+            Literal::string(attr),
+        ));
+    }
+}
+
+// Helper functions
+
+fn convert_visibility(vis: &crate::parser::Visibility) -> crate::ontology::Visibility {
+    match vis {
+        crate::parser::Visibility::Private => crate::ontology::Visibility::Private,
+        crate::parser::Visibility::Public => crate::ontology::Visibility::Public,
+        crate::parser::Visibility::Crate => crate::ontology::Visibility::Crate,
+        crate::parser::Visibility::Super => crate::ontology::Visibility::Super,
+        crate::parser::Visibility::Restricted(_) => crate::ontology::Visibility::Restricted(),
+    }
+}
+
+fn visibility_to_string(vis: &crate::parser::Visibility) -> &'static str {
+    match vis {
+        crate::parser::Visibility::Private => "private",
+        crate::parser::Visibility::Public => "pub",
+        crate::parser::Visibility::Crate => "pub(crate)",
+        crate::parser::Visibility::Super => "pub(super)",
+        crate::parser::Visibility::Restricted(_) => "pub(in path)",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every named node can be placed: file, lines (finding: constants, statics,
+    /// type aliases and imports used to carry no location at all).
+    #[test]
+    fn every_named_node_carries_its_location() {
+        let at = |line| Some(SourceLocation::new("pkg/mod.py", line, 0, line, 10));
+        let nodes = vec![
+            AstNode::Const(ConstNode { name: "LIMIT".into(), visibility: crate::parser::Visibility::Public, type_annotation: None,
+                value: Some("10".into()), is_variable: false, doc_comment: None, location: at(3) }),
+            AstNode::Const(ConstNode { name: "logger".into(), visibility: crate::parser::Visibility::Public, type_annotation: Some("Logger".into()),
+                value: None, is_variable: true, doc_comment: None, location: at(4) }),
+            AstNode::Static(StaticNode { name: "COUNTER".into(), visibility: crate::parser::Visibility::Public, type_annotation: None,
+                is_mutable: true, doc_comment: None, location: at(5) }),
+            AstNode::TypeAlias(TypeAliasNode { name: "Id".into(), visibility: crate::parser::Visibility::Public, generics: vec![],
+                aliased_type: "u64".into(), doc_comment: None, location: at(6), fields: vec![] }),
+            AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1), imported_name: None, key: None }),
+        ];
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let facts = |label: &str| -> Vec<String> {
+            let subject = triples.iter().find(|t| t.predicate.as_str().ends_with("rdf-schema#label") && t.object.to_string().contains(&format!("\"{}\"", label)))
+                .unwrap_or_else(|| panic!("no node labelled {}", label)).subject.clone();
+            triples.iter().filter(|t| t.subject == subject).map(|t| format!("{} {}", t.predicate.as_str().rsplit(['#', '/']).next().unwrap(), t.object)).collect()
+        };
+        for (label, line) in [("LIMIT", 3), ("logger", 4), ("COUNTER", 5), ("Id", 6)] {
+            let f = facts(label);
+            assert!(f.iter().any(|x| x.starts_with("filePath") && x.contains("pkg/mod.py")), "{} has no filePath: {:?}", label, f);
+            assert!(f.iter().any(|x| x.starts_with("startLine") && x.contains(&line.to_string())), "{} has no startLine: {:?}", label, f);
+        }
+        assert!(facts("LIMIT").iter().any(|x| x.starts_with("type") && x.ends_with("Constant>")));
+        assert!(facts("logger").iter().any(|x| x.starts_with("type") && x.ends_with("Variable>")), "a non-constant module binding is a Variable");
+        let import_has_path = triples.iter().filter(|t| t.subject.to_string().contains("import")).any(|t| t.predicate.as_str().ends_with("filePath"));
+        assert!(import_has_path, "imports carry their file");
+    }
+
+    /// A parser that does not know where a declaration ends leaves the end out
+    /// rather than writing a one-line span (a consumer's measurement, 2026-11-07:
+    /// 0 of 466 Rust declarations had endLine > startLine, from the line reader
+    /// Rust has since been moved off). A known end is kept.
+    #[test]
+    fn unknown_ends_are_omitted_and_known_ends_kept() {
+        let parser = crate::parser::MultiLanguageParser::new().unwrap();
+        let mut nodes = parser.parse_file(std::path::Path::new("src/lib.rs"), "pub fn run() {\n    work();\n}\n").unwrap();
+        nodes.extend(parser.parse_file(std::path::Path::new("pkg/conf.py"), "TABLE = {\n    'a': 1,\n}\n").unwrap());
+        // a declaration whose start is known and whose end is not
+        nodes.push(AstNode::Function(FunctionNode {
+            name: "blind".into(),
+            visibility: crate::parser::Visibility::Private,
+            generics: vec![],
+            parameters: vec![],
+            return_type: None,
+            is_async: false,
+            is_const: false,
+            is_unsafe: false,
+            is_extern: false,
+            abi: None,
+            body_calls: vec![],
+            doc_comment: None,
+            attributes: vec![],
+            location: Some(SourceLocation::start_only("src/other.rs", 4, 0, 10)),
+        }));
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let values = |label: &str, predicate: &str| -> Vec<String> {
+            let subject = triples.iter().find(|t| t.predicate.as_str().ends_with("rdf-schema#label") && t.object.to_string().contains(&format!("\"{}\"", label)))
+                .unwrap_or_else(|| panic!("no node labelled {}", label)).subject.clone();
+            triples.iter().filter(|t| t.subject == subject && t.predicate.as_str().ends_with(predicate)).map(|t| t.object.to_string()).collect()
+        };
+        assert_eq!(values("blind", "/startLine").len(), 1, "the start is known");
+        assert_eq!(values("blind", "/endLine"), Vec::<String>::new(), "an unknown end is omitted");
+        let run_end = values("run", "/endLine");
+        assert!(run_end.len() == 1 && run_end[0].starts_with("\"3\""), "Rust knows where run ends: {:?}", run_end);
+        let table_end = values("TABLE", "/endLine");
+        assert_eq!(table_end.len(), 1, "a multi-line module assignment knows its end: {:?}", table_end);
+        assert!(table_end[0].starts_with("\"3\""), "{:?}", table_end);
+    }
+
+    /// Go is read by tree-sitter, so its declarations carry real spans; its
+    /// struct fields, embedding and methods reach the graph.
+    #[test]
+    fn a_go_file_reaches_the_graph_with_language_fields_embedding_and_methods() {
+        let src = "package demo\n\ntype Server struct {\n\tName string `json:\"name\"`\n\t*http.Client\n}\n\nfunc (s *Server) Start() error {\n\treturn nil\n}\n\nfunc (s *Server) Stop() {}\n";
+        let nodes = crate::parser::MultiLanguageParser::new().unwrap().parse_file(std::path::Path::new("pkg/a.go"), src).unwrap();
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let facts = |subject_suffix: &str| -> Vec<String> {
+            triples.iter()
+                .filter(|t| t.subject.to_string().trim_matches(|c| c == '<' || c == '>').ends_with(subject_suffix))
+                .map(|t| format!("{} {}", t.predicate.as_str().rsplit(['#', '/']).next().unwrap(), t.object))
+                .collect()
+        };
+        let has = |facts: &[String], what: &str| facts.iter().any(|f| f.contains(what));
+
+        let file = facts("/file/pkg/a.go");
+        assert!(has(&file, "language \"Go\""), "{:?}", file);
+
+        let server = facts("/file/pkg/a.go/struct/Server");
+        assert!(has(&server, "startLine \"3\"") && has(&server, "endLine \"6\""), "a real span: {:?}", server);
+
+        let embedded = facts("/struct/Server/field/Client");
+        assert!(has(&embedded, "isEmbedded \"true\""), "{:?}", embedded);
+        assert!(has(&embedded, "typeAnnotation \"*http.Client\""), "{:?}", embedded);
+        let tagged = facts("/struct/Server/field/Name");
+        assert!(has(&tagged, "hasAttribute \"json:\\\"name\\\"\""), "a field's tag is an attribute: {:?}", tagged);
+        assert!(!has(&tagged, "isEmbedded"), "{:?}", tagged);
+
+        // Both methods hang off one implementation of Server, not two.
+        let imp = facts("/impl/inherent-for-Server");
+        assert!(has(&imp, "forType \"Server\""), "{:?}", imp);
+        assert_eq!(imp.iter().filter(|f| f.starts_with("startLine")).count(), 1, "one start line: {:?}", imp);
+        assert!(has(&facts("/impl/inherent-for-Server/fn/Start"), "endLine \"10\""));
+        assert!(has(&facts("/impl/inherent-for-Server/fn/Stop"), "startLine \"12\""));
+    }
+
+    fn func_at(name: &str, file: &str, line: usize) -> AstNode {
+        AstNode::Function(FunctionNode {
+            name: name.to_string(), visibility: crate::parser::Visibility::Public, generics: vec![], parameters: vec![],
+            return_type: None, is_async: false, is_const: false, is_unsafe: false, is_extern: false, abi: None,
+            body_calls: vec![], doc_comment: None, attributes: vec![],
+            location: Some(SourceLocation::new(file, line, 0, line + 3, 0)),
+        })
+    }
+
+    /// Distinct entities of `class` (by IRI suffix) with the files they carry.
+    fn nodes_of(triples: &TripleSet, class: &str) -> Vec<(String, Vec<String>)> {
+        let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+        let subjects: std::collections::BTreeSet<String> = triples.iter()
+            .filter(|t| t.predicate.as_str() == rdf_type && t.object.to_string().ends_with(&format!("{}>", class)))
+            .map(|t| t.subject.to_string())
+            .collect();
+        subjects.into_iter().map(|s| {
+            let files: std::collections::BTreeSet<String> = triples.iter()
+                .filter(|f| f.subject.to_string() == s && f.predicate.as_str().ends_with("filePath"))
+                .map(|f| f.object.to_string()).collect();
+            (s, files.into_iter().collect())
+        }).collect()
+    }
+
+    /// Finding (sporaxis-91, lab-web, CK-dev): a function name defined in several
+    /// files used to collapse into one node carrying all their locations.
+    #[test]
+    fn same_named_functions_in_different_files_are_distinct_nodes() {
+        let nodes = vec![
+            func_at("dispatch", "v1/dispatch_v2/service.py", 10),
+            func_at("dispatch", "v2/bentoml-gateway/service.py", 11),
+        ];
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        let fns = nodes_of(&triples, "Function");
+        assert_eq!(fns.len(), 2, "one node per definition: {:?}", fns);
+        for (iri, files) in &fns {
+            assert_eq!(files.len(), 1, "{} carries one file, got {:?}", iri, files);
+        }
+    }
+
+    /// The same name defined twice in one file (redefinition, nested helper)
+    /// is still two definitions.
+    #[test]
+    fn same_named_functions_in_one_file_are_distinct_nodes() {
+        let nodes = vec![func_at("render", "ui.js", 5), func_at("render", "ui.js", 90)];
+        let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        assert_eq!(nodes_of(&triples, "Function").len(), 2);
+    }
+
+    /// The identity of a node must not change when the same tree is built twice.
+    #[test]
+    fn node_iris_are_deterministic() {
+        let nodes = vec![func_at("a", "x.py", 1), func_at("a", "y.py", 1), func_at("a", "x.py", 9)];
+        let one = GraphBuilder::new("p").build_from_ast(&nodes).unwrap().to_ntriples();
+        let two = GraphBuilder::new("p").build_from_ast(&nodes).unwrap().to_ntriples();
+        assert_eq!(one, two);
+    }
+
+    /// Finding (all six builds on 2026-10-09): names and import statements are
+    /// minted into IRIs as written, so a use-tree or a destructuring is not
+    /// a valid N-Triples IRI.
+    #[test]
+    fn hostile_names_still_give_strict_n_triples() {
+        let nodes = vec![
+            func_at("files; try { files", "a.js", 1),
+            func_at("[a, b]", "a.js", 2),
+            func_at("pipe|bar<x>\"q\"`^", "dir with space/b.js", 3),
+            AstNode::Use(UseNode { path: "anyhow::{Context, Result}".into(), alias: None, is_glob: false,
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("src/main.rs", 1, 0, 1, 30)), imported_name: None, key: None }),
+            AstNode::Use(UseNode { path: "json, sys, urllib.error".into(), alias: None, is_glob: false,
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("tool.py", 1, 0, 1, 30)), imported_name: None, key: None }),
+        ];
+        let nt = GraphBuilder::new("my project").build_from_ast(&nodes).unwrap().to_ntriples();
+        let bad = crate::ontology::strict_violations(&nt);
+        assert!(bad.is_empty(), "{:?}", bad);
+    }
+
+    #[test]
+    fn build_simple_graph() {
+        let nodes = vec![
+            AstNode::Struct(StructNode {
+                name: "Point".to_string(),
+                visibility: crate::parser::Visibility::Public,
+                generics: vec![],
+                fields: vec![],
+                is_tuple: false,
+                is_unit: false,
+                doc_comment: Some("A 2D point".to_string()),
+                attributes: vec!["#[derive(Debug)]".to_string()],
+                location: None,
+            }),
+        ];
+
+        let builder = GraphBuilder::new("test-project");
+        let triples = builder.build_from_ast(&nodes).unwrap();
+
+        assert!(!triples.is_empty());
+
+        // Check that we have a struct type triple
+        let has_struct = triples.iter().any(|t| {
+            t.object.to_string().contains("Struct")
+        });
+        assert!(has_struct);
+    }
+
+    #[test]
+    fn build_function_graph() {
+        let nodes = vec![
+            AstNode::Function(FunctionNode {
+                name: "calculate".to_string(),
+                visibility: crate::parser::Visibility::Public,
+                generics: vec![GenericParam {
+                    name: "T".to_string(),
+                    kind: GenericKind::Type,
+                    bounds: vec!["Clone".to_string()],
+                    default: None,
+                }],
+                parameters: vec![
+                    ParameterNode {
+                        name: "x".to_string(),
+                        type_annotation: Some("T".to_string()),
+                        is_self: false,
+                        is_mutable: false,
+                        is_reference: false,
+                    },
+                ],
+                return_type: Some("T".to_string()),
+                is_async: true,
+                is_const: false,
+                is_unsafe: false,
+                is_extern: false,
+                abi: None,
+                body_calls: vec![],
+                doc_comment: None,
+                attributes: vec![],
+                location: None,
+            }),
+        ];
+
+        let builder = GraphBuilder::new("test-project");
+        let triples = builder.build_from_ast(&nodes).unwrap();
+
+        // Check for async marker
+        let has_async = triples.iter().any(|t| {
+            t.predicate.as_str().contains("isAsync")
+        });
+        assert!(has_async);
+
+        // Check for type parameter
+        let has_type_param = triples.iter().any(|t| {
+            t.object.to_string().contains("TypeParameter")
+        });
+        assert!(has_type_param);
+    }
+}
