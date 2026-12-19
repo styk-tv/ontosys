@@ -111,7 +111,9 @@ let graph = Loaded::load(Path::new("shop/.ontosys/data/graph.nt"), None)?;
 let result = graph.sparql("SELECT … WHERE { ?a oc:calls ?b … }", 20)?;   // JSON: { kind, vars, rows, truncated }
 ```
 
-The store is in-process, with no database or server. The calls query on `main` returns `common → contains`.
+The store is in-process, with no database or server. It holds `graph.nt` with the `complexity.nt` and `build.nt`
+beside it, so one query joins the code, its growth facts and the build. The calls query on `main` returns
+`common → contains`.
 
 ### 2.3 Compare two branches
 
@@ -213,9 +215,10 @@ two such graphs cannot be compared for changed bodies. Everything deeper happens
     - Inside the comprehension's loop, that gives O(n³) for code that is O(n) on average.
     - The estimate is honest about this: it lists "__contains__ on seen: a built-in type or a repository class". But
       it reads as a regression.
-11. **A query cannot see the growth facts.** `ontosys query` and `Loaded::load` load `graph.nt` only. Fan-in and
-    fan-out, loop depth through calls and the growth estimates are in `complexity.nt`. So on the example,
-    `SELECT … { ?f oc:transitiveLoopDepth ?depth }` returns 0 rows, although `common`'s depth of 2 is in the build.
+11. **A query could not see the growth facts** (resolved in 0.19). `ontosys query` and `Loaded::load` loaded
+    `graph.nt` only, while fan-in and fan-out, loop depth through calls and the growth estimates are in
+    `complexity.nt`. They now load `complexity.nt` and `build.nt` beside it: on the example,
+    `SELECT … { ?f oc:transitiveLoopDepth ?depth }` returns `common`'s depth of 2.
 12. **A clone made with `git clone .` is named `.`.** Its `origin` is recorded as `…/shop/.`, the project name is taken
     from the last part of that, and every IRI then differs from the original's: 19 entities differ instead of 4. A
     clone made from the full path (`"$PWD"`) lines up.
@@ -388,7 +391,8 @@ files being written.
 6. A single file with full depth (`Source::files` with one file) turns its calls into other files into external
    symbols. Is that the expected answer?
 7. Should the `set()` precision gap (§3.10) be a separate item?
-8. Should a store load `complexity.nt` beside `graph.nt` (§3.11), so one query reaches the growth facts?
+8. Should a store load `complexity.nt` beside `graph.nt` (§3.11), so one query reaches the growth facts? Answered in
+   0.19: it does, and `build.nt` too.
 
 ## 10. Reading a revision without touching the repository (research, 2026-12-19)
 

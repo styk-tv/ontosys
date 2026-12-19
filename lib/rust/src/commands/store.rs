@@ -1,7 +1,8 @@
 //! # Query store
 //!
-//! An in-memory Oxigraph store over `.ontosys/data/graph.nt`, optionally with a
-//! second build loaded as the named graph `urn:ontosys:baseline` so the two can
+//! An in-memory Oxigraph store over a build's `.ontosys/data/graph.nt`, with its
+//! `complexity.nt` and `build.nt` beside it, optionally with a second build
+//! loaded the same way as the named graph `urn:ontosys:baseline` so the two can
 //! be queried side by side. `ontosys query` runs SPARQL over it; the explorer
 //! builds its pages on it.
 //!
@@ -39,16 +40,25 @@ fn key(iri: &str) -> String {
     format!("<{}>", iri)
 }
 
+/// The files of a build that load beside its `graph.nt`, each when present:
+/// one store answers questions that join the code, its complexity and the
+/// build node.
+pub const BESIDE_GRAPH: [&str; 2] = ["complexity.nt", "build.nt"];
+
 impl Loaded {
+    /// Load a build's `graph.nt` (and [`BESIDE_GRAPH`] from its folder) as the
+    /// default graph, and a baseline's into [`BASELINE`]. Labels, types and
+    /// the entity delta come from the two `graph.nt` files alone.
     pub fn load(current_nt: &Path, baseline_nt: Option<&Path>) -> anyhow::Result<Loaded> {
         let t = Instant::now();
         let store = Store::new()?;
         let (cur_text, mut skipped_lines) = load_lenient(&store, std::fs::read_to_string(current_nt)?, None)?;
+        skipped_lines += load_beside(&store, current_nt, None)?;
 
         let (analysis, current_only) = match baseline_nt {
             Some(b) => {
                 let (base_text, skipped) = load_lenient(&store, std::fs::read_to_string(b)?, Some(NamedNode::new(BASELINE)?))?;
-                skipped_lines += skipped;
+                skipped_lines += skipped + load_beside(&store, b, Some(NamedNode::new(BASELINE)?))?;
                 (Some(diff::analyze(&base_text, &cur_text)), None)
             }
             None => (None, Some(Graph::load(&cur_text))),
@@ -158,6 +168,18 @@ impl Loaded {
 /// N-Triples instead of refusing the file (the parser resumes at the next line).
 /// Returns the text the label/type index should read — without the skipped
 /// lines, so it describes exactly what the store holds — and how many were skipped.
+/// Load the files beside `graph_nt` that exist; returns the lines skipped.
+fn load_beside(store: &Store, graph_nt: &Path, graph: Option<NamedNode>) -> anyhow::Result<usize> {
+    let mut skipped = 0;
+    for name in BESIDE_GRAPH {
+        let path = graph_nt.with_file_name(name);
+        if path.is_file() {
+            skipped += load_lenient(store, std::fs::read_to_string(&path)?, graph.clone())?.1;
+        }
+    }
+    Ok(skipped)
+}
+
 fn load_lenient(store: &Store, text: String, graph: Option<NamedNode>) -> anyhow::Result<(String, usize)> {
     // Checked parsing: an IRI the store accepted but the API would refuse
     // (spaces, brackets) is skipped here rather than failing on selection.
@@ -210,4 +232,38 @@ pub fn expand(c: &str) -> String {
         }
     }
     c.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build(dir: &Path, depth: u8) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("graph.nt"), "<urn:f> <http://www.w3.org/2000/01/rdf-schema#label> \"f\" .\n").unwrap();
+        std::fs::write(
+            dir.join("complexity.nt"),
+            format!("<urn:f> <https://ontosys.io/ns/code#transitiveLoopDepth> \"{depth}\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n"),
+        )
+        .unwrap();
+        dir.join("graph.nt")
+    }
+
+    fn depths(l: &Loaded, query: &str) -> Vec<String> {
+        let r = l.sparql(query, 10).unwrap();
+        r["rows"].as_array().unwrap().iter().map(|row| row["d"]["value"].as_str().unwrap().to_string()).collect()
+    }
+
+    /// A baseline's files beside its graph load into the baseline graph, the
+    /// current build's into the default one.
+    #[test]
+    fn each_build_loads_with_its_own_complexity() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cur = build(&tmp.path().join("new"), 2);
+        let base = build(&tmp.path().join("old"), 1);
+        let l = Loaded::load(&cur, Some(&base)).unwrap();
+        let p = "<https://ontosys.io/ns/code#transitiveLoopDepth>";
+        assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ <urn:f> {p} ?d }}")), ["2"]);
+        assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ GRAPH <{BASELINE}> {{ <urn:f> {p} ?d }} }}")), ["1"]);
+    }
 }

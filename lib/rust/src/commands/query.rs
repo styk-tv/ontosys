@@ -1,7 +1,8 @@
 //! # Query Command
 //!
-//! Run a SPARQL query against the built graph (`.ontosys/data/graph.nt`),
-//! loaded into the in-memory store of [`super::store`].
+//! Run a SPARQL query against the built graph (`.ontosys/data/graph.nt`, with
+//! the `complexity.nt` and `build.nt` beside it), loaded into the in-memory
+//! store of [`super::store`].
 
 use super::store::Loaded;
 use super::*;
