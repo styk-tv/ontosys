@@ -5,6 +5,8 @@
 #[allow(dead_code)] // used once the build reads narratives
 mod delimiter;
 #[allow(dead_code)] // used once the build reads narratives
+mod facts;
+#[allow(dead_code)] // used once the build reads narratives
 mod git;
 #[allow(dead_code)] // used once the build reads narratives
 mod kinds;
@@ -15,6 +17,8 @@ mod runs;
 #[allow(dead_code)] // used once the build reads narratives
 mod syntax;
 
+#[doc(hidden)]
+pub use facts::graph_facts_summary;
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
 
 /// The IRI every narratives line names as its `@context`.

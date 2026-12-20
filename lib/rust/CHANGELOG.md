@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.19.29 — facts read back from the graph
+
+- Narratives (not yet a stable API): one pass over `graph.nt` reads what
+  narratives link to: each file the project holds, by path, with its doc,
+  and each entity placed in a file, with its start and end line, label and
+  doc (`ex:documentation`, or a C entity's `rdfs:comment`). C fields and
+  enum members take their parent's file; Go comment groups and Go `impl`
+  holders are told apart. Only the predicates it needs are read, and no
+  store is loaded.
+
 ## 0.19.28 — comment runs and where they sit
 
 - Narratives (not yet a stable API): one tree-sitter parse of each file gives
