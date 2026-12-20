@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.19.25 — a reader that cannot fetch
+
+- **The narratives git reader reads partial clones without fetching.** In a
+  blobless or treeless clone it asks git only for the objects the clone holds:
+  a blob it lacks reads as missing, and a tree it lacks is listed itself.
+  Before, a blobless clone's tree could not be read. No transport is allowed
+  either, so no git command it runs can reach a remote.
+- **No inherited `GIT_*` variable reaches git.** One that names another
+  repository, object store, namespace or configuration changes nothing read.
+- The reader runs four git commands and no other: `rev-parse`, `rev-list`,
+  `cat-file --batch`, and in a partial clone `cat-file --batch-check
+  --batch-all-objects`. Trees are read from their objects, not `ls-tree`.
+
 ## 0.19.24 — a doc block links as one
 
 - **docs.json: every line of a long doc comment names its definition.** A
