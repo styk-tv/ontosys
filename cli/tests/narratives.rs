@@ -124,7 +124,8 @@ const NARRATED: &[(&str, &str)] = &[
     ("m.go", "// Package m does things.\npackage m\n\n// T is a thing.\ntype T struct {\n\t// A is a field.\n\tA int\n}\n\n// New makes a T.\n//\n//go:noinline\nfunc New() T {\n\t// inside New\n\treturn T{}\n}\n"),
     ("web/app.ts", "// header\n\n/** Doc of A. */\nexport class A {\n  /** Doc of m. */\n  m(): number {\n    // inside m\n    return 1;\n  }\n}\n"),
     ("web/util.js", "/** Doc of f. */\nfunction f() {\n  // inside f\n  return 1;\n}\n"),
-    ("csrc/util.c", "/* A point. */\nstruct point {\n  int x; /* across */\n  int y;\n};\n\n/* Doubles x. */\nint twice(int x) {\n  /* inside twice */\n  return x * 2;\n}\n"),
+    ("csrc/util.c", "/* A point. */\nstruct point {\n  int x; /* across */\n  int y;\n};\n\n/* Doubles x. */\nint twice(int x) {\n  /* inside twice */\n  return x * 2;\n}\n\n#define API __attribute__((visibility(\"default\")))\n\n/* Halves x. */\nAPI\nint half(int x) { return x / 2; }\n"),
+    ("csrc/say.c", "/* Prints. */\nFMT(1, 2)\nvoid say(const char *f, ...) {\n}\n#ifdef X /* only with X */\nint x;\n#endif\n"),
     ("notes.md", "# Notes\n"),
 ];
 
@@ -154,6 +155,14 @@ fn every_language_has_zero_failures_and_zero_islands() {
     }
     let twice = lines.lines().find(|l| l.contains("\"text\":\"Doubles x. \"")).unwrap();
     assert!(twice.contains("\"documents\":\"https://ontosys.io/id/checked/fn/csrc/util.c/twice\""), "{twice}");
+    // the macro the graph's parse erases stands between a doc and its function
+    let half = lines.lines().find(|l| l.contains("\"text\":\"Halves x. \"")).unwrap();
+    assert!(half.contains("\"documents\":\"https://ontosys.io/id/checked/fn/csrc/util.c/half\""), "{half}");
+    // and so does a line the graph's re-parse blanks
+    let say = lines.lines().find(|l| l.contains("\"text\":\"Prints. \"")).unwrap();
+    assert!(say.contains("\"documents\":\"https://ontosys.io/id/checked/fn/csrc/say.c/say\""), "{say}");
+    let only = lines.lines().find(|l| l.contains("\"text\":\"only with X \"")).unwrap();
+    assert!(only.contains("\"position\":\"Trailing\""), "{only}");
 }
 
 /// The sha256 of `bytes`, in hex.
@@ -252,15 +261,16 @@ fn a_build_with_no_commit_reads_no_narratives() {
 }
 
 #[test]
-fn a_link_that_fails_its_checks_is_counted_and_named() {
-    // the graph keeps no doc of an `impl` block, so a doc on one cannot be confirmed
-    let data = build("nar-failed", &[("Cargo.toml", "[package]\nname = \"f\"\nversion = \"0.1.0\"\n"), ("src/lib.rs", "pub struct A;\n\n/// On the impl.\nimpl A {}\n")]);
+fn a_build_reports_its_links_checked() {
+    // a doc on an impl, a static, a use: the graph states each, so each link is confirmed
+    let lib = "pub struct A;\n\n/// On the impl.\nimpl A {}\n/// On the static.\npub static S: u8 = 1;\n/// On the use.\nuse std::fmt;\n";
+    let data = build("nar-checked", &[("Cargo.toml", "[package]\nname = \"f\"\nversion = \"0.1.0\"\n"), ("src/lib.rs", lib)]);
     let repo = data.parent().unwrap().parent().unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["build", "--narratives"]).current_dir(repo).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let printed = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(printed.contains("1 narrative links failed their checks and were not written"), "{printed}");
+    assert!(printed.contains("narratives.jsonl (3 narratives, 0 links failed)") && !printed.contains("failed their checks"), "{printed}");
     let m = meta(&data);
-    assert_eq!(m["failed"]["documents"].as_u64(), Some(1), "{m:#}");
-    assert!(!read(&data, "narratives.jsonl").contains("\"documents\""), "the failed link is not written");
+    assert_eq!((m["failed"].as_object().map(|f| f.len()), m["verified"]["documents"].as_u64()), (Some(0), Some(3)), "{m:#}");
+    assert_eq!(read(&data, "narratives.jsonl").matches("\"documents\"").count(), 3, "each link is written");
 }

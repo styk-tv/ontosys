@@ -210,8 +210,9 @@ fn author_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> Strin
 /// Each @handle replaced by its token where a person is meant: `@` and 1 to
 /// 39 of `[A-Za-z0-9-]`, the first a letter or digit, with no word character
 /// right after (else it is part of an identifier); not starting the line, not
-/// after a word character, `.`, `/`, `{` or a backtick, not before `(` or `.`
-/// and a letter, not in a backtick span, and not the `@author` tag.
+/// after a word character, `.`, `/`, `{` or a backtick, nor after a quote that
+/// ends a literal (`"hello"@en`, a language tag), not before `(` or `.` and a
+/// letter, not in a backtick span, and not the `@author` tag.
 fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(line.len());
@@ -221,7 +222,10 @@ fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> Stri
         let handle = &line[at + 1..at + 1 + run];
         let after = &line[at + 1 + run..];
         let before = line[..at].chars().next_back();
+        let mut back = line[..at].chars().rev();
+        let closes = matches!(back.next(), Some('"' | '\'')) && back.next().is_some_and(|c| !c.is_whitespace());
         let person = (1..=39).contains(&run)
+            && !closes
             && handle.starts_with(|c: char| c.is_ascii_alphanumeric())
             && !after.starts_with(is_word)
             && handle != "author"
@@ -324,6 +328,8 @@ mod tests {
             "see @support_torch_compile here",
             "an @-mention",
             "a @naïve word",
+            "a tagged literal \"hello\"@en here",
+            "or 'hallo'@de-AT, too",
         ] {
             assert_eq!(tokenize(keep, &s, &none()).0, keep, "{keep}");
         }
@@ -332,6 +338,7 @@ mod tests {
         assert_eq!(ids.len(), 1);
         assert_eq!(tokenize("cc @Octo", &s, &none()).0, tokenize("cc @octo", &s, &none()).0, "a handle is case-blind");
         assert_eq!(tokenize("TODO(@hubot7): x", &s, &none()).0, format!("TODO([person:{}]): x", person_id(&s, "", "@hubot7")));
+        assert_eq!(tokenize("say \"@octo\"", &s, &none()).0, format!("say \"[person:{}]\"", person_id(&s, "", "@octo")), "a quote that opens is no literal's end");
     }
 
     #[test]

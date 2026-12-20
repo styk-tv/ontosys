@@ -86,8 +86,12 @@ fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
         ("inFile", n.in_file.as_str().into()),
     ]);
     for (kind, key) in [(LinkKind::Documents, "documents"), (LinkKind::Precedes, "precedes"), (LinkKind::CommentsInside, "commentsInside")] {
-        if let Some((_, iri)) = n.links.iter().find(|l| l.0 == kind) {
-            fields.push((key, iri.as_str().into()));
+        // one entity is a string; a doc of several names documents each, an array
+        let iris: Vec<&str> = n.links.iter().filter(|l| l.0 == kind).map(|l| l.1.as_str()).collect();
+        match iris[..] {
+            [] => {}
+            [one] => fields.push((key, one.into())),
+            _ => fields.push((key, iris.into())),
         }
     }
     if let Some(why) = n.unlinked {
@@ -306,6 +310,7 @@ mod tests {
                 tokens: vec![bytes],
                 text: "t".to_string(),
                 target: None,
+                also: Vec::new(),
                 inner_of_mod: false,
                 in_error: false,
             },
@@ -386,6 +391,20 @@ mod tests {
         assert_eq!(rest(5), ["path", "gitlink"]);
         assert_eq!(rest(7), ["ofBuild", "shallow", "commentsFound", "commentsKept", "submoduleNotRead"]);
         assert!(out.ends_with("}\n") && lines.iter().all(|l| l.starts_with(&format!("{{\"@context\":\"{CONTEXT_IRI}\",\"type\":"))));
+    }
+
+    /// A doc of several names documents each: one name is a string, more an
+    /// array, in the order the rule gives them.
+    #[test]
+    fn several_documented_names_are_an_array() {
+        let mut n = narrative("a.go", (0, 9), (1, 1), Position::Doc);
+        let (a, b) = ("http://example.org/data/project/p/file/a.go/const/B", "http://example.org/data/project/p/file/a.go/const/A");
+        n.links = vec![(LinkKind::Documents, a.to_string()), (LinkKind::Documents, b.to_string())];
+        let out = write_lines(&[n], &Extra { text_files: Vec::new(), submodules: Vec::new(), persons: BTreeSet::new(), ..extra() });
+        let line = out.lines().find(|l| l.contains("\"Comment\"")).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(line).unwrap()["documents"], serde_json::json!([a, b]));
+        let nt = to_ntriples(&out).unwrap();
+        assert!([a, b].iter().all(|iri| nt.contains(&format!("<https://ontosys.io/ns/code#documents> <{iri}> ."))), "{nt}");
     }
 
     #[test]

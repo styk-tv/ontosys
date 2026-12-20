@@ -110,6 +110,9 @@ const JAVASCRIPT: Syntax = Syntax {
         "lexical_declaration",
         "variable_declaration",
         "export_statement",
+        "import_statement",
+        // `this.name = …`: a field a constructor makes
+        "expression_statement>assignment_expression",
         "method_definition",
         "field_definition",
     ],
@@ -126,6 +129,9 @@ const TYPESCRIPT: Syntax = Syntax {
         "lexical_declaration",
         "variable_declaration",
         "export_statement",
+        "import_statement",
+        // `this.name = …`: a field a constructor makes
+        "expression_statement>assignment_expression",
         "method_definition",
         "public_field_definition",
         "interface_declaration",

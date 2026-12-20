@@ -209,6 +209,8 @@ pub struct UseNode {
     /// What tells this import apart from the file's other imports, when the
     /// path alone does not (one `import { A, B }` statement is two imports)
     pub key: Option<String>,
+    /// The doc comment written above the import
+    pub doc_comment: Option<String>,
 }
 
 /// Struct definition
@@ -282,6 +284,7 @@ pub struct AssociatedType {
     pub name: String,
     pub bounds: Vec<String>,
     pub default: Option<String>,
+    pub doc_comment: Option<String>,
     pub location: Option<SourceLocation>,
 }
 
@@ -294,6 +297,7 @@ pub struct ImplNode {
     pub items: Vec<ImplItem>,
     pub is_unsafe: bool,
     pub is_negative: bool,
+    pub doc_comment: Option<String>,
     pub location: Option<SourceLocation>,
 }
 

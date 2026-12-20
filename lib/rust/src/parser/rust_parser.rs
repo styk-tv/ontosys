@@ -115,6 +115,8 @@ impl<'a> RsFile<'a> {
         while let Some(p) = prev {
             match p.kind() {
                 "attribute_item" => attrs.push(self.one_line(p)),
+                // a visibility the grammar refuses (`pub(super) impl`, which an extension macro allows)
+                "ERROR" if p.named_child_count() == 1 && p.named_child(0).is_some_and(|v| v.kind() == "visibility_modifier") => {}
                 "line_comment" | "block_comment" => {
                     if let Some(d) = self.doc_of(p) {
                         docs.push(d);
@@ -433,23 +435,26 @@ impl<'a> RsFile<'a> {
             "ordered_field_declaration_list" => {
                 let mut vis = Visibility::Private;
                 let mut attrs: Vec<String> = Vec::new();
+                // the doc comments written since the field before, past plain comments
+                let mut docs: Vec<String> = Vec::new();
                 for k in body.named_children(&mut c) {
                     match k.kind() {
                         "visibility_modifier" => vis = Visibility::from_tree_sitter(Some(&self.one_line(k))),
                         "attribute_item" => attrs.push(self.one_line(k)),
-                        "line_comment" | "block_comment" => {}
+                        "line_comment" | "block_comment" => docs.extend(self.doc_of(k)),
                         _ => {
                             out.push(FieldNode {
                                 name: out.len().to_string(),
                                 type_annotation: Some(self.one_line(k)),
                                 visibility: std::mem::take(&mut vis),
                                 is_embedded: false,
-                                doc_comment: None,
+                                doc_comment: (!docs.is_empty()).then(|| docs.join("\n")),
                                 attributes: std::mem::take(&mut attrs),
                                 location: Some(self.loc(k, k)),
                                 initializer: None,
                                 is_optional: false,
                             });
+                            docs.clear();
                         }
                     }
                 }
@@ -544,6 +549,7 @@ impl<'a> RsFile<'a> {
                         None => Vec::new(),
                     },
                     default: t.child_by_field_name("default_type").map(|x| self.one_line(x)),
+                    doc_comment: self.preamble(t).0,
                     location: t.child_by_field_name("name").map(|x| self.loc(x, t)),
                 }));
             }
@@ -578,6 +584,7 @@ impl<'a> RsFile<'a> {
                     name: t.child_by_field_name("name").map(|x| self.text(x).to_string()).unwrap_or_default(),
                     bounds: Vec::new(),
                     default: t.child_by_field_name("type").map(|x| self.one_line(x)),
+                    doc_comment: self.preamble(t).0,
                     location: t.child_by_field_name("name").map(|x| self.loc(x, t)),
                 }));
             }
@@ -589,6 +596,7 @@ impl<'a> RsFile<'a> {
             items,
             is_unsafe: self.has_child(n, "unsafe"),
             is_negative: self.has_child(n, "!"),
+            doc_comment: self.preamble(n).0,
             location: Some(self.loc(n, n)),
         };
         self.out.push(AstNode::Impl(node));
@@ -612,7 +620,7 @@ impl<'a> RsFile<'a> {
             path,
             alias,
             visibility: self.vis(n),
-            location: Some(self.loc(n, n)), imported_name, key: None };
+            location: Some(self.loc(n, n)), imported_name, key: None, doc_comment: self.preamble(n).0 };
         self.out.push(AstNode::Use(node));
     }
 
@@ -1238,5 +1246,56 @@ mod tests {
     fn a_struct_doc_reaches_the_struct() {
         let n = parse("/// A point.\npub struct P;\n");
         assert_eq!(doc_of(&n, "P").as_deref(), Some("A point."));
+    }
+
+    /// A visibility an extension macro allows on an impl (which the grammar
+    /// reads as an error) does not part the impl from its doc.
+    #[test]
+    fn a_doc_reaches_an_impl_past_a_visibility_the_grammar_refuses() {
+        let n = parse("/// The ext.\n#[easy_ext::ext(X)]\npub(super) impl<T: A + ?Sized> T {\n    fn f(&self) {}\n}\n");
+        let doc = n.iter().find_map(|n| if let AstNode::Impl(i) = n { Some(i.doc_comment.clone()) } else { None });
+        assert_eq!(doc, Some(Some("The ext.".to_string())));
+    }
+
+    /// Every item a doc comment can sit on keeps it: a use, a static, a tuple
+    /// field (past its `pub` and a plain comment), an associated type in a
+    /// trait and in an impl, and the impl itself.
+    #[test]
+    fn every_item_kind_takes_its_doc() {
+        let n = parse(
+            "/// The use.\nuse a::b;\n/// The static.\nstatic S: u8 = 1;\npub struct T(\n    /// Zero.\n    pub u8,\n    // plain\n    /// One.\n    u16,\n    u32,\n);\npub trait Tr {\n    /// Its type.\n    type A;\n    fn m(&self);\n}\n/// The impl.\nimpl Tr for T {\n    /// Its type here.\n    type A = u8;\n    fn m(&self) {}\n}\nfn f() {}\n",
+        );
+        let mut docs: Vec<(String, Option<String>)> = Vec::new();
+        for node in &n {
+            match node {
+                AstNode::Use(u) => docs.push((u.path.clone(), u.doc_comment.clone())),
+                AstNode::Static(s) => docs.push((s.name.clone(), s.doc_comment.clone())),
+                AstNode::Struct(s) => docs.extend(s.fields.iter().map(|f| (format!("T.{}", f.name), f.doc_comment.clone()))),
+                AstNode::Trait(t) => docs.extend(t.items.iter().filter_map(|i| match i {
+                    TraitItem::Type(a) => Some((format!("Tr::{}", a.name), a.doc_comment.clone())),
+                    _ => None,
+                })),
+                AstNode::Impl(i) => {
+                    docs.push(("impl".into(), i.doc_comment.clone()));
+                    // an impl's methods and consts are nodes of their own; its items are its types
+                    docs.extend(i.items.iter().filter_map(|i| if let ImplItem::Type(a) = i { Some((format!("impl::{}", a.name), a.doc_comment.clone())) } else { None }));
+                }
+                _ => {}
+            }
+        }
+        let doc = |s: &str| Some(s.to_string());
+        assert_eq!(
+            docs,
+            vec![
+                ("a::b".into(), doc("The use.")),
+                ("S".into(), doc("The static.")),
+                ("T.0".into(), doc("Zero.")),
+                ("T.1".into(), doc("One.")),
+                ("T.2".into(), None),
+                ("Tr::A".into(), doc("Its type.")),
+                ("impl".into(), doc("The impl.")),
+                ("impl::A".into(), doc("Its type here.")),
+            ]
+        );
     }
 }

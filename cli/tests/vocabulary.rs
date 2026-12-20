@@ -8,8 +8,8 @@ use common::{every_language, read};
 #[test]
 fn every_term_a_build_uses_is_declared() {
     let data = every_language("terms");
-    let ontologies: Vec<String> = ["code.ttl", "c.ttl", "structure.ttl"].iter().map(|f| read(&data, f)).collect();
-    for (f, text) in ["code.ttl", "c.ttl", "structure.ttl"].iter().zip(&ontologies) {
+    let ontologies: Vec<String> = ["code.ttl", "c.ttl", "structure.ttl", "narratives.ttl"].iter().map(|f| read(&data, f)).collect();
+    for (f, text) in ["code.ttl", "c.ttl", "structure.ttl", "narratives.ttl"].iter().zip(&ontologies) {
         assert!(!text.is_empty(), "{f} is not written beside the graph");
     }
     let graphs = [read(&data, "graph.nt"), read(&data, "complexity.nt"), read(&data, "build.nt")];

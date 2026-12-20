@@ -66,10 +66,22 @@ What lands in `.ontosys/data/`:
 | `inputs.sha256` | One line per file read, with its sha256 |
 | `build-meta.json` | What was built, from which commit, by which ontosys, and the time and memory of each phase |
 | `graph.json`, `docs.json` | The explorer's view, and the extracted docs |
-| `code.ttl`, `c.ttl`, `structure.ttl` | The ontology: every term the graph and `complexity.nt` use is declared in one of them |
+| `code.ttl`, `c.ttl`, `structure.ttl`, `narratives.ttl` | The ontology: every term the graph, `complexity.nt` and `narratives.jsonl` use is declared in one of them |
 | `narratives.jsonl`, `narratives.context.jsonld` | With `build --narratives`: every comment, doc and text of the built commit as one JSON-LD line, linked to the graph by fixed rules and checked against git and the graph before it is written; and the context the lines name |
 
 After the code changes, `ontosys build` builds again.
+
+With `ontosys build --narratives`, a docstring of `total` in `orders.py` is one line of `narratives.jsonl`:
+
+```json
+{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/shop/narrative/orders.py/e5cff0d911ec","text":"The sum of prices, taxed.","position":"Doc","blob":"fee3207723726417fcd42bd6c43fe11c0f31333b","startLine":8,"endLine":8,"startByte":103,"endByte":134,"inFile":"http://example.org/data/project/shop/file/orders.py","documents":"http://example.org/data/project/shop/file/orders.py/fn/total"}
+```
+
+`position` says where a comment sits: `Doc`, `Trailing`, `InsideBody`, `AboveDeclaration`, `FileHeader` or
+`Elsewhere`. `documents`, `precedes` and `commentsInside` link it to the graph; a doc above a declaration of several
+names (`const a = 1, b = 2;`) `documents` each, as a list. A comment the rules link to nothing says why in
+`unlinkedBecause`. `kind` marks a `TODO`, a `SAFETY:`, a deprecation, a licence or generated code. Names and
+addresses in a text are replaced by ids, never stored. The last line counts what was read and checked.
 
 From Rust: [build a graph](ONTOSYS.LIB.md#21-build-a-graph).
 
@@ -352,7 +364,7 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 |---|---|
 | `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
 | `-j, --jobs N` | Parallel workers (default 4) |
-| `--narratives` | Also read the commit's comments, docs and texts into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
+| `--narratives` | Off by default. Also read the commit's comments, docs and texts into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
 
 **`ontosys query SPARQL`**: ask the graph a question.
 

@@ -217,6 +217,9 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(pi.clone(), cx("signature"), lit(&p.signature)));
             out.add(Triple::new(pi.clone(), cx("line"), int(p.line)));
             out.add(Triple::new(pi.clone(), cx("endLine"), int(p.end_line)));
+            if let Some(c) = &p.comment {
+                out.add(Triple::new(pi.clone(), rdfs::comment(), lit(c)));
+            }
             for d in ix.global_defs(&p.name, &f.path).into_iter().take(32) {
                 out.add(Triple::new(pi.clone(), cx("declares"), d.iri.clone()));
             }
@@ -290,6 +293,9 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(ti.clone(), cx("text"), lit(&t.text)));
             out.add(Triple::new(ti.clone(), cx("line"), int(t.line)));
             out.add(Triple::new(ti.clone(), cx("endLine"), int(t.end_line)));
+            if let Some(c) = &t.comment {
+                out.add(Triple::new(ti.clone(), rdfs::comment(), lit(c)));
+            }
         }
 
         for m in &f.macros {
@@ -304,6 +310,9 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             if let Some(p) = &m.params {
                 out.add(Triple::new(mi.clone(), cx("macroParameters"), lit(p)));
             }
+            if let Some(c) = &m.comment {
+                out.add(Triple::new(mi.clone(), rdfs::comment(), lit(c)));
+            }
         }
 
         for g in &f.globals {
@@ -316,6 +325,9 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
             out.add(Triple::new(gi.clone(), cx("isStatic"), boolean(g.is_static)));
             out.add(Triple::new(gi.clone(), cx("line"), int(g.line)));
             out.add(Triple::new(gi.clone(), cx("endLine"), int(g.end_line)));
+            if let Some(c) = &g.comment {
+                out.add(Triple::new(gi.clone(), rdfs::comment(), lit(c)));
+            }
         }
     }
 }
@@ -887,5 +899,26 @@ mod tests {
         for (tail, text) in [("struct/t.c/s/field/a>", "the a"), ("enum/t.c/e>", "An enum."), ("enum/t.c/e/member/X>", "the first")] {
             assert!(nt.contains(&format!("{tail} {comment} \"{text}\"")), "{tail}\n{nt}");
         }
+    }
+
+    /// Macros, prototypes, globals and typedefs take their doc by the rule
+    /// functions do; an include guard's `#define` takes none, so the comment
+    /// above the guard stays the file's.
+    #[test]
+    fn macros_prototypes_globals_and_typedefs_take_their_doc() {
+        let x = |path: &str, src: &str| crate::lang_c::extract(&mut crate::lang_c::new_parser(), path, src, None);
+        let files = vec![
+            x("t.h", "/* The header. */\n#ifndef T_H\n#define T_H\n/* A macro. */\n#define M(a) (a)\n/* A prototype. */\nint p(void);\n/* A typedef. */\ntypedef int T;\n#endif\n"),
+            x("g.c", "/* A global. */\nint g = 1;\n"),
+        ];
+        let ix = index("p", &files);
+        let mut out = TripleSet::new();
+        to_triples("p", &files, &ix, &mut out);
+        let nt = out.to_ntriples();
+        let comment = "<http://www.w3.org/2000/01/rdf-schema#comment>";
+        for (tail, text) in [("macro/t.h/M>", "A macro."), ("decl/t.h/p>", "A prototype."), ("typedef/t.h/T>", "A typedef."), ("var/g.c/g>", "A global.")] {
+            assert!(nt.contains(&format!("{tail} {comment} \"{text}\"")), "{tail}\n{nt}");
+        }
+        assert!(!nt.contains(&format!("macro/t.h/T_H> {comment}")), "an include guard's define documents nothing\n{nt}");
     }
 }

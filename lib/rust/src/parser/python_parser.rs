@@ -123,6 +123,11 @@ impl<'a> PyFile<'a> {
     /// literal, alone or in a concatenation, is no docstring.
     fn docstring_at(&self, body: Node<'a>) -> Option<(Node<'a>, String)> {
         let first = code_children(body).into_iter().next()?;
+        self.docstring_of(first).map(|doc| (first, doc))
+    }
+
+    /// A statement's docstring, when it is one: a str literal alone, cleaned.
+    fn docstring_of(&self, first: Node<'a>) -> Option<String> {
         if first.kind() != "expression_statement" {
             return None;
         }
@@ -145,16 +150,13 @@ impl<'a> PyFile<'a> {
             raw.push_str(self.str_text(part)?);
         }
         let doc = clean_doc(&raw);
-        (!doc.is_empty()).then_some((first, doc))
+        (!doc.is_empty()).then_some(doc)
     }
 
     /// The text between a str literal's quotes as written (escape sequences
     /// stay as they are in the source), or none for any other string: only no
     /// prefix, `r` and `u` make a str with no interpolation.
     fn str_text(&self, string: Node<'a>) -> Option<&'a str> {
-        if string.kind() != "string" {
-            return None;
-        }
         let mut c = string.walk();
         let parts: Vec<Node> = string.children(&mut c).collect();
         let open = parts.iter().find(|p| p.kind() == "string_start")?;
@@ -206,13 +208,13 @@ impl<'a> PyFile<'a> {
 
     /// The names a class body binds by assignment: `name: T = value`,
     /// `name: T`, `name = value` (a dataclass's or model's fields, an enum's
-    /// members, class variables). A string right after one is its doc, as
-    /// Sphinx and PEP 257 read attribute docstrings. Tuple, attribute and
-    /// subscript targets bind no member of the class.
+    /// members, class variables). The statement after one, comments passed
+    /// over, is its doc when it is a docstring by the rule a body's first
+    /// statement follows, as Sphinx and PEP 257 read attribute docstrings.
+    /// Tuple, attribute and subscript targets bind no member of the class.
     fn class_attributes(&self, body: Node<'a>) -> Vec<FieldNode> {
         let mut out = Vec::new();
-        let mut c = body.walk();
-        let stmts: Vec<Node> = body.named_children(&mut c).collect();
+        let stmts = code_children(body);
         for (i, stmt) in stmts.iter().enumerate() {
             if stmt.kind() != "expression_statement" {
                 continue;
@@ -221,19 +223,7 @@ impl<'a> PyFile<'a> {
             let Some(assign) = stmt.named_children(&mut k).next().filter(|a| a.kind() == "assignment") else { continue };
             let Some(left) = assign.child_by_field_name("left").filter(|l| l.kind() == "identifier") else { continue };
             let name = self.text(left).to_string();
-            let doc = stmts.get(i + 1).and_then(|next| {
-                if next.kind() != "expression_statement" {
-                    return None;
-                }
-                let mut nk = next.walk();
-                let s = next.named_children(&mut nk).next().filter(|s| s.kind() == "string")?;
-                let mut raw = String::new();
-                let mut sc = s.walk();
-                for part in s.named_children(&mut sc).filter(|p| p.kind() == "string_content") {
-                    raw.push_str(self.text(part));
-                }
-                Some(clean_doc(&raw)).filter(|d| !d.is_empty())
-            });
+            let doc = stmts.get(i + 1).and_then(|next| self.docstring_of(*next));
             let visibility = if name.starts_with("__") && !name.ends_with("__") {
                 Visibility::Private
             } else if name.starts_with('_') && !name.ends_with("__") {
@@ -338,7 +328,7 @@ impl<'a> PyFile<'a> {
     }
 
     fn use_named(&mut self, n: Node<'a>, path: String, alias: Option<String>, is_glob: bool, imported_name: Option<String>) {
-        self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n)), imported_name, key: None }));
+        self.out.push(AstNode::Use(UseNode { path, alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n)), imported_name, key: None, doc_comment: None }));
     }
 
     /// `import a.b`, `import a.b as c`, `import a, b`: one `Use` per name.
@@ -466,12 +456,12 @@ pub fn clean_doc(raw: &str) -> String {
         .iter()
         .skip(1)
         .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start().len())
+        .map(|l| l.chars().count() - l.trim_start().chars().count())
         .min()
         .unwrap_or(0);
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
     for (i, l) in lines.drain(..).enumerate() {
-        out.push(if i == 0 { l.trim_start().to_string() } else { l.get(margin.min(l.len())..).unwrap_or("").to_string() });
+        out.push(if i == 0 { l.trim_start().to_string() } else { l.chars().skip(margin).collect() });
     }
     while out.last().is_some_and(|l| l.trim().is_empty()) {
         out.pop();
@@ -817,11 +807,24 @@ def k():
         assert_eq!(clean_doc("  First.\n\n    Indented.\n      More.\n    "), "First.\n\nIndented.\n  More.");
         assert_eq!(clean_doc("One line"), "One line");
         assert_eq!(clean_doc("\n\n  x\n  "), "x");
+        assert_eq!(clean_doc("A\n   B\n  \u{a0}C"), "A\nB\nC", "the margin counts characters, as Python does");
     }
 
     #[test]
     fn a_class_docstring_documents_the_class() {
         let n = parse("class C:\n    \"\"\"About C.\"\"\"\n    x = 1\n");
         assert_eq!(doc_of(&n, "C").as_deref(), Some("About C."));
+    }
+
+    /// A class attribute's doc is the statement after its assignment, comments
+    /// passed over, when that is a docstring by the rule a body's first
+    /// statement follows.
+    #[test]
+    fn an_attribute_docstring_follows_the_docstring_rule() {
+        let src = "class C:\n    x: int = 1\n    \"\"\"X \\n doc.\"\"\"\n    y = 2\n    # between\n    (\"Y\" \" doc.\")\n    z = 3\n    f\"no\"\n    w = 4\n    b\"no\"\n    v = 5\n    \"no\", \"tuple\"\n    u = 6\n    \"\"\n";
+        let nodes = parse(src);
+        let AstNode::Struct(c) = &nodes[0] else { panic!() };
+        let docs: Vec<(&str, Option<&str>)> = c.fields.iter().map(|f| (f.name.as_str(), f.doc_comment.as_deref())).collect();
+        assert_eq!(docs, [("x", Some("X \\n doc.")), ("y", Some("Y doc.")), ("z", None), ("w", None), ("v", None), ("u", None)]);
     }
 }

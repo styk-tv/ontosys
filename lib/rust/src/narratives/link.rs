@@ -119,57 +119,63 @@ fn links(run: &Run, file: &FileInput, held: Option<&FileFacts>, file_iri: &str, 
         return refuse(Reason::FileChangedSinceCommit);
     }
     let Some(held) = held else { return refuse(Reason::NotInGraph) };
-    let documents = match primary {
-        Some(LinkKind::Documents) => match (&run.target, run.family) {
-            (None, Family::InnerDoc | Family::Docstring) => Some(file_iri.to_string()),
-            (Some(t), _) => entity_at(held, t).map(|e| e.iri.clone()),
-            (None, _) => None,
-        },
-        _ => None,
-    };
+    // a doc of a declaration of several names documents each one the graph
+    // holds; two of one name on one line (a type and its variable) are two
+    let mut documents: Vec<String> = Vec::new();
+    match (primary, &run.target, run.family) {
+        (Some(LinkKind::Documents), None, Family::InnerDoc | Family::Docstring) => documents.push(file_iri.to_string()),
+        (Some(LinkKind::Documents), Some(t), _) => {
+            for t in std::iter::once(t).chain(&run.also) {
+                if let Some(e) = entities_at(held, t).find(|e| !documents.contains(&e.iri)) {
+                    documents.push(e.iri.clone());
+                }
+            }
+        }
+        _ => {}
+    }
     let precedes = match (primary, &run.target) {
-        (Some(LinkKind::Precedes), Some(t)) => entity_at(held, t).map(|e| e.iri.clone()),
+        (Some(LinkKind::Precedes), Some(t)) => entities_at(held, t).next().map(|e| e.iri.clone()),
         _ => None,
     };
-    let inside = encloser(held, run, documents.as_deref()).map(|e| e.iri.clone());
+    let inside = encloser(held, run, &documents).map(|e| e.iri.clone());
     let found = match primary {
-        Some(LinkKind::Documents) => documents.is_some(),
+        Some(LinkKind::Documents) => !documents.is_empty(),
         Some(LinkKind::Precedes) => precedes.is_some(),
         Some(LinkKind::CommentsInside) => inside.is_some(),
         None => true,
     };
-    let mut out: Vec<(LinkKind, String)> = [(LinkKind::Documents, documents), (LinkKind::Precedes, precedes), (LinkKind::CommentsInside, inside)]
-        .into_iter()
-        .filter_map(|(k, iri)| iri.map(|i| (k, i)))
-        .collect();
+    let mut out: Vec<(LinkKind, String)> = documents.into_iter().map(|i| (LinkKind::Documents, i)).collect();
+    out.extend([(LinkKind::Precedes, precedes), (LinkKind::CommentsInside, inside)].into_iter().filter_map(|(k, iri)| iri.map(|i| (k, i))));
     out.sort();
     (out, (!found).then_some(Reason::NotInGraph))
 }
 
-/// The entity a target names: the one starting on its line, with its name
-/// for a label when both are known; never a Go `impl` holder, which starts
-/// on its first method's line. Two such are a fault of the graph; the
-/// lowest IRI is taken, and the checker counts them.
-fn entity_at<'f>(file: &'f FileFacts, t: &Target) -> Option<&'f Entity> {
-    file.entities
+/// The entities a target names, lowest IRI first: those starting on its
+/// line, with its name for a label when both are known; never a Go `impl`
+/// holder, which starts on its first method's line.
+fn entities_at<'f>(file: &'f FileFacts, t: &Target) -> impl Iterator<Item = &'f Entity> {
+    let mut at: Vec<&Entity> = file
+        .entities
         .iter()
         .filter(|e| e.start == Some(t.line) && !e.go_impl)
         .filter(|e| match (&e.label, &t.name) {
             (Some(label), Some(name)) => label == name,
             _ => true,
         })
-        .min_by(|a, b| a.iri.cmp(&b.iri))
+        .collect();
+    at.sort_by(|a, b| a.iri.cmp(&b.iri));
+    at.into_iter()
 }
 
 /// The innermost entity that encloses a run: it starts on or before the
-/// run's first line and ends on or after its last. Not the entity the run
+/// run's first line and ends on or after its last. Not an entity the run
 /// documents, not one without an end line, not a Go `impl` holder (its span
 /// runs from its first method to its last). Ties go to the later start,
 /// then the lowest IRI.
-fn encloser<'f>(file: &'f FileFacts, run: &Run, documented: Option<&str>) -> Option<&'f Entity> {
+fn encloser<'f>(file: &'f FileFacts, run: &Run, documented: &[String]) -> Option<&'f Entity> {
     file.entities
         .iter()
-        .filter(|e| !e.go_impl && Some(e.iri.as_str()) != documented)
+        .filter(|e| !e.go_impl && !documented.contains(&e.iri))
         .filter(|e| e.start.is_some_and(|s| s <= run.start_line) && e.end.is_some_and(|end| end >= run.end_line))
         .max_by(|a, b| a.start.cmp(&b.start).then_with(|| b.iri.cmp(&a.iri)))
 }
@@ -193,6 +199,7 @@ mod tests {
             tokens: vec![(0, 1)],
             text: text.into(),
             target: target.map(|(line, name)| Target { line, name: name.map(String::from) }),
+            also: Vec::new(),
             inner_of_mod: false,
             in_error: false,
         }

@@ -191,11 +191,11 @@ fn starting(held: &FileFacts, line: usize) -> Vec<&Entity> {
 /// it starts on or before the first and ends on or after the last; not
 /// `except`, not one without an end, not a Go `impl` holder; ties go to the
 /// later start, then the lowest IRI.
-fn innermost<'h>(held: &'h FileFacts, first: usize, last: usize, except: Option<&str>, only: impl Fn(&Entity) -> bool) -> Option<&'h Entity> {
+fn innermost<'h>(held: &'h FileFacts, first: usize, last: usize, except: &[&str], only: impl Fn(&Entity) -> bool) -> Option<&'h Entity> {
     let mut best: Option<&Entity> = None;
     for e in &held.entities {
         let (Some(start), Some(end)) = (e.start, e.end) else { continue };
-        if start > first || end < last || e.go_impl || Some(e.iri.as_str()) == except || !only(e) {
+        if start > first || end < last || e.go_impl || except.contains(&e.iri.as_str()) || !only(e) {
             continue;
         }
         if best.is_none_or(|b| (start, std::cmp::Reverse(&e.iri)) > (b.start.unwrap_or(0), std::cmp::Reverse(&b.iri))) {
@@ -205,18 +205,27 @@ fn innermost<'h>(held: &'h FileFacts, first: usize, last: usize, except: Option<
     best
 }
 
-/// The IRIs a run's primary link may name by its rule, with each one's doc.
-fn candidates<'h>(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, held: &'h FileFacts, r: &Counted) -> Option<(LinkKind, Vec<(&'h str, Option<&'h str>)>)> {
+/// The entities a run's primary link names by its rule, with each one's
+/// docs: one group per name the rule names (a doc of a declaration of
+/// several names documents each), any entity of a group satisfying it.
+type Groups<'h> = Vec<Vec<(&'h str, &'h [String])>>;
+
+fn candidates<'h>(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, held: &'h FileFacts, r: &Counted) -> Option<(LinkKind, Groups<'h>)> {
     let lang = c.file.lang;
-    let of = |es: Vec<&'h Entity>| es.into_iter().map(|e| (e.iri.as_str(), e.doc.as_deref())).collect::<Vec<_>>();
-    let file = || vec![(held.iri.as_str(), held.doc.as_deref())];
+    let of = |es: Vec<&'h Entity>| vec![es.into_iter().map(|e| (e.iri.as_str(), e.docs.as_slice())).collect::<Vec<_>>()];
+    let file = || vec![vec![(held.iri.as_str(), held.doc.as_slice())]];
+    // the entities starting on a member's line, by its name when it has one
+    let member = |(name, line): &(String, usize)| starting(held, *line).into_iter().filter(|e| name.is_empty() || e.label.as_deref() == Some(name.as_str())).collect::<Vec<_>>();
+    let each = |names: &[(String, usize)]| names.iter().map(|m| of(member(m)).remove(0)).collect::<Groups<'h>>();
     Some(match r.position {
         Position::Doc => (
             LinkKind::Documents,
             match r.family {
                 Family::Docstring | Family::InnerDoc if r.at_top => file(),
-                Family::Docstring => of(innermost(held, r.owner_line.unwrap_or(r.start_line), r.end_line, None, |_| true).into_iter().collect()),
-                Family::InnerDoc => of(innermost(held, r.start_line, r.end_line, None, |e| e.is_mod).into_iter().collect()),
+                Family::Docstring if r.after_member.is_some() => of(r.after_member.as_ref().map(member).unwrap_or_default()),
+                Family::Docstring => of(innermost(held, r.owner_line.unwrap_or(r.start_line), r.end_line, &[], |_| true).into_iter().collect()),
+                Family::InnerDoc => of(innermost(held, r.start_line, r.end_line, &[], |e| e.is_mod).into_iter().collect()),
+                _ if !r.declares.is_empty() => each(&r.declares),
                 _ if matches!(lang, Lang::Go | Lang::C) => of(r.doc_line.map(|l| starting(held, l)).unwrap_or_default()),
                 _ => {
                     let next = held.entities.iter().filter(|e| !e.go_impl).filter_map(|e| e.start).filter(|&s| s > r.end_line).min();
@@ -236,9 +245,8 @@ fn candidates<'h>(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, held: &
             (LinkKind::Precedes, of(starting(held, line)))
         }
         Position::Trailing => {
-            let (name, line) = r.after_member.as_ref().filter(|m| !doc_lines.contains(&m.1))?;
-            let named: Vec<&Entity> = starting(held, *line).into_iter().filter(|e| name.is_empty() || e.label.as_deref() == Some(name.as_str())).collect();
-            (LinkKind::Documents, of(named))
+            let m = r.after_member.as_ref().filter(|m| !doc_lines.contains(&m.1))?;
+            (LinkKind::Documents, if r.declares.is_empty() { of(member(m)) } else { each(&r.declares) })
         }
         Position::InsideBody => (LinkKind::CommentsInside, Vec::new()),
         Position::FileHeader | Position::Elsewhere => return None,
@@ -258,34 +266,38 @@ fn links(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, r: &Counted, n: 
     } else {
         None
     };
-    let mut want: Vec<(LinkKind, Vec<&str>)> = Vec::new();
+    // per link kind, the groups of IRIs that satisfy it: one kept link from each
+    let mut want: Vec<(LinkKind, Vec<Vec<&str>>)> = Vec::new();
     let mut reason = None;
     let mut unheld = None;
     match (refusal, c.held) {
         (None, Some(held)) => {
             let primary = candidates(c, gaps, doc_lines, held, r);
-            let stored = |k: LinkKind| n.links.iter().find(|l| l.0 == k).map(|l| l.1.as_str());
-            let mut documented = None;
-            if let Some((LinkKind::Documents, cands)) = &primary {
-                let agree = |iri: &str| cands.iter().any(|&(i, doc)| i == iri && holds(doc, normal));
-                documented = stored(LinkKind::Documents).filter(|i| agree(i)).or(cands.first().map(|x| x.0));
+            let mut documented = Vec::new();
+            if let Some((LinkKind::Documents, groups)) = &primary {
+                for g in groups {
+                    let agree = |iri: &str| g.iter().any(|&(i, docs)| i == iri && holds(docs, normal));
+                    let stored = n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.as_str()).find(|i| agree(i));
+                    documented.extend(stored.or(g.first().map(|x| x.0)));
+                }
             }
-            let enclosing = innermost(held, r.start_line, r.end_line, documented, |_| true).map(|e| e.iri.as_str());
+            let enclosing = innermost(held, r.start_line, r.end_line, &documented, |_| true).map(|e| e.iri.as_str());
+            let inside = vec![enclosing.into_iter().collect::<Vec<_>>()];
             match primary {
                 Some((LinkKind::CommentsInside, _)) => {
                     reason = enclosing.is_none().then_some(Reason::NotInGraph);
-                    want.push((LinkKind::CommentsInside, enclosing.into_iter().collect()));
+                    want.push((LinkKind::CommentsInside, inside));
                 }
-                Some((kind, cands)) => {
-                    reason = cands.is_empty().then_some(Reason::NotInGraph);
-                    let docs_hold = |iri: &str| kind != LinkKind::Documents || cands.iter().any(|&(i, doc)| i == iri && holds(doc, normal));
-                    let ok: Vec<&str> = cands.iter().map(|x| x.0).filter(|i| docs_hold(i)).collect();
+                Some((kind, groups)) => {
+                    reason = groups.iter().all(Vec::is_empty).then_some(Reason::NotInGraph);
+                    let docs_hold = |docs: &[String]| kind != LinkKind::Documents || holds(docs, normal);
+                    let oks: Vec<Vec<&str>> = groups.iter().map(|g| g.iter().filter(|x| docs_hold(x.1)).map(|x| x.0).collect()).collect();
                     // the rule names an entity, but no doc the graph holds for it has the text
-                    unheld = ok.is_empty().then(|| cands.first().map(|x| x.0)).flatten();
-                    want.push((kind, ok));
-                    want.push((LinkKind::CommentsInside, enclosing.into_iter().collect()));
+                    unheld = groups.iter().zip(&oks).find(|(g, ok)| !g.is_empty() && ok.is_empty()).map(|(g, _)| g[0].0);
+                    want.push((kind, oks));
+                    want.push((LinkKind::CommentsInside, inside));
                 }
-                None => want.push((LinkKind::CommentsInside, enclosing.into_iter().collect())),
+                None => want.push((LinkKind::CommentsInside, inside)),
             }
         }
         (why, _) => reason = candidates_due(r, doc_lines).then_some(why).flatten(),
@@ -294,7 +306,7 @@ fn links(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, r: &Counted, n: 
     let mut failed_documents = false;
     for (kind, iri) in std::mem::take(&mut n.links) {
         match want.iter().find(|w| w.0 == kind) {
-            Some((_, ok)) if ok.contains(&iri.as_str()) => {
+            Some((_, oks)) if oks.iter().any(|ok| ok.contains(&iri.as_str())) => {
                 t.pass(method(kind));
                 keep.push((kind, iri));
             }
@@ -304,9 +316,11 @@ fn links(c: &Checked, gaps: &Gaps, doc_lines: &BTreeSet<usize>, r: &Counted, n: 
             }
         }
     }
-    for (kind, ok) in &want {
-        if !ok.is_empty() && !keep.iter().any(|l| l.0 == *kind) {
-            t.fail(method(*kind), format!("{place} misses {}", ok[0]));
+    for (kind, oks) in &want {
+        for ok in oks.iter().filter(|ok| !ok.is_empty()) {
+            if !keep.iter().any(|l| l.0 == *kind && ok.contains(&l.1.as_str())) {
+                t.fail(method(*kind), format!("{place} misses {}", ok[0]));
+            }
         }
     }
     if let Some(iri) = unheld.filter(|_| !failed_documents) {
@@ -352,32 +366,57 @@ fn normalized(lang: Lang, pieces: &[String], family: Family, redact: bool) -> St
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Whether a graph doc holds a normalised text. An empty text is held by
-/// any doc, and by none: an empty docstring or a bare `///` adds nothing a
-/// doc could show.
-fn holds(doc: Option<&str>, normal: &str) -> bool {
-    normal.is_empty() || doc.is_some_and(|d| d.split_whitespace().collect::<Vec<_>>().join(" ").contains(normal))
+/// Whether one of an entity's docs holds a normalised text. An empty text
+/// is held by any doc, and by none: an empty docstring or a bare `///` adds
+/// nothing a doc could show.
+fn holds(docs: &[String], normal: &str) -> bool {
+    normal.is_empty() || docs.iter().any(|d| spaced(d).contains(normal))
+}
+
+/// A text with every run of whitespace one space, the ends trimmed.
+fn spaced(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The reverse cross-check: each doc the graph holds in a file narratives
-/// read is exactly the narratives that document it, joined in byte order. A
-/// doc a run in a syntax error holds is left out: that run links nothing.
+/// read is exactly the narratives that document it, joined in byte order.
+/// An IRI with several definitions or docs holds one doc per definition:
+/// its docs are its narratives' texts, as sets. A doc a run in a syntax
+/// error holds is left out: that run links nothing.
 fn reverse(held: &FileFacts, narratives: &[Narrative], texts: &[Option<String>], runs: &[Counted], f: &FileInput, c: &Checked, t: &mut Tally) {
     let mut by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (n, text) in narratives.iter().zip(texts) {
-        if let (Some(iri), Some(text)) = (n.links.iter().find(|l| l.0 == LinkKind::Documents).map(|l| l.1.as_str()), text) {
-            by.entry(iri).or_default().push(text);
+        for (_, iri) in n.links.iter().filter(|l| l.0 == LinkKind::Documents) {
+            if let Some(text) = text.as_deref().filter(|t| !t.is_empty()) {
+                by.entry(iri.as_str()).or_default().push(text);
+            }
         }
     }
     let in_error: Vec<String> = runs.iter().filter(|r| r.in_error).map(|r| normalized(f.lang, &r.tokens.iter().map(|&(s, e)| String::from_utf8_lossy(&f.blob[s..e]).into_owned()).collect::<Vec<_>>(), r.family, c.redact)).collect();
-    let docs = std::iter::once((held.iri.as_str(), held.doc.as_deref())).chain(held.entities.iter().map(|e| (e.iri.as_str(), e.doc.as_deref())));
-    for (iri, doc) in docs {
-        let Some(doc) = doc else { continue };
-        let want = doc.split_whitespace().collect::<Vec<_>>().join(" ");
-        let got = by.get(iri).map(|ts| ts.iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join(" ")).unwrap_or_default();
-        if got == want {
+    // a JSDoc `@typedef` declares a type and its `@property` fields inside the
+    // comment: the docs of what starts in a JSDoc's lines are pieces of its text
+    let jsdocs: Vec<(usize, usize, &str)> = narratives
+        .iter()
+        .zip(texts)
+        .filter(|(n, _)| matches!(f.lang, Lang::JavaScript | Lang::TypeScript | Lang::Tsx) && n.run.family == Family::OuterDoc)
+        .filter_map(|(n, text)| text.as_deref().map(|t| (n.run.start_line, n.run.end_line, t)))
+        .collect();
+    let declared_inside = |start: Option<usize>, docs: &[String]| start.is_some_and(|s| jsdocs.iter().any(|&(a, b, t)| a <= s && s <= b && docs.iter().all(|d| t.contains(&spaced(d)))));
+    let file = std::iter::once((held.iri.as_str(), held.doc.as_slice(), 1, None));
+    let mut seen = BTreeSet::new();
+    for (iri, docs, defs, start) in file.chain(held.entities.iter().map(|e| (e.iri.as_str(), e.docs.as_slice(), e.defs, e.start))) {
+        if docs.is_empty() || !seen.insert(iri) {
+            continue;
+        }
+        let got = by.get(iri).map(Vec::as_slice).unwrap_or_default();
+        let holds_all = if defs > 1 || docs.len() > 1 {
+            docs.iter().map(|d| spaced(d)).collect::<BTreeSet<_>>() == got.iter().map(|t| t.to_string()).collect()
+        } else {
+            spaced(&docs[0]) == got.join(" ")
+        };
+        if holds_all || (got.is_empty() && declared_inside(start, docs)) {
             t.pass("reverse");
-        } else if got.is_empty() && in_error.iter().any(|e| !e.is_empty() && holds(Some(doc), e)) {
+        } else if got.is_empty() && in_error.iter().any(|e| !e.is_empty() && holds(docs, e)) {
             continue;
         } else {
             t.fail("reverse", format!("{} {iri}: the graph's doc is not the narratives that document it", f.path));
@@ -396,7 +435,7 @@ mod tests {
     const RUST: &str = "/// A point.\n/// On a plane.\npub struct Point {\n    /// Across.\n    pub x: i32,\n}\n\n// Above f.\n#[inline]\npub fn f() {\n    // inside\n}\n";
 
     fn entity(iri: &str, label: &str, lines: (usize, usize), doc: Option<&str>) -> Entity {
-        Entity { iri: iri.to_string(), label: Some(label.to_string()), start: Some(lines.0), end: Some(lines.1), doc: doc.map(String::from), go_impl: false, is_mod: false }
+        Entity { iri: iri.to_string(), label: Some(label.to_string()), start: Some(lines.0), end: Some(lines.1), docs: doc.map(String::from).into_iter().collect(), defs: 1, go_impl: false, is_mod: false }
     }
 
     fn graph(path: &str, doc: Option<&str>, entities: Vec<Entity>) -> GraphFacts {
@@ -563,6 +602,202 @@ mod tests {
         let (t, ns) = checked("m.py", Lang::Python, py, &g, false, |_| {});
         assert!(t.failed.is_empty(), "{:?}", t.failures);
         assert_eq!(ns[0].links, [(LinkKind::Documents, "g:C".to_string()), (LinkKind::CommentsInside, "g:C/field/x".to_string())], "graph spans are lines: the field's holds the docstring's");
+    }
+
+    #[test]
+    fn a_class_attributes_docstring_documents_the_attribute_before_it() {
+        let py = "class C:\n    x: int = 1\n    \"\"\"X doc.\"\"\"\n    y = 2\n";
+        let g = graph("m.py", None, vec![entity("g:C", "C", (1, 4), None), entity("g:C/field/x", "x", (2, 2), Some("X doc.")), entity("g:C/field/y", "y", (4, 4), None)]);
+        let (t, ns) = checked("m.py", Lang::Python, py, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 1, "{:?}", t.failures);
+        assert_eq!(ns[0].links, [(LinkKind::Documents, "g:C/field/x".to_string()), (LinkKind::CommentsInside, "g:C".to_string())]);
+        let (t, _) = checked("m.py", Lang::Python, py, &g, false, |ns| ns[0].links[0].1 = "g:C/field/y".to_string());
+        assert_eq!(failed(&t), [("documents", 2), ("reverse", 1)], "the wrong attribute, the one it misses, and the attribute's doc: {:?}", t.failures);
+    }
+
+    /// A macro defined in each branch of a guard is one IRI with a span and
+    /// a doc for each definition: each narrative documents its definition,
+    /// and the IRI's docs are the narratives that document it, as a set.
+    /// A field doc in a struct a function's type defines documents the field.
+    #[test]
+    fn a_field_doc_in_a_function_type_documents_the_field() {
+        let g = graph("a.c", None, vec![entity("g:p", "p", (1, 4), None), entity("g:p/x", "x", (3, 3), Some("across")), entity("g:make", "make", (1, 7), None)]);
+        let (t, ns) = checked("a.c", Lang::C, "struct p {\n  /* across */\n  int x;\n} make(void) {\n  /* inside */\n  return (struct p){0};\n}\n", &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 1, "{:?}", t.failures);
+        assert_eq!(ns[0].links, [(LinkKind::Documents, "g:p/x".to_string()), (LinkKind::CommentsInside, "g:make".to_string())], "inside both, the tie to the lowest IRI");
+    }
+
+    /// A comment trailing an enumerator past its comma documents it, and so
+    /// does one trailing a variable declared on one line at file scope, each
+    /// of its names; the graph holds them as their docs.
+    #[test]
+    fn a_trailing_comment_documents_an_enumerator_past_its_comma_and_a_one_line_global() {
+        let src = "enum op {\n  OP_MOVE,/* A B */\n  OP_LAST /* last */\n};\nstatic int pipe_fds[2];   /* Pipe. */\nstatic int a = 1, b; /* a and b */\n";
+        let g = graph(
+            "a.c",
+            None,
+            vec![
+                entity("g:op", "op", (1, 4), None),
+                entity("g:op/OP_MOVE", "OP_MOVE", (2, 2), Some("A B")),
+                entity("g:op/OP_LAST", "OP_LAST", (3, 3), Some("last")),
+                entity("g:pipe_fds", "pipe_fds", (5, 5), Some("Pipe.")),
+                entity("g:a", "a", (6, 6), Some("a and b")),
+                entity("g:b", "b", (6, 6), Some("a and b")),
+            ],
+        );
+        let (t, ns) = checked("a.c", Lang::C, src, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 5, "{:?} {:?}", t.failures, t.verified);
+        let documents: Vec<Vec<&str>> = ns.iter().map(|n| n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.as_str()).collect()).collect();
+        assert_eq!(documents, [vec!["g:op/OP_MOVE"], vec!["g:op/OP_LAST"], vec!["g:pipe_fds"], vec!["g:a", "g:b"]]);
+    }
+
+    /// A doc of a function the graph does not hold names no struct its type
+    /// defines on the same line.
+    #[test]
+    fn a_doc_of_a_function_the_graph_lacks_names_nothing_else_on_its_line() {
+        let g = graph("a.c", None, vec![entity("g:S", "S", (2, 2), None)]);
+        let (t, ns) = checked("a.c", Lang::C, "/* F. */\nstruct S { int a; } f(void) { return (struct S){0}; }\n", &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!((ns[0].links.len(), ns[0].unlinked), (0, Some(Reason::NotInGraph)));
+    }
+
+    /// A JSDoc above an import documents each import the statement makes; a
+    /// plain comment above one precedes it.
+    #[test]
+    fn a_jsdoc_above_an_import_documents_the_import() {
+        let g = graph("a.ts", None, vec![entity("g:a", "a", (4, 4), Some("Theming.")), entity("g:b", "b", (4, 4), Some("Theming.")), entity("g:c", "c", (6, 6), None)]);
+        let (t, ns) = checked("a.ts", Lang::TypeScript, "/**\n * Theming.\n */\nimport { a, b } from \"m\";\n// plain\nimport c from \"n\";\n", &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!(ns.iter().map(|n| (n.links.clone(), n.unlinked)).collect::<Vec<_>>(), [(vec![(LinkKind::Documents, "g:a".to_string()), (LinkKind::Documents, "g:b".to_string())], None), (vec![(LinkKind::Precedes, "g:c".to_string())], None)]);
+    }
+
+    /// A JSDoc above a destructured `require` documents each import it binds;
+    /// above a `require` bound to one name, the constant that name is; above
+    /// both in one statement, the constant only.
+    #[test]
+    fn a_jsdoc_above_a_require_documents_what_it_binds() {
+        let import = |iri: &str, line: usize, doc: Option<&str>| Entity { label: None, ..entity(iri, "-", (line, line), doc) };
+        let g = graph("a.js", None, vec![import("g:i/q.r", 2, Some("D.")), import("g:i/q.s", 2, Some("D.")), entity("g:c/u", "u", (4, 4), Some("U.")), import("g:i/v", 4, None), entity("g:c/w", "w", (6, 6), Some("M.")), import("g:i/x", 6, None), import("g:i/z.y", 6, None), import("g:i/m.k", 8, Some("R."))]);
+        let (t, ns) = checked("a.js", Lang::JavaScript, "/** D. */\nconst { r, s: t } = require(\"q\");\n/** U. */\nconst u = require(\"v\");\n/** M. */\nconst w = require(\"x\"), { y } = require(\"z\");\n/** R. */\nconst { k, ...rest } = require(\"m\");\n", &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        let documents = |n: &Narrative| n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.clone()).collect::<Vec<_>>();
+        assert_eq!(ns.iter().map(documents).collect::<Vec<_>>(), [vec!["g:i/q.r".to_string(), "g:i/q.s".to_string()], vec!["g:c/u".to_string()], vec!["g:c/w".to_string()], vec!["g:i/m.k".to_string()]], "a rest element binds no import");
+    }
+
+    /// A JSDoc `@typedef` declares a type and its `@property` fields inside
+    /// the comment: their docs are pieces of it. A JSDoc above `this.name =`
+    /// in a constructor documents the field it makes.
+    #[test]
+    fn a_jsdoc_typedef_holds_its_pieces_and_a_this_field_takes_its_doc() {
+        let src = "/** A spec.\n * @typedef {Object} Spec\n * @property {string} name - The name.\n */\nclass Spec {\n  constructor(name) {\n    /** The name. */\n    this.name = name;\n  }\n}\n";
+        let whole = "A spec.\n@typedef {Object} Spec\n@property {string} name - The name.";
+        let g = graph("a.js", None, vec![
+            entity("g:type/Spec", "Spec", (2, 2), Some(whole)),
+            entity("g:type/Spec/name", "name", (3, 3), Some("The name.")),
+            entity("g:struct/Spec", "Spec", (5, 10), Some(whole)),
+            entity("g:struct/Spec/name", "name", (8, 8), Some("The name.")),
+        ]);
+        let (t, ns) = checked("a.js", Lang::JavaScript, src, &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        let documents = |n: &Narrative| n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.clone()).collect::<Vec<_>>();
+        assert_eq!(ns.iter().map(documents).collect::<Vec<_>>(), [vec!["g:struct/Spec".to_string()], vec!["g:struct/Spec/name".to_string()]]);
+    }
+
+    /// A JSDoc above a declaration of several names, exported or not,
+    /// documents each, a name on a later line too; a doc further up, none.
+    #[test]
+    fn a_jsdoc_above_several_names_documents_each() {
+        let src = "/** Both. */\nexport const a = 1,\n  b = () => 2;\n/** Far. */\n\nconst c = 3;\n";
+        let g = graph("a.ts", None, vec![entity("g:a", "a", (2, 2), Some("Both.")), entity("g:b", "b", (3, 3), Some("Both.")), entity("g:c", "c", (6, 6), None)]);
+        let (t, ns) = checked("a.ts", Lang::TypeScript, src, &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        let documents = |n: &Narrative| n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.clone()).collect::<Vec<_>>();
+        assert_eq!(ns.iter().map(documents).collect::<Vec<_>>(), [vec!["g:a".to_string(), "g:b".to_string()], vec![]]);
+    }
+
+    /// In a macro's body, a doc reaches the item past an attribute written as
+    /// tokens, as the graph's reading of the body does.
+    #[test]
+    fn a_doc_in_a_macro_body_reaches_its_item_past_an_attribute() {
+        let src = "macro_rules! m {\n    () => {\n        /// The fields.\n        #[derive(Clone)]\n        struct S {\n            a: u8,\n        }\n    };\n}\n";
+        let g = graph("a.rs", None, vec![entity("g:m", "m", (1, 9), None), entity("g:S", "S", (5, 7), Some("The fields.")), entity("g:a", "a", (6, 6), None)]);
+        let (t, ns) = checked("a.rs", Lang::Rust, src, &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!(ns[0].links, [(LinkKind::Documents, "g:S".to_string()), (LinkKind::CommentsInside, "g:m".to_string())]);
+    }
+
+    /// A comment after a member that names nothing (an anonymous struct, a
+    /// name an erased macro blanked) documents nothing.
+    #[test]
+    fn a_comment_after_a_member_naming_nothing_documents_nothing() {
+        let g = graph("a.c", None, vec![entity("g:s", "s", (1, 4), None), entity("g:x", "x", (2, 2), None)]);
+        let (t, ns) = checked("a.c", Lang::C, "struct s {\n  struct { int x; }; /* anon */\n  int ; /* erased */\n};\n", &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!(ns.iter().map(|n| (n.links.iter().filter(|l| l.0 == LinkKind::Documents).count(), n.unlinked)).collect::<Vec<_>>(), [(0, None), (0, None)]);
+    }
+
+    /// A doc of a field that declares no name names nothing, not the struct
+    /// the field defines on its line.
+    #[test]
+    fn a_doc_of_a_field_naming_nothing_names_nothing() {
+        let g = graph("a.c", None, vec![entity("g:o", "o", (1, 5), None), entity("g:n", "n", (3, 3), None), entity("g:o/b", "b", (4, 4), None)]);
+        let (t, ns) = checked("a.c", Lang::C, "struct o {\n  /* N. */\n  struct n { int a; };\n  int b;\n};\n", &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!((ns[0].links.iter().filter(|l| l.0 == LinkKind::Documents).count(), ns[0].unlinked), (0, Some(Reason::NotInGraph)));
+    }
+
+    #[test]
+    fn an_entity_defined_in_each_branch_of_a_guard_is_checked_per_definition() {
+        let c = "/* push */\n#if defined(X)\n#define P(L) a(L)\n#else\n/* other */\n#define P(L) b(L)\n#endif\n";
+        let defs = |docs: &[&str]| {
+            let one = |lines| Entity { defs: 2, docs: docs.iter().map(|d| d.to_string()).collect(), ..entity("g:P", "P", lines, None) };
+            graph("a.h", None, vec![one((3, 3)), one((6, 6))])
+        };
+        let (t, ns) = checked("a.h", Lang::C, c, &defs(&["other", "push"]), false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 1, "{:?}", t.failures);
+        assert_eq!([&ns[0].links, &ns[1].links], [&[(LinkKind::Documents, "g:P".to_string())]; 2]);
+        let (t, _) = checked("a.h", Lang::C, c, &defs(&["push"]), false, |_| {});
+        assert_eq!(failed(&t), [("documents", 1)], "a definition's doc the graph lacks fails its link, once: {:?}", t.failures);
+    }
+
+    /// A Go group's doc documents each member without a doc of its own; a
+    /// C member's trailing comment documents each name of its declaration.
+    #[test]
+    fn a_doc_of_several_names_documents_each_and_misses_none() {
+        let go = "package p\n\n// Limits.\nconst (\n\tA = 1\n\t// B doc\n\tB = 2\n\tC, D = 3, 4\n)\n";
+        let g = graph("p.go", None, vec![entity("g:A", "A", (5, 5), Some("Limits.")), entity("g:B", "B", (7, 7), Some("B doc")), entity("g:C", "C", (8, 8), Some("Limits.")), entity("g:D", "D", (8, 8), Some("Limits."))]);
+        let (t, ns) = checked("p.go", Lang::Go, go, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 4, "{:?}", t.failures);
+        let docs = |n: &Narrative| n.links.iter().filter(|l| l.0 == LinkKind::Documents).map(|l| l.1.clone()).collect::<Vec<_>>();
+        assert_eq!(docs(&ns[0]), ["g:A", "g:C", "g:D"]);
+        let (t, _) = checked("p.go", Lang::Go, go, &g, false, |ns| ns[0].links.retain(|l| l.1 != "g:C"));
+        assert_eq!(failed(&t), [("documents", 1), ("reverse", 1)], "the member it misses, and that member's doc: {:?}", t.failures);
+        let c = "struct s {\n  int a, b; /* a and b */\n};\n";
+        let g = graph("a.c", None, vec![entity("g:s", "s", (1, 3), None), entity("g:s/a", "a", (2, 2), Some("a and b")), entity("g:s/b", "b", (2, 2), Some("a and b"))]);
+        let (t, ns) = checked("a.c", Lang::C, c, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 2, "{:?}", t.failures);
+        assert_eq!(docs(&ns[0]), ["g:s/a", "g:s/b"]);
+        let c = "/* P. */\nstatic struct p { int h; } p;\n";
+        let g = graph("b.c", None, vec![entity("g:struct/p", "p", (2, 2), Some("P.")), entity("g:var/p", "p", (2, 2), Some("P."))]);
+        let (t, ns) = checked("b.c", Lang::C, c, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 2, "a type and a variable of one name are two: {:?}", t.failures);
+        assert_eq!(docs(&ns[0]), ["g:struct/p", "g:var/p"]);
+        let c = "/* E. */\ntypedef /* x */\n  enum E { A } E_t;\n";
+        let g = graph("e.c", None, vec![entity("g:E_t", "E_t", (3, 3), Some("E."))]);
+        let (t, ns) = checked("e.c", Lang::C, c, &g, false, |_| {});
+        assert!(t.failed.is_empty() && t.verified["reverse"] == 1, "a type a typedef defines in place, at its own line: {:?}", t.failures);
+        assert_eq!(docs(&ns[0]), ["g:E_t"]);
+    }
+
+    /// A doc of a field the graph does not hold names no other entity that
+    /// starts on its line (a union the field's type defines).
+    #[test]
+    fn a_doc_of_a_field_the_graph_lacks_names_nothing_else_on_its_line() {
+        let c = "struct s {\n  union {\n    /* Set. */\n    union u { int a; } set;\n  } iter;\n};\n";
+        let g = graph("a.c", None, vec![entity("g:s", "s", (1, 6), None), entity("g:s/iter", "iter", (2, 5), None), entity("g:u", "u", (4, 4), None)]);
+        let (t, ns) = checked("a.c", Lang::C, c, &g, false, |_| {});
+        assert!(t.failed.is_empty(), "{:?}", t.failures);
+        assert_eq!((ns[0].links.iter().filter(|l| l.0 == LinkKind::Documents).count(), ns[0].unlinked), (0, Some(Reason::NotInGraph)));
     }
 
     #[test]

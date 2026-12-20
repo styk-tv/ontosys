@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.20.0 — narratives: every doc reaches its declaration
+
+- Narratives (`ontosys build --narratives`, not yet a stable API): on the
+  C, Go, Python, Rust and TypeScript repositories measured, no link fails
+  its checks and every comment found is kept. The build reports how many
+  links it checked.
+- More docs reach their declaration, in the graph and in narratives alike:
+  - Python: class attribute docstrings;
+  - C: macros, prototypes, globals and typedefs; each name of a declaration
+    of several; a comment trailing an enumerator past its comma, or a
+    variable declared on one line; an include guard's `#define` documents
+    nothing;
+  - Rust: impls, statics, `use` items, associated types and tuple fields;
+    a doc in a macro body past an attribute written as tokens;
+  - TypeScript and JavaScript: a JSDoc above an import, a destructured
+    `require`, an exported or several-name declaration and `this.x = …` in
+    a constructor; `@typedef` and `@property` stay inside their JSDoc.
+- `narratives.ttl`, the vocabulary of narratives, is written beside the
+  graph with the other ontology files.
+- Fixes: a C prototype named in parentheses after an unknown macro
+  (`API int (f) (void);`) is named `f`, no longer by its return type, so
+  such prototypes no longer share one IRI; a Python docstring indented with
+  a non-ASCII space keeps its text; `"hello"@en` is no person handle.
+
 ## 0.19.33 — `ontosys build --narratives`
 
 - `ontosys build --narratives` writes `narratives.jsonl` and its context

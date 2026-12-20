@@ -18,7 +18,7 @@ pub mod prepass;
 pub mod rdf;
 
 use std::collections::BTreeSet;
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +92,8 @@ pub struct CFunction {
 pub struct CPrototype {
     pub name: String,
     pub signature: String,
+    /// Cleaned text of the comment block directly above the declaration
+    pub comment: Option<String>,
     pub line: usize,
     pub end_line: usize,
 }
@@ -139,6 +141,8 @@ pub struct CEnum {
 pub struct CTypedef {
     pub name: String,
     pub text: String,
+    /// Cleaned text of the comment block directly above the typedef
+    pub comment: Option<String>,
     pub line: usize,
     pub end_line: usize,
 }
@@ -148,6 +152,9 @@ pub struct CMacro {
     pub name: String,
     pub params: Option<String>,
     pub value: String,
+    /// Cleaned text of the comment block directly above the `#define`; none
+    /// for an include guard's
+    pub comment: Option<String>,
     pub line: usize,
     /// Its last line, continuation lines included
     pub end_line: usize,
@@ -158,6 +165,8 @@ pub struct CGlobal {
     pub name: String,
     pub type_text: String,
     pub is_static: bool,
+    /// Cleaned text of the comment block directly above the declaration
+    pub comment: Option<String>,
     pub line: usize,
     pub end_line: usize,
 }
@@ -195,29 +204,12 @@ pub fn extract_with(parser: &mut Parser, rel_path: &str, raw: &str, macros: Opti
         hash_skipped: !exact,
         ..Default::default()
     };
-    let Some(mut tree) = parser.parse(src, None) else {
+    let Some((tree, errors, flattened)) = parse_flattening(parser, src) else {
         file.parse_errors = 1;
         return file;
     };
-    file.parse_errors = count_errors(tree.root_node());
-
-    // tree-sitter cannot represent preprocessor conditionals that interleave
-    // with statements (an `#ifdef` inside an else-if chain), and its recovery
-    // can then swallow the rest of the file. Re-parse with those lines blanked
-    // and keep whichever parse is cleaner. Deterministic: same input, same pick.
-    let flattened;
-    let mut src = src;
-    if file.parse_errors > 0 {
-        flattened = flatten_for_reparse(src);
-        if let Some(t2) = parser.parse(&flattened, None) {
-            let e2 = count_errors(t2.root_node());
-            if e2 < file.parse_errors {
-                file.parse_errors = e2;
-                tree = t2;
-                src = &flattened;
-            }
-        }
-    }
+    file.parse_errors = errors;
+    let src: &str = flattened.as_deref().unwrap_or(src);
     // Hashes are cut from the original bytes at the parse's offsets: only
     // sound while the parsed text keeps every offset.
     let original = original.filter(|o| o.len() == src.len());
@@ -270,7 +262,7 @@ fn walk_top(node: Node, b: &[u8], raw: &[u8], original: Option<&[u8]>, file: &mu
                     file.functions.push(f);
                 }
             }
-            "declaration" => declaration(ch, b, file),
+            "declaration" => declaration(ch, b, raw, file),
             "preproc_include" => {
                 if let Some(p) = ch.child_by_field_name("path") {
                     let t = text(p, b).trim_matches(|c| c == '"' || c == '<' || c == '>');
@@ -308,7 +300,19 @@ fn define(ch: Node, name: Node, b: &[u8], raw: &[u8]) -> CMacro {
         let from = value.map_or(tail, |v| v.start_byte());
         text_value = norm_ws(&String::from_utf8_lossy(&b[from..end]));
     }
-    CMacro { name: text(name, b).to_string(), params: params.map(|p| norm_ws(text(p, b))), value: text_value, line, end_line }
+    let comment = leading_comment(ch, b, raw).filter(|_| !is_include_guard(ch, name, b, raw));
+    CMacro { name: text(name, b).to_string(), params: params.map(|p| norm_ws(text(p, b))), value: text_value, comment, line, end_line }
+}
+
+/// Whether a `#define NAME` is an include guard's: the line right above it,
+/// as written, is `#ifndef NAME`. Such a define is no declaration a comment
+/// documents; the comment above the guard is the file's.
+fn is_include_guard(def: Node, name: Node, b: &[u8], raw: &[u8]) -> bool {
+    let raw = if raw.len() == b.len() { raw } else { b };
+    let Some((s, e)) = line_above(b, line_start(b, def.start_byte())) else { return false };
+    let directive = raw[s..e].trim_ascii().strip_prefix(b"#").map(<[u8]>::trim_ascii_start);
+    let tested = directive.and_then(|d| d.strip_prefix(b"ifndef")).filter(|t| t.first().is_some_and(u8::is_ascii_whitespace));
+    tested.is_some_and(|t| t.trim_ascii() == text(name, b).as_bytes())
 }
 
 /// The end (the byte before its last newline) of the directive whose line
@@ -384,7 +388,7 @@ fn top_level_call(node: Node, b: &[u8], file: &mut CFile) {
     }
 }
 
-fn declaration(node: Node, b: &[u8], file: &mut CFile) {
+fn declaration(node: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
     let storage = storage_classes(node, b);
     let is_static = storage.contains("static");
     let mut c = node.walk();
@@ -407,6 +411,7 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                     file.prototypes.push(CPrototype {
                         name,
                         signature: norm_ws(text(node, b).trim_end_matches(';')),
+                        comment: leading_comment(node, b, raw),
                         line: node.start_position().row + 1,
                         end_line: last_line(node),
                     });
@@ -420,10 +425,13 @@ fn declaration(node: Node, b: &[u8], file: &mut CFile) {
                     continue;
                 }
                 let decl_text = strip_span(text(inner, b), inner, &name_node(inner).unwrap_or(inner), b);
+                // a comment after a declaration on one line is its doc when none is above it
+                let one_line = node.start_position().row == node.end_position().row;
                 file.globals.push(CGlobal {
                     name,
                     type_text: norm_ws(&format!("{} {}", text(t, b), decl_text)),
                     is_static,
+                    comment: leading_comment(node, b, raw).or_else(|| one_line.then(|| trailing_comment(node, b)).flatten()),
                     line: node.start_position().row + 1,
                     end_line: last_line(node),
                 });
@@ -630,6 +638,7 @@ fn collect_types(root: Node, b: &[u8], raw: &[u8], file: &mut CFile) {
                             file.typedefs.push(CTypedef {
                                 name,
                                 text: norm_ws(text(n, b).trim_end_matches(';')),
+                                comment: leading_comment(n, b, raw),
                                 line: n.start_position().row + 1,
                                 end_line: last_line(n),
                             });
@@ -727,6 +736,44 @@ fn is_upper_macro(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// A C parse as the graph keeps it: of `src`, or of `src` flattened (with
+/// the text) when that parses with fewer errors. tree-sitter cannot represent
+/// preprocessor conditionals that interleave with statements (an `#ifdef`
+/// inside an else-if chain), and its recovery can then swallow the rest of
+/// the file. Deterministic: same input, same pick.
+fn parse_flattening(parser: &mut Parser, src: &str) -> Option<(Tree, usize, Option<String>)> {
+    let tree = parser.parse(src, None)?;
+    let errors = count_errors(tree.root_node());
+    if errors > 0 {
+        let flattened = flatten_for_reparse(src);
+        let reparse = parser.parse(&flattened, None).map(|t| {
+            let e = count_errors(t.root_node());
+            (t, e)
+        });
+        if let Some((t2, e2)) = reparse.filter(|&(_, e2)| e2 < errors) {
+            return Some((t2, e2, Some(flattened)));
+        }
+    }
+    Some((tree, errors, None))
+}
+
+/// The text the graph's parse of a C file reads, as narratives read it: the
+/// prepass's rewrite or its flattened re-parse, whichever the graph keeps,
+/// with every comment's bytes as written (one on a blanked line, or in an
+/// erased macro's arguments, is still there to read).
+pub fn narrative_text(parser: &mut Parser, raw: &str, lists: &prepass::MacroLists) -> Vec<u8> {
+    let pre = prepass::prepass(raw, lists);
+    let mut out = match parse_flattening(parser, &pre) {
+        Some((_, _, Some(flat))) => flat,
+        _ => pre,
+    }
+    .into_bytes();
+    for (start, end) in comment_spans(raw.as_bytes()) {
+        out[start..end].copy_from_slice(&raw.as_bytes()[start..end]);
+    }
+    out
+}
+
 fn count_errors(root: Node) -> usize {
     let mut n_err = 0;
     let mut stack = vec![root];
@@ -750,7 +797,7 @@ fn storage_classes(n: Node, b: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-fn contains_kind(n: Node, kind: &str) -> bool {
+pub(crate) fn contains_kind(n: Node, kind: &str) -> bool {
     let mut cur = Some(n);
     while let Some(x) = cur {
         if x.kind() == kind {
@@ -769,8 +816,27 @@ fn name_node(n: Node) -> Option<Node> {
             "identifier" | "field_identifier" | "type_identifier" => return Some(cur),
             // `(*name)` in a function-pointer declarator has no field name
             "parenthesized_declarator" => cur = cur.named_child(0)?,
+            "function_declarator" => match misread_name(cur) {
+                Some(name) => return Some(name),
+                None => cur = cur.child_by_field_name("declarator")?,
+            },
             _ => cur = cur.child_by_field_name("declarator")?,
         }
+    }
+}
+
+/// `MACRO T (name) (…)` with MACRO unknown (lua's `LUA_API int (lua_gettop)
+/// (lua_State *L)`) parses as a function declarator that holds another, a
+/// function returning a function, which C has not: T read as a name and
+/// `(name)` as a lone parameter's type. The name is that type identifier.
+pub(crate) fn misread_name(fd: Node) -> Option<Node> {
+    let inner = fd.child_by_field_name("declarator").filter(|d| d.kind() == "function_declarator")?;
+    let params = inner.child_by_field_name("parameters")?;
+    let mut c = params.walk();
+    let params: Vec<Node> = params.named_children(&mut c).filter(|p| p.kind() != "comment").collect();
+    match params[..] {
+        [p] if p.kind() == "parameter_declaration" && p.child_by_field_name("declarator").is_none() => p.child_by_field_name("type").filter(|t| t.kind() == "type_identifier"),
+        _ => None,
     }
 }
 
@@ -922,8 +988,13 @@ fn starts_own_line(n: Node, b: &[u8]) -> bool {
     is_blank(&b[line_start(b, start)..start])
 }
 
+/// The comment after `n` on the line `n` ends on (past an enumerator's
+/// comma: `A, /* doc */`).
 fn trailing_comment(n: Node, b: &[u8]) -> Option<String> {
-    let next = n.next_sibling()?;
+    let mut next = n.next_sibling()?;
+    if next.kind() == "," {
+        next = next.next_sibling()?;
+    }
     if next.kind() == "comment" && next.start_position().row == n.end_position().row {
         return clean_comment(text(next, b));
     }
@@ -1086,21 +1157,38 @@ fn is_bare_macro_line(line: &str) -> bool {
 
 /// Byte spans of identifiers in code (outside comments and string/char literals).
 fn code_identifiers(s: &[u8]) -> Vec<(usize, usize)> {
+    lex(s).0
+}
+
+/// Byte spans of comments (outside string/char literals).
+fn comment_spans(s: &[u8]) -> Vec<(usize, usize)> {
+    lex(s).1
+}
+
+/// Byte spans, each a start and an end.
+type Spans = Vec<(usize, usize)>;
+
+/// Byte spans of identifiers in code, and of comments.
+fn lex(s: &[u8]) -> (Spans, Spans) {
     let n = s.len();
-    let mut out = Vec::new();
+    let (mut out, mut comments) = (Vec::new(), Vec::new());
     let mut i = 0;
     while i < n {
         let c = s[i];
         if c == b'/' && i + 1 < n && s[i + 1] == b'*' {
+            let start = i;
             i += 2;
             while i + 1 < n && !(s[i] == b'*' && s[i + 1] == b'/') {
                 i += 1;
             }
             i += 2;
+            comments.push((start, i.min(n)));
         } else if c == b'/' && i + 1 < n && s[i + 1] == b'/' {
+            let start = i;
             while i < n && s[i] != b'\n' {
                 i += 1;
             }
+            comments.push((start, i));
         } else if c == b'"' || c == b'\'' {
             i += 1;
             while i < n && s[i] != c && s[i] != b'\n' {
@@ -1124,7 +1212,7 @@ fn code_identifiers(s: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
     }
-    out
+    (out, comments)
 }
 
 /// Index just past the `(...)` group starting at the first non-blank after `from`.
@@ -1212,6 +1300,50 @@ mod tests {
         /// the node opens a guard.
         pub(super) static GUARD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
+    /// Narratives read the text the graph parsed, every comment as written:
+    /// the flattened re-parse when the graph keeps it, and a comment on a
+    /// blanked line or in an erased macro's arguments still there to read.
+    #[test]
+    fn narratives_read_the_text_the_graph_parsed_with_every_comment() {
+        let lists = prepass::derive_macros(&[("a.h".into(), "#define ALIGNED(n) __attribute__((aligned(n)))\n".into())]);
+        let src = "ALIGNED(/* x */ 8) int k; // k\n";
+        assert_eq!(narrative_text(&mut new_parser(), src, &lists), b"        /* x */    int k; // k\n");
+        let src = "/* doc */\nFMT(3, 4)\nvoid\nf(int a) {\n}\n#ifdef X /* x */\nint a;\n#endif\n";
+        assert_eq!(narrative_text(&mut new_parser(), src, &lists), b"/* doc */\n         \nvoid\nf(int a) {\n}\n         /* x */\nint a;\n      \n");
+        let clean = "#ifdef X /* x */\nint a;\n#endif\n";
+        assert_eq!(narrative_text(&mut new_parser(), clean, &lists), clean.as_bytes(), "a parse with no error is kept");
+    }
+
+    /// A prototype whose name is in parentheses (`int (f) (void);`, which
+    /// keeps a function-like macro of that name from expanding) is named by
+    /// its name, never by its return type.
+    #[test]
+    fn a_parenthesized_prototype_is_named_by_its_name() {
+        let src = "LUA_API int (lua_gettop) (lua_State *L);\nLUA_API void (lua_settop) (lua_State *L, int idx);\nint (plain) (void);\n";
+        let lists = prepass::derive_macros(&[("luaconf.h".into(), "#define LUA_API extern\n".into())]);
+        for macros in [None, Some(&lists)] {
+            let f = extract(&mut new_parser(), "lua.h", src, macros);
+            let names: Vec<(&str, usize)> = f.prototypes.iter().map(|p| (p.name.as_str(), p.line)).collect();
+            assert_eq!(names, [("lua_gettop", 1), ("lua_settop", 2), ("plain", 3)], "macro lists: {}", macros.is_some());
+        }
+        let f = extract(&mut new_parser(), "m.h", "M T (a, b) (void);\n", None);
+        assert_eq!(f.prototypes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["T"], "two parameters are no name in parentheses");
+    }
+
+    /// A comment after an enumerator's comma is its doc (lua's opcodes), and
+    /// so is one after a variable declared on one line at file scope; a
+    /// declaration over several lines or a prototype takes none.
+    #[test]
+    fn trailing_docs_of_enumerators_past_their_comma_and_of_one_line_globals() {
+        let src = "enum op {\n  OP_MOVE,/*\tA B\t*/\n  OP_LOADI, /* A sBx */\n  OP_LAST /* last */\n};\nstatic int pipe_fds[2];   /* Pipe used to wake */\nstatic int a = 1, b; /* a and b */\nstatic const char *names[] = {\n  \"x\"\n}; /* names */\nint f(void); /* not a variable */\n";
+        let f = extract(&mut new_parser(), "x.c", src, None);
+        let members: Vec<(&str, Option<&str>)> = f.enums[0].members.iter().map(|m| (m.name.as_str(), m.comment.as_deref())).collect();
+        assert_eq!(members, [("OP_MOVE", Some("A B")), ("OP_LOADI", Some("A sBx")), ("OP_LAST", Some("last"))]);
+        let mut globals: Vec<(&str, Option<&str>)> = f.globals.iter().map(|g| (g.name.as_str(), g.comment.as_deref())).collect();
+        globals.sort();
+        assert_eq!(globals, [("a", Some("a and b")), ("b", Some("a and b")), ("names", None), ("pipe_fds", Some("Pipe used to wake"))]);
+    }
+
     pub(crate) const CHARACTERIZATION: &str = r#"
 int sum_of_primes(int max) { int total = 0; for (int i = 1; i <= max; ++i) { for (int j = 2; j < i; ++j) { if (i % j == 0) { goto next; } } total += i; next:; } return total; }
 const char *get_words(int n) { switch (n) { case 1: return "one"; case 2: return "two"; default: return "lots"; } }
@@ -1444,15 +1576,13 @@ add_checked(int a, int b)
         assert_eq!(f.enums[0].members[0].comment.as_deref(), Some("tail C"));
     }
 
-    /// What happens today: a member's trailing comment is its doc only when no
-    /// comma comes between. tree-sitter-c puts the comma right after the
-    /// member, so `A, /* about A */` gives A nothing, while the last member,
-    /// written with no comma, keeps `/* about B */`.
+    /// A member's trailing comment is its doc past the comma tree-sitter-c
+    /// puts right after the member: `A, /* about A */` as `B /* about B */`.
     #[test]
-    fn an_enum_members_trailing_comment_counts_only_with_no_comma_between() {
+    fn an_enum_members_trailing_comment_counts_past_its_comma() {
         let f = parse("enum e {\n  A, /* about A */\n  B /* about B */\n};\n");
         let m = &f.enums[0].members;
-        assert_eq!(m[0].comment, None);
+        assert_eq!(m[0].comment.as_deref(), Some("about A"));
         assert_eq!(m[1].comment.as_deref(), Some("about B"));
     }
 

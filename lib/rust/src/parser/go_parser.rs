@@ -452,7 +452,7 @@ impl<'a> GoFile<'a> {
             alias,
             is_glob,
             visibility: Visibility::Private,
-            location: self.loc(spec), imported_name: None, key: None }));
+            location: self.loc(spec), imported_name: None, key: None, doc_comment: None }));
     }
 
     // ---- functions and methods -----------------------------------------------
@@ -576,6 +576,7 @@ impl<'a> GoFile<'a> {
                     items: Vec::new(),
                     is_unsafe: false,
                     is_negative: false,
+                    doc_comment: None,
                     location: None,
                 });
                 self.out.push(Slot::Impl(self.impls.len() - 1));

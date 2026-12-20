@@ -78,6 +78,7 @@ build::run_with(Path::new("shop"), None, 8, &options)?;
 | `data/build-meta.json` | What was built, from what, by which ontosys (below) |
 | `data/graph.json`, `data/docs.json` | The explorer's view, and the extracted docs |
 | `data/narratives.jsonl` | With `narratives` set: each comment, doc and text as a JSON-LD line, checked against git and the graph |
+| `data/code.ttl`, `data/c.ttl`, `data/structure.ttl`, `data/narratives.ttl` | The ontology: every term the outputs use is declared in one of them |
 | `cache/build.log` | A journal of the build, written line by line as it runs |
 
 Part of what `graph.nt` states about `common` on `main`:
@@ -116,13 +117,23 @@ let graph = Loaded::load(Path::new("shop/.ontosys/data/graph.nt"), None)?;
 let result = graph.sparql("SELECT … WHERE { ?a oc:calls ?b … }", 20)?;   // JSON: { kind, vars, rows, truncated }
 ```
 
-The store is in-process, with no database or server. It holds `graph.nt` with the `complexity.nt` and `build.nt`
-beside it, so one query joins the code, its growth facts and the build. The calls query on `main` returns
-`common → contains`.
+The store is in-process, with no database or server. It holds `graph.nt` with the `complexity.nt`, `build.nt` and
+`narratives.jsonl` beside it, so one query joins the code, its growth facts, the build and the comments. The calls
+query on `main` returns `common → contains`.
 
 The files stream in. A file whose bytes match the sha256 its build recorded after checking every line
 (`ntriples_checked` in `build-meta.json`) is read without being checked again; any other file is read checked.
 `graph.reads` says how each file was read, and `graph.notes()` names a file that changed since its build.
+
+Narratives read as triples without the store:
+
+```rust
+let jsonl = std::fs::read_to_string("shop/.ontosys/data/narratives.jsonl")?;
+let nt = ontosys::narratives::to_ntriples(&jsonl)?;   // N-Triples, in the lines' order
+```
+
+The docstring of `total` in `orders.py` is a `code:Comment` with its `code:text` ("The sum of prices, taxed."), its
+`code:position` (`code:Doc`), its blob, lines and bytes, and `code:documents` the function `total`.
 
 ### 2.3 Compare two branches
 

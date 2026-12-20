@@ -10,10 +10,11 @@ use super::{CO, CODE, CX, DOAP, OC};
 
 /// The ontology files ontosys ships, by the name a build writes each under
 /// beside its graph: together they declare every term a build uses.
-pub const ONTOLOGY_FILES: [(&str, &str); 3] = [
+pub const ONTOLOGY_FILES: [(&str, &str); 4] = [
     ("code.ttl", include_str!("../../ontology/code.ttl")),
     ("c.ttl", include_str!("../../ontology/c.ttl")),
     ("structure.ttl", include_str!("../../ontology/structure.ttl")),
+    ("narratives.ttl", include_str!("../../ontology/narratives.ttl")),
 ];
 use oxigraph::io::{RdfFormat, RdfParser};
 use oxigraph::model::{NamedOrBlankNode, Term};

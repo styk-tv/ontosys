@@ -442,7 +442,7 @@ pub fn run_with(
 
     // The definitions docs.json links comments to, read before redaction
     // so each file is found under the path it was read from.
-    let graph_entities = config.extract_docs.then(|| GraphEntities::from_triples(&triples)).unwrap_or_default();
+    let graph_entities = if config.extract_docs { GraphEntities::from_triples(&triples) } else { GraphEntities::default() };
     if config.redact_emails {
         triples = redact_triples(triples);
     }
@@ -675,6 +675,7 @@ pub fn run_with(
             complexity_nt: &complexity_text,
             build_nt: &build_text,
             redact_emails: config.redact_emails,
+            c_macros: Some(&macro_lists),
         };
         narratives = crate::narratives::read(&input)?;
         crate::journal::end("narratives");
@@ -777,7 +778,8 @@ pub fn run_with(
         serde_json::to_string_pretty(&metadata)?
     )?;
     // The vocabulary every term in this build's output is declared in: the
-    // language-neutral terms, C's, and the structure terms of the rest.
+    // language-neutral terms, C's, the structure terms of the rest, and the
+    // narratives' terms.
     for (file, text) in crate::ontology::ONTOLOGY_FILES {
         fs::write(data_path.join(file), text)?;
     }

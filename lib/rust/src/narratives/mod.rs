@@ -40,6 +40,9 @@ pub struct Input<'a> {
     pub build_nt: &'a str,
     /// The build redacts addresses in the graph's texts.
     pub redact_emails: bool,
+    /// The macros the graph's C parse erased; C files are read through the
+    /// same erasure, every comment kept. Without them C is read as written.
+    pub c_macros: Option<&'a crate::lang_c::prepass::MacroLists>,
 }
 
 /// What narratives read and proved, for `build-meta.json`. Counts are keyed
@@ -152,12 +155,16 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     meta.blobs_missing = files.len() - present.len();
     let per_file: Vec<(Vec<link::Narrative>, check::Tally, bool)> = present
         .par_iter()
-        .map(|&(entry, lang, blob)| {
+        .map_init(crate::lang_c::new_parser, |parser, &(entry, lang, blob)| {
             let changed = std::fs::read(input.repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
             let file = link::FileInput { path: &entry.path, lang, blob_oid: &entry.oid, blob, changed };
-            let runs = runs::runs(lang, blob);
+            let parsed = match (lang, input.c_macros, std::str::from_utf8(blob)) {
+                (runs::Lang::C, Some(lists), Ok(text)) => std::borrow::Cow::Owned(crate::lang_c::narrative_text(parser, text, lists)),
+                _ => std::borrow::Cow::Borrowed(blob.as_slice()),
+            };
+            let runs = runs::runs_parsed(lang, &parsed, blob);
             let mut narratives = link::narratives(input.project_id, &file, runs.runs, &facts, &salt, &mailmap);
-            let checked = check::Checked { file: &file, parsed: blob, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, redact: input.redact_emails };
+            let checked = check::Checked { file: &file, parsed: &parsed, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, redact: input.redact_emails };
             let tally = check::check_file(&checked, &mut narratives);
             (narratives, tally, runs.lossy)
         })
@@ -208,7 +215,7 @@ pub fn narratives_summary(repo: &std::path::Path, graph_nt: &str) -> anyhow::Res
     use crate::commands::Language;
     let project = facts::GraphFacts::read(graph_nt).project_iri.rsplit('/').next().unwrap_or_default().to_string();
     let all = [Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C, Language::Go];
-    let input = Input { repo, project_id: &project, build_iri: "", languages: &all, graph_nt, complexity_nt: "", build_nt: "", redact_emails: true };
+    let input = Input { repo, project_id: &project, build_iri: "", languages: &all, graph_nt, complexity_nt: "", build_nt: "", redact_emails: true, c_macros: None };
     let Some(checked) = read_checked(&input)? else { return Ok(String::new()) };
     let mut out: String = checked
         .narratives
@@ -250,8 +257,7 @@ mod tests {
             }
             let named = match value {
                 serde_json::Value::String(s) => Some(s.as_str()),
-                serde_json::Value::Object(o) => o.get("@id").or_else(|| o.get("@reverse")).and_then(|v| v.as_str()),
-                _ => panic!("{term}: a term is a string or an object"),
+                other => other.as_object().unwrap_or_else(|| panic!("{term}: a term is a string or an object")).get("@id").or_else(|| other.get("@reverse")).and_then(|v| v.as_str()),
             };
             match named {
                 Some(k) if k.starts_with('@') => {}
@@ -339,7 +345,7 @@ mod tests {
     }
 
     fn input<'a>(repo: &'a std::path::Path, graph_nt: &'a str) -> Input<'a> {
-        Input { repo, project_id: "p", build_iri: "", languages: &[crate::commands::Language::Rust], graph_nt, complexity_nt: "", build_nt: "", redact_emails: true }
+        Input { repo, project_id: "p", build_iri: "", languages: &[crate::commands::Language::Rust], graph_nt, complexity_nt: "", build_nt: "", redact_emails: true, c_macros: None }
     }
 
     #[test]

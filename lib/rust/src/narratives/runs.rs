@@ -75,6 +75,9 @@ pub(crate) struct Run {
     /// For `Doc`, `AboveDeclaration` and a C field's or member's trailing
     /// comment: the declaration the rule points at.
     pub target: Option<Target>,
+    /// For a doc or a C member's trailing comment whose declaration declares
+    /// several names: the names after the first, which it documents too.
+    pub also: Vec<Target>,
     /// An inner doc inside a `mod` body (else it is the file's).
     pub inner_of_mod: bool,
     /// The run, or its target, lies inside a parse error.
@@ -89,6 +92,7 @@ pub(crate) struct FileRuns {
 }
 
 /// The runs of a blob, parsed as written.
+#[cfg(test)]
 pub(crate) fn runs(lang: Lang, blob: &[u8]) -> FileRuns {
     runs_parsed(lang, blob, blob)
 }
@@ -112,6 +116,19 @@ pub(crate) fn runs_parsed(lang: Lang, parsed: &[u8], raw: &[u8]) -> FileRuns {
 }
 
 const COMMENTS: &[&str] = &["comment", "line_comment", "block_comment"];
+
+/// The named children of a node that are not comments.
+fn code(n: Node) -> Vec<Node> {
+    let mut c = n.walk();
+    n.named_children(&mut c).filter(|k| !is_comment(*k)).collect()
+}
+
+/// A statement that binds a class attribute, as the graph reads one: an
+/// assignment to a name (`x = 1`, `x: int`, `x: int = 1`).
+fn is_class_attribute(stmt: Node) -> bool {
+    stmt.kind() == "expression_statement"
+        && stmt.named_child(0).is_some_and(|a| a.kind() == "assignment" && a.child_by_field_name("left").is_some_and(|l| l.kind() == "identifier"))
+}
 
 fn is_comment(n: Node) -> bool {
     COMMENTS.contains(&n.kind())
@@ -160,7 +177,8 @@ struct Token<'t> {
     family: Family,
     block: bool,
     own_line: bool,
-    /// The function or class a docstring opens.
+    /// The function or class a docstring opens, or the class attribute it
+    /// follows.
     doc_of: Option<Node<'t>>,
 }
 
@@ -195,7 +213,7 @@ impl<'a> File<'a> {
                 continue;
             }
             if self.lang == Lang::Python {
-                out.extend(self.docstring(n, ctx));
+                out.extend(self.docstrings(n, ctx));
             }
             let inner = Ctx {
                 parent: Some(n),
@@ -203,9 +221,11 @@ impl<'a> File<'a> {
                 fn_row: if self.syn.funcs.contains(&n.kind()) { Some(ctx.fn_row.map_or(n.start_position().row, |r| r.min(n.start_position().row))) } else { ctx.fn_row },
                 module: if n.kind() == "mod_item" { Some(n) } else { ctx.module },
             };
+            // a C function's type (a struct it defines) is no part of its body
+            let ty = n.child_by_field_name("type").filter(|_| self.lang == Lang::C && self.syn.funcs.contains(&n.kind()));
             let mut c = n.walk();
             let kids: Vec<Node> = n.children(&mut c).collect();
-            stack.extend(kids.into_iter().rev().map(|k| (k, inner)));
+            stack.extend(kids.into_iter().rev().map(|k| (k, if Some(k) == ty { Ctx { fn_row: ctx.fn_row, ..inner } } else { inner })));
         }
         out.sort_by_key(|t| t.parts[0].0);
         out
@@ -232,21 +252,36 @@ impl<'a> File<'a> {
         }
     }
 
-    /// The docstring a module, class or function body opens, by Python's
-    /// rule: its first statement, comments skipped, when that is a str
-    /// literal alone. Adjacent literals are one docstring and parentheses
-    /// make no node; an f-string, a bytes literal or a tuple is none.
-    fn docstring<'t>(&self, holder: Node<'t>, ctx: Ctx<'t>) -> Option<Token<'t>> {
+    /// The docstrings of a module, class or function body, by Python's rule:
+    /// its first statement, comments skipped, when that is a str literal
+    /// alone, and in a class body each such statement right after a class
+    /// attribute's assignment (an attribute docstring, as the graph reads
+    /// it). Adjacent literals are one docstring and parentheses make no
+    /// node; an f-string, a bytes literal or a tuple is none.
+    fn docstrings<'t>(&self, holder: Node<'t>, ctx: Ctx<'t>) -> Vec<Token<'t>> {
         let doc_of = match holder.kind() {
             "module" => None,
-            "block" => Some(holder.parent().filter(|p| matches!(p.kind(), "function_definition" | "class_definition"))?),
-            _ => return None,
+            "block" => match holder.parent().filter(|p| matches!(p.kind(), "function_definition" | "class_definition")) {
+                Some(p) => Some(p),
+                None => return Vec::new(),
+            },
+            _ => return Vec::new(),
         };
-        let code = |n: Node<'t>| {
-            let mut c = n.walk();
-            n.named_children(&mut c).filter(|k| !is_comment(*k)).collect::<Vec<_>>()
-        };
-        let first = *code(holder).first()?;
+        let stmts = code(holder);
+        let mut out: Vec<Token<'t>> = stmts.first().and_then(|&s| self.docstring(s, holder, doc_of, ctx)).into_iter().collect();
+        if doc_of.is_some_and(|p| p.kind() == "class_definition") {
+            for pair in stmts.windows(2) {
+                if is_class_attribute(pair[0]) {
+                    out.extend(self.docstring(pair[1], holder, Some(pair[0]), ctx));
+                }
+            }
+        }
+        out
+    }
+
+    /// A statement as a docstring of `doc_of` (none for a module's), when it
+    /// is a str literal alone.
+    fn docstring<'t>(&self, first: Node<'t>, holder: Node<'t>, doc_of: Option<Node<'t>>, ctx: Ctx<'t>) -> Option<Token<'t>> {
         if first.kind() != "expression_statement" || first.children(&mut first.walk()).any(|k| k.kind() == ",") {
             return None;
         }
@@ -287,7 +322,7 @@ impl<'a> File<'a> {
         let family = first.family;
         let inside_body = first.ctx.fn_row.is_some_and(|r| r < first.start_row);
         let mut inner_of_mod = false;
-        let (position, target) = if family != Family::Docstring && !first.own_line && self.code_before(first) {
+        let (position, target) = if family != Family::Docstring && !first.own_line && (self.code_before(first) || self.erased_before(first)) {
             (Position::Trailing, self.member_before(first))
         } else if family != Family::Plain {
             let target = match family {
@@ -319,6 +354,11 @@ impl<'a> File<'a> {
             run_text(&parts.iter().map(String::as_str).collect::<Vec<_>>())
         };
         let tokens: Vec<(usize, usize)> = toks.iter().flat_map(|t| t.parts.iter().map(|&(s, e)| (s + bom, e + bom))).collect();
+        let mut named = match (position, target) {
+            (Position::Doc | Position::Trailing, Some(n)) => self.declared(n),
+            (_, n) => n.map(|n| self.target(n)).into_iter().collect(),
+        };
+        let target = (!named.is_empty()).then(|| named.remove(0));
         Run {
             family,
             position,
@@ -328,7 +368,8 @@ impl<'a> File<'a> {
             end_line: last.end_row + 1,
             tokens,
             text,
-            target: target.map(|n| self.target(n)),
+            target,
+            also: named,
             inner_of_mod,
             in_error: toks.iter().any(|t| t.ctx.in_error),
         }
@@ -344,18 +385,34 @@ impl<'a> File<'a> {
         p.is_some_and(|n| n.end_position().row == t.start_row)
     }
 
-    /// The C field or enum member a trailing comment follows on its line,
-    /// as the graph reads it: the node right before the comment.
+    /// Whether the parse did not see code before a comment on its line (a
+    /// blanked directive or macro): the text before it differs as written.
+    fn erased_before(&self, t: &Token) -> bool {
+        let at = t.node.start_byte();
+        let start = self.text[..at].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+        self.src[start..at] != self.text[start..at]
+    }
+
+    /// The C field, enum member or one-line file-scope variable a trailing
+    /// comment follows on its line, as the graph reads them: the node right
+    /// before the comment, past an enumerator's comma.
     fn member_before<'t>(&self, t: &Token<'t>) -> Option<Node<'t>> {
-        let p = t.node.prev_sibling().filter(|_| self.lang == Lang::C)?;
-        (matches!(p.kind(), "field_declaration" | "enumerator") && p.end_position().row == t.start_row).then_some(p)
+        let mut p = t.node.prev_sibling().filter(|_| self.lang == Lang::C)?;
+        if p.kind() == "," {
+            p = p.prev_sibling()?;
+        }
+        let member = matches!(p.kind(), "field_declaration" | "enumerator");
+        let global = p.kind() == "declaration" && p.start_position().row == t.start_row && at_file_scope(p) && !declares_a_function(p);
+        ((member || global) && p.end_position().row == t.start_row).then_some(p)
     }
 
     /// A Rust outer doc's item: the first node after it that is not a
     /// comment or an attribute (rustc's rule).
     fn item_after<'t>(&self, last: &Token<'t>) -> Option<Node<'t>> {
+        // in a macro's body an outer attribute is tokens: `#` then `[...]`
+        let token_attribute = |n: &Node| n.kind() == "token_tree" && n.prev_sibling().is_some_and(|h| h.kind() == "#") && n.child(0).is_some_and(|b| b.kind() == "[");
         let mut x = last.node.next_named_sibling();
-        while let Some(n) = x.filter(|n| is_comment(*n) || self.syn.attrs.contains(&n.kind())) {
+        while let Some(n) = x.filter(|n| is_comment(*n) || self.syn.attrs.contains(&n.kind()) || token_attribute(n)) {
             x = n.next_named_sibling();
         }
         x
@@ -395,6 +452,10 @@ impl<'a> File<'a> {
         if self.lang == Lang::Go {
             return (self.syn.is_decl(x) && x.start_position().row == last.end_row + 1).then_some(x);
         }
+        // A comment left on a line the re-parse blanked is no code.
+        while is_comment(x) && self.blanked(x.start_position().row) {
+            x = x.next_named_sibling()?;
+        }
         // A run ending on the row its declaration starts on is that code's
         // trailing comment, never its doc, as the graph's C parser reads it.
         if x.start_position().row <= last.end_row {
@@ -406,13 +467,13 @@ impl<'a> File<'a> {
             guards.push((x.start_position().row, cond.end_position().row));
             x = cond.next_named_sibling()?;
         }
-        if !self.syn.is_decl(x) {
+        if !self.syn.is_decl(x) || self.include_guard(x) {
             return None;
         }
         let top = last.end_row + 1;
         let unseen = |row: usize| {
             let line = self.line(row, self.text);
-            is_blank(self.line(row, self.src)) && !is_blank(line) && !line.trim_ascii_start().starts_with(b"#")
+            self.blanked(row) && !is_blank(line) && !line.trim_ascii_start().starts_with(b"#")
         };
         let mut row = x.start_position().row;
         while row > top && unseen(row - 1) {
@@ -423,7 +484,7 @@ impl<'a> File<'a> {
             let above = row - 1;
             if let Some(&(open, _)) = guards.iter().find(|g| g.1 == above) {
                 row = open;
-            } else if is_blank(self.line(above, self.src)) && opens_guard(self.line(above, self.text)) {
+            } else if self.blanked_guard(above) {
                 row = above;
             } else if !blank && is_blank(self.line(above, self.text)) {
                 (row, blank) = (above, true);
@@ -432,6 +493,110 @@ impl<'a> File<'a> {
             }
         }
         Some(x)
+    }
+
+    /// Whether the graph's parse sees a row blank: blank as parsed, or, where
+    /// a re-parse blanked a directive line or a line continuing one, nothing
+    /// left of it but the comments it carried.
+    fn blanked(&self, row: usize) -> bool {
+        let (seen, line) = (self.line(row, self.src), self.line(row, self.text));
+        let left = seen.trim_ascii_start();
+        let directive = line.trim_ascii_start().starts_with(b"#") || row.checked_sub(1).is_some_and(|r| self.line(r, self.text).trim_ascii_end().ends_with(b"\\"));
+        left.is_empty() || (seen != line && directive && (left.starts_with(b"//") || left.starts_with(b"/*")))
+    }
+
+    /// Whether a re-parse blanked an `#if` line.
+    fn blanked_guard(&self, row: usize) -> bool {
+        self.blanked(row) && opens_guard(self.line(row, self.text))
+    }
+
+    /// The names a documented declaration declares, each at the line the
+    /// graph states it on: a Go group's members without a doc of their own,
+    /// at their own lines; each name of a Go spec or field; each declarator
+    /// of a C field, declaration or typedef, and the tagged type a C
+    /// declaration defines. Any other declaration is itself.
+    fn declared(&self, n: Node) -> Vec<Target> {
+        let name = |m: Node, line_of: Node| Target { line: line_of.start_position().row + 1, name: Some(String::from_utf8_lossy(&self.text[m.byte_range()]).into_owned()) };
+        let out: Vec<Target> = match (self.lang, n.kind()) {
+            (Lang::Go, "const_declaration" | "var_declaration" | "type_declaration") => {
+                let mut specs = kids(n);
+                let list = specs.iter().find(|k| k.kind() == "var_spec_list").copied();
+                let grouped = list.is_some() || specs.iter().any(|k| k.kind() == "(");
+                if let Some(l) = list {
+                    specs = kids(l);
+                }
+                specs.retain(|k| matches!(k.kind(), "const_spec" | "var_spec" | "type_spec" | "type_alias"));
+                let own_doc = |s: &Node| s.prev_sibling().is_some_and(|c| is_comment(c) && c.end_position().row + 1 == s.start_position().row && self.own_line(c.start_byte()));
+                specs.into_iter().filter(|s| !(grouped && own_doc(s))).flat_map(|s| go_names(s, self.text).into_iter().map(move |m| (m, if grouped { s } else { n }))).map(|(m, at)| name(m, at)).collect()
+            }
+            (Lang::Go, "const_spec" | "var_spec" | "type_spec" | "type_alias") => go_names(n, self.text).into_iter().map(|m| name(m, n)).collect(),
+            (Lang::Go, "field_declaration") => go_names(n, self.text).into_iter().map(|m| name(m, m)).collect(),
+            // one import per name the statement binds (a default, a namespace,
+            // each specifier, a `require` clause), one for a bare import
+            (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "import_statement") => {
+                let bound = |k: Node| matches!(k.kind(), "identifier" | "namespace_import" | "import_specifier" | "import_require_clause");
+                let clauses = kids(n).into_iter().filter(|k| matches!(k.kind(), "import_clause" | "import_require_clause"));
+                let parts = clauses.flat_map(|k| if k.kind() == "import_clause" { kids(k).into_iter().flat_map(|p| if p.kind() == "named_imports" { kids(p) } else { vec![p] }).collect() } else { vec![k] });
+                let count = parts.filter(|&p| bound(p)).count().max(1);
+                vec![self.target(n); count]
+            }
+            // each name a `const`, `let` or `var` declares, exported or not, at
+            // its own line; `{ a, b: c } = require("m")`, one import per name
+            (Lang::JavaScript | Lang::TypeScript | Lang::Tsx, "lexical_declaration" | "variable_declaration" | "export_statement") => {
+                let decl = if n.kind() == "export_statement" { n.child_by_field_name("declaration") } else { Some(n) };
+                let decl = decl.filter(|d| matches!(d.kind(), "lexical_declaration" | "variable_declaration"));
+                let required = |v: Node| v.kind() == "call_expression" && v.child_by_field_name("function").is_some_and(|f| &self.text[f.byte_range()] == b"require");
+                let binds = |p: &Node| match p.kind() {
+                    "shorthand_property_identifier_pattern" => true,
+                    "pair_pattern" => p.child_by_field_name("key").is_some() && p.child_by_field_name("value").is_some_and(|v| v.kind() == "identifier"),
+                    _ => false,
+                };
+                let mut out = Vec::new();
+                let declarators: Vec<Node> = decl.into_iter().flat_map(kids).filter(|d| d.kind() == "variable_declarator").collect();
+                let single = declarators.len() == 1;
+                for d in declarators {
+                    let (Some(m), value) = (d.child_by_field_name("name"), d.child_by_field_name("value")) else { continue };
+                    match m.kind() {
+                        "identifier" => out.push(name(m, m)),
+                        // alone in its statement: beside another, its imports take no doc
+                        "object_pattern" if single && value.is_some_and(required) => {
+                            let line = d.parent().map_or(m, |l| l).start_position().row + 1;
+                            out.extend(std::iter::repeat_n(Target { line, name: None }, kids(m).iter().filter(|k| binds(k)).count().max(1)));
+                        }
+                        _ => {}
+                    }
+                }
+                out
+            }
+            (Lang::C, "field_declaration" | "declaration" | "type_definition") => {
+                let ty = n.child_by_field_name("type");
+                let body = ty.filter(|t| t.child_by_field_name("body").is_some());
+                // a type defined in place is at its own line, a typedef's by its first name
+                if let Some(t) = body.filter(|_| n.kind() == "type_definition") {
+                    return vec![Target { line: t.start_position().row + 1, ..self.target(n) }];
+                }
+                let tagged = body.filter(|_| n.kind() == "declaration").and_then(|t| t.child_by_field_name("name").map(|m| name(m, t)));
+                let mut c = n.walk();
+                let names: Vec<Target> = tagged.into_iter().chain(n.children_by_field_name("declarator", &mut c).filter_map(|d| c_name(d)).map(|m| name(m, n))).collect();
+                // a field that declares no name (a struct it defines in place) names nothing
+                if n.kind() == "field_declaration" {
+                    return names;
+                }
+                names
+            }
+            _ => Vec::new(),
+        };
+        if out.is_empty() { vec![self.target(n)] } else { out }
+    }
+
+    /// Whether `n` is an include guard's `#define NAME`: the line above it,
+    /// as written, is `#ifndef NAME`. It is no declaration a comment documents.
+    fn include_guard(&self, n: Node) -> bool {
+        let define = matches!(n.kind(), "preproc_def" | "preproc_function_def");
+        let (Some(name), Some(row)) = (n.child_by_field_name("name").filter(|_| define), n.start_position().row.checked_sub(1)) else { return false };
+        let above = self.line(row, self.text).trim_ascii();
+        let tested = above.strip_prefix(b"#").map(<[u8]>::trim_ascii_start).and_then(|d| d.strip_prefix(b"ifndef"));
+        tested.is_some_and(|t| t.first().is_some_and(u8::is_ascii_whitespace) && t.trim_ascii() == &self.text[name.byte_range()])
     }
 
     /// A declaration's start line as the graph states it (the line of its
@@ -461,14 +626,57 @@ fn name_of(n: Node) -> Option<Node> {
         "lexical_declaration" | "variable_declaration" | "type_declaration" | "const_declaration" | "var_declaration" => n.named_child(0).and_then(name_of),
         "package_clause" => n.named_child(0),
         "expression_statement" => n.named_child(0)?.child_by_field_name("left").filter(|l| l.kind() == "identifier"),
-        _ => {
-            let mut d = n;
-            while let Some(inner) = d.child_by_field_name("declarator") {
-                d = inner;
-            }
-            (d != n && matches!(d.kind(), "identifier" | "field_identifier" | "type_identifier")).then_some(d)
-        }
+        _ => c_name(n).filter(|d| *d != n),
     }
+}
+
+/// A node's children, named or not.
+fn kids(n: Node) -> Vec<Node> {
+    let mut c = n.walk();
+    n.children(&mut c).collect()
+}
+
+/// The names a Go spec or field declares, `_` aside (a spec's `name` field
+/// holds its commas too).
+fn go_names<'t>(n: Node<'t>, text: &[u8]) -> Vec<Node<'t>> {
+    let mut c = n.walk();
+    let names: Vec<Node<'t>> = n.children_by_field_name("name", &mut c).collect();
+    names.into_iter().filter(|m| m.is_named() && &text[m.byte_range()] != b"_").collect()
+}
+
+/// Whether a C declaration is at file scope as the graph walks it: in the
+/// translation unit, through conditionals, `extern "C"` and errors.
+fn at_file_scope(n: Node) -> bool {
+    let mut up = n.parent();
+    while let Some(a) = up.filter(|a| matches!(a.kind(), "preproc_ifdef" | "preproc_if" | "preproc_else" | "preproc_elif" | "preproc_elifdef" | "linkage_specification" | "declaration_list" | "ERROR")) {
+        up = a.parent();
+    }
+    up.is_some_and(|a| a.kind() == "translation_unit")
+}
+
+/// Whether a C declaration declares a function (a prototype, the graph's
+/// `contains_kind` on each declarator), which no trailing comment documents.
+fn declares_a_function(n: Node) -> bool {
+    let mut c = n.walk();
+    let any = n.children_by_field_name("declarator", &mut c).any(|d| {
+        let inner = if d.kind() == "init_declarator" { d.child_by_field_name("declarator").unwrap_or(d) } else { d };
+        crate::lang_c::contains_kind(inner, "function_declarator")
+    });
+    any
+}
+
+/// A C declarator's name: its innermost identifier, or the name an unknown
+/// macro before the type left in parentheses (the graph's `misread_name`).
+fn c_name(d: Node) -> Option<Node> {
+    let mut d = d;
+    // `(*name)` in a function pointer's declarator has no field name
+    while let Some(inner) = d.child_by_field_name("declarator").or_else(|| d.named_child(0).filter(|_| d.kind() == "parenthesized_declarator")) {
+        if let Some(name) = (d.kind() == "function_declarator").then(|| crate::lang_c::misread_name(d)).flatten() {
+            return Some(name);
+        }
+        d = inner;
+    }
+    matches!(d.kind(), "identifier" | "field_identifier" | "type_identifier").then_some(d)
 }
 
 /// A comment's family by its syntax.
@@ -670,6 +878,67 @@ class C:
         assert_eq!(f.runs[0].tokens.len(), 2, "adjacent literals are one docstring of two tokens");
     }
 
+    /// Each name a run's rule points at, with the line the graph states it on.
+    fn named(r: &Run) -> Vec<(usize, &str)> {
+        r.target.iter().chain(&r.also).map(|t| (t.line, t.name.as_deref().unwrap_or("-"))).collect()
+    }
+
+    /// A doc of a declaration of several names documents each of them, as
+    /// the graph gives each the doc: a Go group's members without a doc of
+    /// their own, at their own lines; `var E, F`; `x, y int`; C's `int a, b`.
+    #[test]
+    fn a_doc_of_a_declaration_of_several_names_names_each() {
+        let go = "package p\n\n// Limits.\nconst (\n\tA = 1\n\t// B doc\n\tB = 2\n\tC, D = 3, 4\n)\n\n// E and F.\nvar E, F int\n\ntype S struct {\n\t// x and y\n\tx, y int\n}\n\n// Vars.\nvar (\n\tV = 1\n\t// W doc\n\tW = 2\n)\n";
+        let f = runs(Lang::Go, go.as_bytes());
+        let got: Vec<(usize, Vec<(usize, &str)>)> = f.runs.iter().map(|r| (r.start_line, named(r))).collect();
+        assert_eq!(got, [(3, vec![(5, "A"), (8, "C"), (8, "D")]), (6, vec![(7, "B")]), (11, vec![(12, "E"), (12, "F")]), (15, vec![(16, "x"), (16, "y")]), (19, vec![(21, "V")]), (22, vec![(23, "W")])], "a grouped var, as a grouped const");
+        let c = "struct s {\n  int a, b; /* a and b */\n  /* c and d */\n  char *c, d[2];\n};\n/* g and h */\nint g, h = 1;\n/* T and U */\ntypedef int T, *U;\n";
+        let f = runs(Lang::C, c.as_bytes());
+        let got: Vec<(Position, Vec<(usize, &str)>)> = f.runs.iter().map(|r| (r.position, named(r))).collect();
+        assert_eq!(got, [(Trailing, vec![(2, "a"), (2, "b")]), (Doc, vec![(4, "c"), (4, "d")]), (Doc, vec![(7, "g"), (7, "h")]), (Doc, vec![(9, "T"), (9, "U")])]);
+        let f = runs(Lang::C, b"/* E. */\ntypedef /* x */\n  enum E { A } E_t;\n/* S. */\nstatic\nstruct S { int a; } s;\n");
+        let got: Vec<(Position, Vec<(usize, &str)>)> = f.runs.iter().map(|r| (r.position, named(r))).collect();
+        assert_eq!(got, [(Doc, vec![(3, "E_t")]), (Trailing, vec![]), (Doc, vec![(6, "S"), (5, "s")])], "a type defined in place, at its own line");
+        let f = runs(Lang::C, b"struct f {\n  /* R. */\n  long (*read)(void);\n};\n");
+        assert_eq!(named(&f.runs[0]), [(3, "read")], "a function pointer's name, through its parentheses");
+        let f = runs(Lang::C, b"/* Top. */\nLUA_API int (lua_gettop) (lua_State *L);\n");
+        assert_eq!(named(&f.runs[0]), [(2, "lua_gettop")], "a prototype's name in parentheses after an unknown macro");
+    }
+
+    /// A comment trailing an enumerator past its comma documents it, and so
+    /// does one trailing a variable declared on one line at file scope; a
+    /// declaration over several lines, a prototype or a local takes none.
+    #[test]
+    fn a_trailing_comment_names_an_enumerator_past_its_comma_and_a_one_line_global() {
+        let src = "enum op {\n  OP_MOVE,/*\tA B\t*/\n  OP_LOADI, /* A sBx */\n  OP_LAST /* last */\n};\nstatic int pipe_fds[2];   /* Pipe used to wake */\nstatic int a = 1, b; /* a and b */\nstatic const char *names[] = {\n  \"x\"\n}; /* names */\nint f(void); /* not a variable */\nvoid g(void) {\n  int x; /* local */\n}\n#ifdef X\nstatic int y; /* y */\n#endif\n";
+        let f = runs(Lang::C, src.as_bytes());
+        let got: Vec<_> = f.runs.iter().map(|r| (r.position, r.start_line, named(r))).collect();
+        assert_eq!(
+            got,
+            [
+                (Trailing, 2, vec![(2, "OP_MOVE")]),
+                (Trailing, 3, vec![(3, "OP_LOADI")]),
+                (Trailing, 4, vec![(4, "OP_LAST")]),
+                (Trailing, 6, vec![(6, "pipe_fds")]),
+                (Trailing, 7, vec![(7, "a"), (7, "b")]),
+                (Trailing, 10, vec![]),
+                (Trailing, 11, vec![]),
+                (Trailing, 13, vec![]),
+                (Trailing, 16, vec![(16, "y")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_class_attributes_docstring_documents_the_attribute() {
+        let src = "class C:\n    \"\"\"C doc.\"\"\"\n    x: int = 1\n    \"\"\"X doc.\"\"\"\n    y = 2\n    # between\n    (\"Y\" \" doc.\")\n    z = 3\n    f\"no\"\n    a.b = 4\n    \"no\"\n    \"no\"\nv = 5\n\"no\"\n";
+        let f = runs(Lang::Python, src.as_bytes());
+        assert_eq!(summary(&f), [(Doc, Docstring, 2, 2, Some(1)), (Doc, Docstring, 4, 4, Some(3)), (Elsewhere, Plain, 6, 6, None), (Doc, Docstring, 7, 7, Some(5))]);
+        assert_eq!(texts(&f), ["C doc.", "X doc.", "between", "Y doc."]);
+        let names: Vec<Option<&str>> = f.runs.iter().map(|r| r.target.as_ref().and_then(|t| t.name.as_deref())).collect();
+        assert_eq!(names, [Some("C"), Some("x"), None, Some("y")]);
+    }
+
     const GO: &str = "\
 //go:build linux
 
@@ -772,14 +1041,28 @@ int z;
                 (Doc, Plain, 15, 15, Some(17)),
                 (Trailing, Plain, 21, 21, Some(21)),
                 (Doc, Plain, 22, 22, Some(23)),
-                (Trailing, Plain, 25, 25, None),
+                (Trailing, Plain, 25, 25, Some(25)),
                 (Trailing, Plain, 25, 25, Some(25)),
                 (Elsewhere, Plain, 26, 27, None),
             ]
         );
         let names: Vec<_> = f.runs.iter().map(|r| r.target.as_ref().and_then(|t| t.name.as_deref())).collect();
-        assert_eq!(names, [None, Some("f"), Some("f"), None, Some("g"), Some("a"), Some("b"), None, Some("B"), None]);
+        assert_eq!(names, [None, Some("f"), Some("f"), None, Some("g"), Some("a"), Some("b"), Some("A"), Some("B"), None]);
         assert!(errors(&f).is_empty());
+    }
+
+    /// A struct a function's type defines is no part of its body.
+    #[test]
+    fn a_struct_in_a_function_type_is_outside_its_body() {
+        let f = runs(Lang::C, b"struct p {\n  /* across */\n  int x;\n} make(void) {\n  /* inside */\n  return (struct p){0};\n}\n");
+        assert_eq!(summary(&f), [(Doc, Plain, 2, 2, Some(3)), (InsideBody, Plain, 5, 5, None)]);
+    }
+
+    /// A doc of a field that declares no name (a struct it defines in place)
+    /// names nothing: the graph gives the doc to nothing.
+    #[test]
+    fn a_doc_of_a_field_naming_nothing_names_nothing() {
+        assert_eq!(summary(&runs(Lang::C, b"struct o {\n  /* N. */\n  struct n { int a; };\n  int b;\n};\n")), [(Doc, Plain, 2, 2, None)]);
     }
 
     #[test]
@@ -792,6 +1075,15 @@ int z;
         let raw = b"/* doc */\n#if A\nint k;\n#endif\n";
         let parsed = b"/* doc */\n     \nint k;\n      \n";
         assert_eq!(summary(&runs_parsed(Lang::C, parsed, raw)), [(Doc, Plain, 1, 1, Some(3))], "a blanked guard line is walked");
+        let raw = b"int a;\n#ifdef X /* x */\n#endif /* y */\nint k;\n";
+        let parsed = b"int a;\n         /* x */\n       /* y */\nint k;\n";
+        assert_eq!(summary(&runs_parsed(Lang::C, parsed, raw)), [(Trailing, Plain, 2, 2, None), (Trailing, Plain, 3, 3, None)], "a comment after a blanked directive trails it");
+        let raw = b"int a;\n// D\n#ifdef W // [\n#  define X 1\n#endif // ]\n";
+        let parsed = b"int a;\n// D\n         // [\n#  define X 1\n       // ]\n";
+        assert_eq!(summary(&runs_parsed(Lang::C, parsed, raw)), [(Doc, Plain, 2, 2, Some(4)), (Trailing, Plain, 3, 3, None), (Trailing, Plain, 5, 5, None)], "and the doc walk passes it, as it passes the blanked guard");
+        let raw = b"int a;\n// D\n#if A /* a */ \\\n  && B /* b */\nint k;\n#endif\n";
+        let parsed = b"int a;\n// D\n      /* a */  \n       /* b */\nint k;\n      \n";
+        assert_eq!(summary(&runs_parsed(Lang::C, parsed, raw)), [(Doc, Plain, 2, 2, Some(5)), (Trailing, Plain, 3, 3, None), (Trailing, Plain, 4, 4, None)], "so does a line continuing it");
         let two_blank = runs(Lang::C, b"int a;\n/* doc */\n\n\nint k;\n");
         assert_eq!(summary(&two_blank), [(Elsewhere, Plain, 2, 2, None)]);
         let directive = runs(Lang::C, b"int a;\n/* doc */\n#include \"y.h\"\nint k;\n");
@@ -802,6 +1094,10 @@ int z;
         assert_eq!(summary(&first_inside), [(Elsewhere, Plain, 2, 2, None), (Doc, Plain, 4, 4, Some(5))]);
         let same_line = runs(Lang::C, b"int a;\n/* doc */\n/* implicit */ int k;\n");
         assert_eq!(summary(&same_line), [(Elsewhere, Plain, 2, 3, None)], "a run that ends on its declaration's line documents nothing, as the graph reads it");
+        let guard = runs(Lang::C, b"/* hdr */\n#ifndef T_H\n#define T_H\n/* m */\n#define M 1\n#endif\n");
+        assert_eq!(summary(&guard), [(FileHeader, Plain, 1, 1, None), (Doc, Plain, 4, 4, Some(5))], "an include guard's define documents nothing");
+        let guard = runs(Lang::C, b"int a;\n/* s */\n#ifndef S\n#define S(x) #x\n#endif\n");
+        assert_eq!(summary(&guard), [(Elsewhere, Plain, 2, 2, None)], "nor does a function-like one");
     }
 
     const TS: &str = "\

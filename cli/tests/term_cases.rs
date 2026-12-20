@@ -33,10 +33,13 @@ enum Fixture {
     Growth,
     /// A second build that reads a claims file and a cost overlay.
     Inputs,
+    /// A build that reads the narratives too: every position, kind and
+    /// reason, a person, a Go comment group, a text file, a submodule.
+    Narratives,
 }
 use Fixture::*;
 
-const FIXTURES: [Fixture; 4] = [Languages, Rare, Growth, Inputs];
+const FIXTURES: [Fixture; 5] = [Languages, Rare, Growth, Inputs, Narratives];
 
 /// Why a declared term is never written by a build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,6 +312,48 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:madeAt", Inputs, "a claim"),
     ("code:madeBy", Inputs, "a claim"),
     ("code:sizeMeaning", Inputs, "a claim"),
+    // Written to narratives.jsonl by a build that reads the narratives (`Narratives`).
+    ("code:AboveDeclaration", Narratives, "a plain comment on the line above a declaration (`// Above a function.`)"),
+    ("code:Caution", Narratives, "a comment with `SAFETY:`"),
+    ("code:Deprecated", Narratives, "a doc with `@deprecated`"),
+    ("code:Doc", Narratives, "a doc comment or docstring"),
+    ("code:Elsewhere", Narratives, "a comment apart from any declaration (`// TODO: alone.`)"),
+    ("code:FileChangedSinceCommit", Narratives, "a comment in a file the working tree has changed (src/changed.rs)"),
+    ("code:FileHeader", Narratives, "a plain comment opening a file (`// Code generated ...`)"),
+    ("code:Generated", Narratives, "a line `Code generated ... DO NOT EDIT`"),
+    ("code:InSyntaxError", Narratives, "a doc inside a syntax error (web/broken.ts)"),
+    ("code:InsideBody", Narratives, "a comment inside a function's body"),
+    ("code:Licence", Narratives, "a comment with `SPDX-License-Identifier`"),
+    ("code:NarrativesRead", Narratives, "every build that reads the narratives"),
+    ("code:NotInGraph", Narratives, "a comment in a committed file the graph does not hold (src/ignored.rs)"),
+    ("code:Person", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
+    ("code:Task", Narratives, "a comment with `TODO`"),
+    ("code:TextFile", Narratives, "a committed file the graph does not hold (src/ignored.rs)"),
+    ("code:Trailing", Narratives, "a comment after code on its line (`// across`)"),
+    ("code:UnreadSubmodule", Narratives, "a gitlink (vendor/lib)"),
+    ("code:blob", Narratives, "every comment"),
+    ("code:blobsMissing", Narratives, "every build that reads the narratives"),
+    ("code:commentsFound", Narratives, "every build that reads the narratives"),
+    ("code:commentsInside", Narratives, "a comment inside a declaration"),
+    ("code:commentsKept", Narratives, "every build that reads the narratives"),
+    ("code:documents", Narratives, "a doc comment, a docstring, a trailing comment on a member"),
+    ("code:endByte", Narratives, "every comment"),
+    ("code:gitlink", Narratives, "a gitlink (vendor/lib)"),
+    ("code:islands", Narratives, "every build that reads the narratives"),
+    ("code:kind", Narratives, "a comment with a marker (`TODO`, `SAFETY:`)"),
+    ("code:linksFailed", Narratives, "every build that reads the narratives"),
+    ("code:lossyFiles", Narratives, "every build that reads the narratives"),
+    ("code:mentionsPerson", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
+    ("code:ofBuild", Narratives, "every build that reads the narratives"),
+    ("code:position", Narratives, "every comment"),
+    ("code:precedes", Narratives, "a plain comment on the line above a declaration"),
+    ("code:sameRunAs", Narratives, "a Go comment group the graph keeps (above `T`)"),
+    ("code:shallow", Narratives, "every build that reads the narratives"),
+    ("code:startByte", Narratives, "every comment"),
+    ("code:submoduleNotRead", Narratives, "a gitlink (vendor/lib)"),
+    ("code:textsDiffering", Narratives, "every build that reads the narratives"),
+    ("code:unlinkedBecause", Narratives, "a comment linked to nothing, with its reason"),
+    ("code:unlinkedCount", Narratives, "every build that reads the narratives"),
 ];
 
 /// Declared terms no build writes.
@@ -334,8 +379,11 @@ const NEVER: &[(&str, Why)] = &[
     ("code:BlockReason", Closed),
     ("code:BoundClass", Closed),
     ("code:ClaimStatus", Closed),
+    ("code:CommentPosition", Closed),
     ("code:FindingKind", Closed),
     ("code:GrowthClass", Closed),
+    ("code:NarrativeKind", Closed),
+    ("code:UnlinkedReason", Closed),
     ("code:hasDeclaration", Inverse),
     ("code:hasEstimate", Inverse),
     ("code:holds", Inverse),
@@ -563,6 +611,36 @@ def capped(npos):
         pass
 "#;
 
+/// A file of each language with every comment position and kind; a person
+/// in a Rust comment and in a Python docstring; a Go comment group the graph
+/// keeps; a syntax error; a file the working tree changes after the commit,
+/// and one the graph is told to ignore.
+const NARRATIVE_FILES: &[(&str, &str)] = &[
+    ("Cargo.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n"),
+    (
+        "src/lib.rs",
+        "//! SPDX-License-Identifier: MIT\n\n/// A point.\npub struct Point {\n    pub x: i32, // across\n}\n\n// Above a function.\npub fn f() -> i32 {\n    // SAFETY: none needed; thanks to Ann Example <ann@example.org>.\n    1\n}\n\n// TODO: alone.\n\npub fn g() {}\n",
+    ),
+    ("src/changed.rs", "/// Before.\npub fn c() {}\n"),
+    ("src/ignored.rs", "/// Not in the graph.\npub fn i() {}\n"),
+    ("pkg/mod.py", "\"\"\"The module.\n\n@author Ann Example <ann@example.org>\n\"\"\"\n\n\ndef f():\n    \"\"\"F.\"\"\"\n"),
+    ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+    ("gen/gen.go", RARE_GO),
+    ("web/app.ts", "/** @deprecated Use B. */\nexport class A {}\n"),
+    ("web/broken.ts", "class X {\n  m(: void {\n    /** In error. */\n    n() {}\n  }\n}\n"),
+];
+
+/// The repository of `NARRATIVE_FILES` with a gitlink; its working tree then
+/// changes one file and ignores another, and a build reads the narratives.
+fn narratives() -> PathBuf {
+    let data = common::build_with_gitlink("narratives", NARRATIVE_FILES, "vendor/lib", "0123456789abcdef0123456789abcdef01234567");
+    let repo = data.parent().and_then(Path::parent).unwrap();
+    std::fs::write(repo.join("src/changed.rs"), "// edited\n/// Before.\npub fn c() {}\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "src/ignored.rs\n.ontosys/\n").unwrap();
+    common::ontosys(&data, &["build", "--narratives"]);
+    data
+}
+
 impl Fixture {
     fn build(self) -> PathBuf {
         match self {
@@ -580,6 +658,7 @@ impl Fixture {
             }
             Growth => common::build("growth", &[("pkg/growth.py", GROWTH_PY), ("csrc/pick.c", PICK_C), ("csrc/broken.c", BROKEN_C)]),
             Inputs => inputs(),
+            Narratives => narratives(),
         }
     }
 }
@@ -629,7 +708,8 @@ struct Written {
 
 impl Written {
     fn read(data: &Path) -> Written {
-        let text = ["graph.nt", "complexity.nt", "build.nt"].map(|f| read(data, f)).concat();
+        let mut text = ["graph.nt", "complexity.nt", "build.nt"].map(|f| read(data, f)).concat();
+        text += &ontosys::narratives::to_ntriples(&read(data, "narratives.jsonl")).expect("narratives.jsonl reads as RDF");
         let (mut predicates, mut types, mut objects) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for line in text.lines() {
             let mut parts = line.splitn(3, ' ');

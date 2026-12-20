@@ -305,6 +305,9 @@ impl GraphBuilder {
         if let Some(name) = &node.imported_name {
             self.triples.add(Triple::new(import_iri.clone(), OC.iri("importedName"), Literal::string(name)));
         }
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(import_iri.clone(), metadata::documentation(), Literal::string(doc)));
+        }
 
         // Add alias if present
         if let Some(alias) = &node.alias {
@@ -623,6 +626,9 @@ impl GraphBuilder {
                 CODE.iri("isNegativeImpl"),
                 Literal::boolean(true),
             ));
+        }
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(impl_iri.clone(), metadata::documentation(), Literal::string(doc)));
         }
 
         // Process generics
@@ -972,6 +978,9 @@ impl GraphBuilder {
                 Literal::boolean(true),
             ));
         }
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(static_iri.clone(), metadata::documentation(), Literal::string(doc)));
+        }
 
         if let Some(loc) = &node.location {
             self.add_location_triples(&static_iri, loc);
@@ -1103,6 +1112,10 @@ impl GraphBuilder {
                 CODE.iri("defaultType"),
                 Literal::string(default),
             ));
+        }
+
+        if let Some(doc) = &node.doc_comment {
+            self.triples.add(Triple::new(type_iri.clone(), metadata::documentation(), Literal::string(doc)));
         }
 
         // The trait or impl block that holds it, and where it sits
@@ -1355,7 +1368,7 @@ mod tests {
                 is_mutable: true, doc_comment: None, location: at(5) }),
             AstNode::TypeAlias(TypeAliasNode { name: "Id".into(), visibility: crate::parser::Visibility::Public, generics: vec![],
                 aliased_type: "u64".into(), doc_comment: None, location: at(6), fields: vec![] }),
-            AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1), imported_name: None, key: None }),
+            AstNode::Use(UseNode { path: "os.path".into(), alias: None, is_glob: false, visibility: crate::parser::Visibility::Private, location: at(1), imported_name: None, key: None, doc_comment: None }),
         ];
         let triples = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
         let facts = |label: &str| -> Vec<String> {
@@ -1575,9 +1588,9 @@ mod tests {
             func_at("[a, b]", "a.js", 2),
             func_at("pipe|bar<x>\"q\"`^", "dir with space/b.js", 3),
             AstNode::Use(UseNode { path: "anyhow::{Context, Result}".into(), alias: None, is_glob: false,
-                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("src/main.rs", 1, 0, 1, 30)), imported_name: None, key: None }),
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("src/main.rs", 1, 0, 1, 30)), imported_name: None, key: None, doc_comment: None }),
             AstNode::Use(UseNode { path: "json, sys, urllib.error".into(), alias: None, is_glob: false,
-                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("tool.py", 1, 0, 1, 30)), imported_name: None, key: None }),
+                visibility: crate::parser::Visibility::Private, location: Some(SourceLocation::new("tool.py", 1, 0, 1, 30)), imported_name: None, key: None, doc_comment: None }),
         ];
         let nt = GraphBuilder::new("my project").build_from_ast(&nodes).unwrap().to_ntriples();
         let bad = crate::ontology::strict_violations(&nt);
@@ -1667,5 +1680,26 @@ mod tests {
         let nt = graph_of(&[("src/lib.rs", "pub enum E {\n    /// The first.\n    A,\n    B,\n}\n")]);
         assert!(nt.contains("/variant/A> <http://example.org/code/documentation> \"The first.\""), "{nt}");
         assert!(!nt.contains("/variant/B> <http://example.org/code/documentation>"), "{nt}");
+    }
+
+    /// The doc of a use, a static, a tuple field, an impl and the associated
+    /// types of a trait and an impl is stated on the node it documents.
+    #[test]
+    fn every_rust_item_kind_writes_its_doc() {
+        let nt = graph_of(&[(
+            "src/lib.rs",
+            "/// The use.\nuse a::b;\n/// The static.\nstatic S: u8 = 1;\npub struct T(\n    /// Zero.\n    pub u8,\n);\npub trait Tr {\n    /// Its type.\n    type A;\n}\n/// The impl.\nimpl Tr for T {\n    /// Its type here.\n    type A = u8;\n}\n",
+        )]);
+        let doc = |tail: &str, text: &str| format!("{tail}> <http://example.org/code/documentation> \"{text}\"");
+        for (tail, text) in [
+            ("/import/a_b", "The use."),
+            ("/static/S", "The static."),
+            ("/struct/T/field/0", "Zero."),
+            ("/trait/Tr/type/A", "Its type."),
+            ("/impl/Tr-for-T", "The impl."),
+            ("/impl/Tr-for-T/type/A", "Its type here."),
+        ] {
+            assert!(nt.contains(&doc(tail, text)), "{tail}: {nt}");
+        }
     }
 }

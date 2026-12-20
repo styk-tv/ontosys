@@ -189,14 +189,16 @@ impl<'a> TsFile<'a> {
 
     // ---- documentation -------------------------------------------------------
 
-    /// The JSDoc comment directly above a declaration (above its `export`).
+    /// The JSDoc comment directly above a declaration (above its `export`):
+    /// a declarator's is its whole declaration's.
     fn doc(&self, decl: Node<'a>) -> Option<String> {
-        let anchor = match decl.parent() {
-            Some(p) if p.kind() == "export_statement" => p,
-            Some(p) if matches!(p.kind(), "variable_declarator") => p.parent().and_then(|l| if l.parent().is_some_and(|x| x.kind() == "export_statement") { l.parent() } else { Some(l) }).unwrap_or(decl),
-            _ => decl,
-        };
-        let anchor = if matches!(anchor.kind(), "variable_declarator") { anchor.parent().unwrap_or(anchor) } else { anchor };
+        let mut anchor = decl;
+        if anchor.kind() == "variable_declarator" {
+            anchor = anchor.parent().unwrap_or(anchor);
+        }
+        if let Some(e) = anchor.parent().filter(|p| p.kind() == "export_statement") {
+            anchor = e;
+        }
         let prev = anchor.prev_named_sibling()?;
         if prev.kind() != "comment" {
             return None;
@@ -588,7 +590,9 @@ impl<'a> TsFile<'a> {
             k
         };
         let mut c = n.walk();
-        for d in n.named_children(&mut c).filter(|d| d.kind() == "variable_declarator") {
+        let declarators: Vec<Node<'a>> = n.named_children(&mut c).filter(|d| d.kind() == "variable_declarator").collect();
+        let single = declarators.len() == 1;
+        for d in declarators {
             let value = d.child_by_field_name("value");
             let name = d.child_by_field_name("name");
             match (name, value) {
@@ -621,9 +625,12 @@ impl<'a> TsFile<'a> {
                                 if bound.is_empty() {
                                     bound.push((None, (name.kind() == "identifier").then(|| self.text(name).to_string())));
                                 }
+                                // a name the `require` is bound to is a constant, which takes the
+                                // doc; a destructured one takes it alone in its statement
+                                let doc = if name.kind() == "identifier" || !single { None } else { self.doc(n) };
                                 for (imported_name, alias) in bound {
                                     let key = imported_name.as_ref().map(|i| format!("{module}.{i}"));
-                                    self.out.push(AstNode::Use(UseNode { path: module.clone(), alias, is_glob: false, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key }));
+                                    self.out.push(AstNode::Use(UseNode { path: module.clone(), alias, is_glob: false, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key, doc_comment: doc.clone() }));
                                 }
                             }
                         }
@@ -715,7 +722,7 @@ impl<'a> TsFile<'a> {
         }
         for (imported_name, alias, is_glob) in names {
             let key = imported_name.as_ref().map(|i| format!("{path}.{i}"));
-            self.out.push(AstNode::Use(UseNode { path: path.clone(), alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key }));
+            self.out.push(AstNode::Use(UseNode { path: path.clone(), alias, is_glob, visibility: Visibility::Private, location: Some(self.loc(n, n)), imported_name, key, doc_comment: self.doc(n) }));
         }
     }
 
@@ -736,7 +743,7 @@ impl<'a> TsFile<'a> {
             alias: ns,
             is_glob,
             visibility: Visibility::Public,
-            location: Some(self.loc(n, n)), imported_name: None, key: None }));
+            location: Some(self.loc(n, n)), imported_name: None, key: None, doc_comment: self.doc(n) }));
     }
 }
 
@@ -1046,5 +1053,40 @@ mod tests {
     fn jsdoc_is_cleaned_of_its_delimiters_and_stars() {
         assert_eq!(clean_jsdoc("/**\n * First.\n *\n * Second.\n * @param x the x\n */"), "First.\n\nSecond.\n@param x the x");
         assert_eq!(clean_jsdoc("/** One line. */"), "One line.");
+    }
+
+    /// A JSDoc above an exported `const` or `let` documents each name it
+    /// declares, a function it holds included, as above one not exported.
+    #[test]
+    fn a_jsdoc_above_an_exported_declaration_documents_each_name() {
+        let nodes = ts("/** One. */\nexport const a = 1;\n/** Let. */\nexport let b = 2;\n/** Arrow. */\nexport const g = () => 1;\n/** Both. */\nexport const c = 1, d = 2;\n/** Plain. */\nconst e = 1;\nimport z from \"z\";\n");
+        let docs: Vec<(String, Option<String>)> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                AstNode::Const(c) => Some((c.name.clone(), c.doc_comment.clone())),
+                AstNode::Function(f) => Some((f.name.clone(), f.doc_comment.clone())),
+                _ => None,
+            })
+            .collect();
+        let doc = |s: &str| Some(s.to_string());
+        assert_eq!(docs, [("a".into(), doc("One.")), ("b".into(), doc("Let.")), ("g".into(), doc("Arrow.")), ("c".into(), doc("Both.")), ("d".into(), doc("Both.")), ("e".into(), doc("Plain."))]);
+    }
+
+    /// A JSDoc above an import, a re-export or a destructured `require`
+    /// documents each import the statement makes; a plain comment documents
+    /// none, and a `require` bound to one name leaves it to the constant. A
+    /// destructured `require` beside another declarator takes none.
+    #[test]
+    fn a_jsdoc_above_an_import_documents_each_of_its_imports() {
+        let nodes = ts("/**\n * Theming.\n */\nimport { a, b } from \"m\";\n// plain\nimport c from \"n\";\n/** Again. */\nexport * from \"o\";\n/** Destructured. */\nconst { r, s: t } = require(\"q\");\n/** The constant's. */\nconst u = require(\"v\");\n/** Mixed. */\nconst w = require(\"x\"), { y } = require(\"z\");\n");
+        let docs: Vec<(String, Option<String>)> = nodes
+            .iter()
+            .filter_map(|n| match n {
+                AstNode::Use(u) => Some((u.imported_name.clone().unwrap_or_else(|| u.path.clone()), u.doc_comment.clone())),
+                _ => None,
+            })
+            .collect();
+        let doc = |s: &str| Some(s.to_string());
+        assert_eq!(docs, [("a".into(), doc("Theming.")), ("b".into(), doc("Theming.")), ("default".into(), None), ("o".into(), doc("Again.")), ("r".into(), doc("Destructured.")), ("s".into(), doc("Destructured.")), ("v".into(), None), ("x".into(), None), ("y".into(), None)]);
     }
 }
