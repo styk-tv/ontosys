@@ -39,6 +39,7 @@ pub(crate) enum Sub {
 }
 
 impl Sub {
+    #[cfg(test)]
     pub(crate) const ALL: [Sub; 4] = [Sub::RevParse, Sub::RevList, Sub::CatFile, Sub::HeldObjects];
 
     /// The subcommand and its fixed options.

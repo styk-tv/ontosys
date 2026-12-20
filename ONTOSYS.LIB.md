@@ -61,6 +61,10 @@ use std::path::Path;
 
 init::run(Path::new("shop"), false)?;      // first time: creates .ontosys/ and builds
 build::run(Path::new("shop"), None, 8)?;   // every later build (None = the configured languages, 8 workers)
+
+let mut options = build::BuildOptions::default();
+options.narratives = true;                 // also data/narratives.jsonl: the commit's comments, docs and texts
+build::run_with(Path::new("shop"), None, 8, &options)?;
 ```
 
 **Output:** files, always under `<git root>/.ontosys/`.
@@ -73,6 +77,7 @@ build::run(Path::new("shop"), None, 8)?;   // every later build (None = the conf
 | `data/inputs.sha256` | One line per file read: `604f4f97…6ff9  orders.py` |
 | `data/build-meta.json` | What was built, from what, by which ontosys (below) |
 | `data/graph.json`, `data/docs.json` | The explorer's view, and the extracted docs |
+| `data/narratives.jsonl` | With `narratives` set: each comment, doc and text as a JSON-LD line, checked against git and the graph |
 | `cache/build.log` | A journal of the build, written line by line as it runs |
 
 Part of what `graph.nt` states about `common` on `main`:

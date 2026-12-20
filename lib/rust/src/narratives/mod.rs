@@ -2,32 +2,22 @@
 //! the links that place it, written as JSON-LD lines against a context ontosys
 //! ships.
 
-#[allow(dead_code)] // used once the build reads narratives
 mod check;
-#[allow(dead_code)] // used once the build reads narratives
 mod count;
-#[allow(dead_code)] // used once the build reads narratives
 mod delimiter;
-#[allow(dead_code)] // used once the build reads narratives
 mod facts;
-#[allow(dead_code)] // used once the build reads narratives
 mod git;
-#[allow(dead_code)] // used once the build reads narratives
 mod jsonld;
-#[allow(dead_code)] // used once the build reads narratives
 mod kinds;
-#[allow(dead_code)] // used once the build reads narratives
 mod link;
-#[allow(dead_code)] // used once the build reads narratives
 mod people;
-#[allow(dead_code)] // used once the build reads narratives
 mod runs;
-#[allow(dead_code)] // used once the build reads narratives
 mod syntax;
 
 #[doc(hidden)]
 pub use facts::graph_facts_summary;
 pub use jsonld::to_ntriples;
+pub(crate) use jsonld::parse_line;
 use std::collections::BTreeMap;
 
 

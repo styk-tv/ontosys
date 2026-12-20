@@ -67,6 +67,7 @@ What lands in `.ontosys/data/`:
 | `build-meta.json` | What was built, from which commit, by which ontosys, and the time and memory of each phase |
 | `graph.json`, `docs.json` | The explorer's view, and the extracted docs |
 | `code.ttl`, `c.ttl`, `structure.ttl` | The ontology: every term the graph and `complexity.nt` use is declared in one of them |
+| `narratives.jsonl`, `narratives.context.jsonld` | With `build --narratives`: every comment, doc and text of the built commit as one JSON-LD line, linked to the graph by fixed rules and checked against git and the graph before it is written; and the context the lines name |
 
 After the code changes, `ontosys build` builds again.
 
@@ -351,6 +352,7 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 |---|---|
 | `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
 | `-j, --jobs N` | Parallel workers (default 4) |
+| `--narratives` | Also read the commit's comments, docs and texts into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
 
 **`ontosys query SPARQL`**: ask the graph a question.
 
@@ -359,7 +361,8 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 | `-f, --format FORMAT` | `table` (default), `json` or `csv` |
 | `-v, --verbose` | Also print how long loading took and how each file was read |
 
-A file whose bytes are the ones its build checked and hashed (`build-meta.json`) is read without being checked again.
+`complexity.nt`, `build.nt` and `narratives.jsonl`, when beside the graph, load with it into one store. A file whose
+bytes are the ones its build checked and hashed (`build-meta.json`) is read without being checked again.
 A file changed since its build is read checked, and named on stderr.
 
 **`ontosys diff OLD NEW`**: what changed between two builds. `OLD` and `NEW` are each a repository built with

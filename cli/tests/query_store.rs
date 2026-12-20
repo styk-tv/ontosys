@@ -76,3 +76,46 @@ fn a_verbose_query_says_how_each_file_was_read() {
     assert!(err.contains("graph.nt verified") && err.contains("complexity.nt verified") && err.contains("build.nt unrecorded"), "{err}");
     assert!(err.contains(" ms"), "{err}");
 }
+
+/// A repository with a documented function, built with its narratives.
+fn narrated(name: &str) -> PathBuf {
+    let repo = std::env::temp_dir().join(format!("ontosys-query-{name}-{}", std::process::id())).join(name);
+    let _ = fs::remove_dir_all(&repo);
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("finds.py"), "def find(items):\n    \"\"\"Finds the first item.\"\"\"\n    # the first\n    return items[0]\n").unwrap();
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "c"]);
+    for args in [&["init"][..], &["build", "--narratives"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    repo
+}
+
+const DOCUMENTED: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?c <https://ontosys.io/ns/code#documents> ?e . ?e <http://example.org/code/documentation> ?d }";
+
+#[test]
+fn query_sees_narratives_beside_the_graph() {
+    let r = narrated("narratives");
+    assert_eq!(query(&r, DOCUMENTED).lines().map(str::trim).collect::<Vec<_>>(), ["n", "1"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["query", "ASK { ?s ?p ?o }", "-v"]).current_dir(&r).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("narratives.jsonl verified"), "{err}");
+}
+
+#[test]
+fn a_changed_narratives_file_is_read_checked() {
+    let r = narrated("narratives-changed");
+    let path = r.join(".ontosys/data/narratives.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("{\"broken\"\n");
+    fs::write(&path, text).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["query", DOCUMENTED, "--format", "csv"]).current_dir(&r).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).collect::<Vec<_>>(), ["n", "1"], "the lines that parse still load");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("narratives.jsonl differs from the sha256 its build-meta.json records"), "{err}");
+    assert!(err.contains("narratives.jsonl: left out 1 lines that are not valid narrative lines"), "{err}");
+}

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.33 — `ontosys build --narratives`
+
+- `ontosys build --narratives` writes `narratives.jsonl` and its context
+  beside the graph, read from the local repository only, and records their
+  sha256 and what was read and proved in `build-meta.json`. `graph.nt`,
+  `complexity.nt` and `build.nt` are the same bytes with the flag or
+  without, and nothing in `.git` changes. A build without the flag, or of a
+  repository with no commit yet, removes an earlier `narratives.jsonl`.
+  Submodules are listed, never read.
+- `ontosys query` and the explorer load `narratives.jsonl` beside the graph
+  into the one store: verified by its recorded sha256, else read checked
+  with the lines that do not parse left out and counted.
+- Library: `commands::build::run_with` and `BuildOptions`.
+
 ## 0.19.32 — narratives checked before they are written
 
 - Narratives (not yet a stable API): `narratives::read` checks every run

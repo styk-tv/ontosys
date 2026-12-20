@@ -85,7 +85,7 @@ fn key(iri: &str) -> String {
 /// The files of a build that load beside its `graph.nt`, each when present:
 /// one store answers questions that join the code, its complexity and the
 /// build node.
-pub const BESIDE_GRAPH: [&str; 2] = ["complexity.nt", "build.nt"];
+pub const BESIDE_GRAPH: [&str; 3] = ["complexity.nt", "build.nt", "narratives.jsonl"];
 
 impl Loaded {
     /// Load a build's `graph.nt` (and [`BESIDE_GRAPH`] from its folder) as the
@@ -162,7 +162,8 @@ impl Loaded {
                 notes.push(format!("{} differs from the sha256 its build-meta.json records: read checked", r.path.display()));
             }
             if r.skipped > 0 {
-                notes.push(format!("{}: left out {} lines that are not valid N-Triples", r.path.display(), r.skipped));
+                let what = if is_lines(&r.path) { "narrative lines" } else { "N-Triples" };
+                notes.push(format!("{}: left out {} lines that are not valid {what}", r.path.display(), r.skipped));
             }
         }
         notes
@@ -267,6 +268,7 @@ fn checked_record(path: &Path) -> Option<String> {
     let key = match path.file_name()?.to_str()? {
         "graph.nt" => "graph_sha256",
         "complexity.nt" => "complexity_sha256",
+        "narratives.jsonl" => "narratives_sha256",
         _ => return None,
     };
     let meta: Value = serde_json::from_slice(&std::fs::read(path.with_file_name("build-meta.json")).ok()?).ok()?;
@@ -281,6 +283,9 @@ fn checked_record(path: &Path) -> Option<String> {
 /// `None` when the bytes were not those. Without, it is read checked: the
 /// lines that are not N-Triples are left out, and returned (0-based).
 fn read_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
+    if is_lines(path) {
+        return read_lines_into(store, path, graph, record);
+    }
     let mut parser = RdfParser::from_format(RdfFormat::NTriples);
     if let Some(g) = graph {
         parser = parser.with_default_graph(g);
@@ -318,6 +323,49 @@ fn read_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Optio
     }
     loader.commit()?;
     Ok(Some(refused.lines))
+}
+
+/// Whether a file holds JSON-LD lines (narratives) rather than N-Triples.
+fn is_lines(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "jsonl")
+}
+
+/// Load a narratives file into `store` through the narratives line parser,
+/// its lines parsed in parallel. With `record` its bytes must hash to it and
+/// every line must parse, else `None` (it is read again, checked). Without,
+/// the lines that do not parse are left out, and returned (0-based).
+fn read_lines_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
+    use rayon::prelude::*;
+    let bytes = std::fs::read(path)?;
+    if let Some(want) = record {
+        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if got != want {
+            return Ok(None);
+        }
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let parsed: Vec<Option<Vec<oxigraph::model::Quad>>> = lines.par_iter().map(|l| crate::narratives::parse_line(l).ok()).collect();
+    let mut refused = BTreeSet::new();
+    let mut quads = Vec::new();
+    for (i, q) in parsed.into_iter().enumerate() {
+        match q {
+            Some(q) => quads.extend(q),
+            None if record.is_some() => return Ok(None),
+            None => {
+                refused.insert(i as u64);
+            }
+        }
+    }
+    if let Some(g) = graph {
+        for q in &mut quads {
+            q.graph_name = g.clone().into();
+        }
+    }
+    let mut loader = store.bulk_loader();
+    loader.load_quads(quads)?;
+    loader.commit()?;
+    Ok(Some(refused))
 }
 
 /// A reader that hashes what passes through it, when asked to.
@@ -578,5 +626,20 @@ mod tests {
         let p = "<https://ontosys.io/ns/code#transitiveLoopDepth>";
         assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ <urn:f> {p} ?d }}")), ["2"]);
         assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ GRAPH <{BASELINE}> {{ <urn:f> {p} ?d }} }}")), ["1"]);
+    }
+
+    /// Narratives load beside their graph too, a baseline's into its graph.
+    #[test]
+    fn each_build_loads_with_its_own_narratives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (cur, base) = (build(&tmp.path().join("new"), 2), build(&tmp.path().join("old"), 1));
+        for (graph, text) in [(&cur, "new"), (&base, "old")] {
+            let line = format!("{{\"@context\":\"https://ontosys.io/ns/narratives.jsonld\",\"type\":\"Comment\",\"id\":\"urn:c\",\"text\":\"{text}\"}}\n");
+            std::fs::write(graph.with_file_name("narratives.jsonl"), line).unwrap();
+        }
+        let l = Loaded::load(&cur, Some(&base)).unwrap();
+        let p = "<https://ontosys.io/ns/code#text>";
+        assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ <urn:c> {p} ?d }}")), ["new"]);
+        assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ GRAPH <{BASELINE}> {{ <urn:c> {p} ?d }} }}")), ["old"]);
     }
 }

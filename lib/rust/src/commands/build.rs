@@ -17,10 +17,28 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use rayon::prelude::*;
 
+/// What a build reads beyond the graph.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct BuildOptions {
+    /// Read the built commit's comments, docs and texts, checked against git
+    /// and the graph, into `narratives.jsonl` beside the graph.
+    pub narratives: bool,
+}
+
 pub fn run(
     repo_path: &Path,
     languages: Option<Vec<String>>,
     jobs: usize,
+) -> anyhow::Result<()> {
+    run_with(repo_path, languages, jobs, &BuildOptions::default())
+}
+
+pub fn run_with(
+    repo_path: &Path,
+    languages: Option<Vec<String>>,
+    jobs: usize,
+    options: &BuildOptions,
 ) -> anyhow::Result<()> {
     crate::report::heading("OntoSys Build");
 
@@ -633,15 +651,54 @@ pub fn run(
     complexity::output::write_canonical(&data_path.join("build.nt"), build_facts.to_triples(project_id))?;
     // Whether the three are one connected whole: every node reaches the project.
     crate::journal::begin("closure");
-    let closure = {
-        let complexity_text = fs::read_to_string(&complexity_nt)?;
-        let build_text = fs::read_to_string(data_path.join("build.nt"))?;
-        ClosureMeta::from(crate::closure::check(&[&nt_text, &complexity_text, &build_text]))
-    };
+    let complexity_text = fs::read_to_string(&complexity_nt)?;
+    let build_text = fs::read_to_string(data_path.join("build.nt"))?;
+    let closure = ClosureMeta::from(crate::closure::check(&[&nt_text, &complexity_text, &build_text]));
     crate::journal::end("closure");
     if closure.island_nodes > 0 {
         warn(&format!("{} nodes are not connected to the project (build-meta.json: closure)", closure.island_nodes));
     }
+    // The commit's narratives, beside the graph; a build that reads none
+    // leaves none from an earlier build, which would describe another graph.
+    let narratives_path = data_path.join("narratives.jsonl");
+    let context_path = data_path.join("narratives.context.jsonld");
+    let mut narratives = None;
+    if options.narratives {
+        crate::journal::begin("narratives");
+        let build_iri = build_facts.iri(project_id);
+        let input = crate::narratives::Input {
+            repo: &git_root,
+            project_id,
+            build_iri: build_iri.as_str(),
+            languages: &target_languages,
+            graph_nt: &nt_text,
+            complexity_nt: &complexity_text,
+            build_nt: &build_text,
+            redact_emails: config.redact_emails,
+        };
+        narratives = crate::narratives::read(&input)?;
+        crate::journal::end("narratives");
+    }
+    let narratives_sha256 = match &narratives {
+        Some(out) => {
+            fs::write(&narratives_path, &out.jsonl)?;
+            fs::write(&context_path, crate::narratives::CONTEXT)?;
+            let failed: usize = out.meta.failed.values().sum();
+            crate::report::line(&format!("  → narratives.jsonl ({} narratives, {} links failed)", out.meta.kept.values().sum::<usize>(), failed));
+            if failed > 0 {
+                warn(&format!("{failed} narrative links failed their checks and were not written (build-meta.json: narratives)"));
+            }
+            Some(sha256_hex(out.jsonl.as_bytes()))
+        }
+        None => {
+            if options.narratives {
+                crate::report::line("narratives: the repository has no commit yet; none read");
+            }
+            let _ = fs::remove_file(&narratives_path);
+            let _ = fs::remove_file(&context_path);
+            None
+        }
+    };
     let (phases_ms, slowest_functions) = crate::journal::summary();
     let metadata = BuildMetadata {
         phases_ms,
@@ -712,6 +769,8 @@ pub fn run(
         doc_comments_count: docs_extracted_fields.1,
         regular_comments_count: docs_extracted_fields.2,
         todo_count: docs_extracted_fields.3,
+        narratives: narratives.map(|out| out.meta),
+        narratives_sha256,
     };
     fs::write(
         data_path.join("build-meta.json"),
@@ -973,6 +1032,13 @@ struct BuildMetadata {
     regular_comments_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     todo_count: Option<usize>,
+    /// What narratives read and proved, when the build read them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narratives: Option<crate::narratives::Meta>,
+    /// sha256 of narratives.jsonl's bytes as written: every line was parsed
+    /// and V1–V4 completed before it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    narratives_sha256: Option<String>,
 }
 
 #[derive(serde::Serialize)]

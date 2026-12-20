@@ -88,7 +88,7 @@ pub(crate) struct FileRuns {
     pub lossy: bool,
 }
 
-/// The runs of a blob.
+/// The runs of a blob, parsed as written.
 pub(crate) fn runs(lang: Lang, blob: &[u8]) -> FileRuns {
     runs_parsed(lang, blob, blob)
 }

@@ -68,6 +68,11 @@ enum Commands {
         /// Number of parallel workers
         #[arg(short, long, default_value = "4")]
         jobs: usize,
+
+        /// Also read the commit's comments, docs and texts, checked against
+        /// git and the graph, into narratives.jsonl beside the graph
+        #[arg(long)]
+        narratives: bool,
     },
 
     /// Show statistics about the knowledge graph
@@ -239,8 +244,10 @@ fn main() -> anyhow::Result<()> {
             explore_hint("  → Next: run 'ontosys serve' to explore the graph");
             Ok(())
         }
-        Commands::Build { incremental: _, languages, jobs } => {
-            cmd::build::run(&repo_path, languages, jobs)?;
+        Commands::Build { incremental: _, languages, jobs, narratives } => {
+            let mut options = cmd::build::BuildOptions::default();
+            options.narratives = narratives;
+            cmd::build::run_with(&repo_path, languages, jobs, &options)?;
             explore_hint("  Run ontosys serve to visualize the graph");
             Ok(())
         }

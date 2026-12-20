@@ -191,6 +191,15 @@ pub const C_SOURCE: &str = "#include \"util.h\"\nstatic int counter = 0;\nint he
     int main(void) { struct point p = { 1, 2 }; printf(\"%d\\n\", helper(p.x) + twice(p.y)); return 0; }\n";
 
 pub fn build(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    built(name, files, None)
+}
+
+/// `build`, with a gitlink to `commit` at `path` staged before the commit.
+pub fn build_with_gitlink(name: &str, files: &[(&str, &str)], path: &str, commit: &str) -> PathBuf {
+    built(name, files, Some((path, commit)))
+}
+
+fn built(name: &str, files: &[(&str, &str)], gitlink: Option<(&str, &str)>) -> PathBuf {
     let repo = std::env::temp_dir().join(format!("ontosys-vocab-{name}-{}", std::process::id())).join(name);
     let _ = fs::remove_dir_all(&repo);
     for (path, text) in files {
@@ -198,13 +207,32 @@ pub fn build(name: &str, files: &[(&str, &str)]) -> PathBuf {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, text).unwrap();
     }
-    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success());
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&repo).output().unwrap().status.success(), "git {args:?}");
     git(&["init", "-q"]);
     git(&["add", "-A"]);
+    if let Some((path, commit)) = gitlink {
+        git(&["update-index", "--add", "--cacheinfo", &format!("160000,{commit},{path}")]);
+    }
     git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", "c"]);
     let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("init").current_dir(&repo).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     repo.join(".ontosys/data")
+}
+
+/// Runs `ontosys` with `args` in the repository of the data folder `data`,
+/// asserts it succeeded, and gives what it printed.
+pub fn ontosys(data: &Path, args: &[&str]) -> String {
+    let repo = data.parent().unwrap().parent().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(args).current_dir(repo).output().unwrap();
+    assert!(out.status.success(), "ontosys {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// `build`, then a build that reads the narratives too.
+pub fn narrated(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let data = build(name, files);
+    ontosys(&data, &["build", "--narratives"]);
+    data
 }
 
 pub fn read(data: &Path, file: &str) -> String {
@@ -212,18 +240,21 @@ pub fn read(data: &Path, file: &str) -> String {
 }
 
 /// Every language, with most of what each declares.
+pub const EVERY_LANGUAGE: &[(&str, &str)] = &[
+    ("README.md", "# All\n\nEvery language.\n"),
+    ("Cargo.toml", "[package]\nname = \"all\"\nversion = \"0.1.0\"\n"),
+    ("src/lib.rs", RUST),
+    ("pkg/mod.py", PYTHON),
+    ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+    ("m.go", GO),
+    ("m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) { New() }\n"),
+    ("web/app.ts", TS),
+    ("web/util.js", JS),
+    ("csrc/util.h", C_HEADER),
+    ("csrc/util.c", C_SOURCE),
+];
+
+/// A repository of [`EVERY_LANGUAGE`], built.
 pub fn every_language(name: &str) -> PathBuf {
-    build(name, &[
-        ("README.md", "# All\n\nEvery language.\n"),
-        ("Cargo.toml", "[package]\nname = \"all\"\nversion = \"0.1.0\"\n"),
-        ("src/lib.rs", RUST),
-        ("pkg/mod.py", PYTHON),
-        ("go.mod", "module example.com/m\n\ngo 1.21\n"),
-        ("m.go", GO),
-        ("m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestNew(t *testing.T) { New() }\n"),
-        ("web/app.ts", TS),
-        ("web/util.js", JS),
-        ("csrc/util.h", C_HEADER),
-        ("csrc/util.c", C_SOURCE),
-    ])
+    build(name, EVERY_LANGUAGE)
 }
