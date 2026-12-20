@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.20.7 — narratives: tag messages and notes
+
+- An annotated tag is a node of its own, with its whole message, its
+  tagger and the commit it tags; its ref links to it. Each note a notes
+  ref holds is a node with its text and the commit it is about, or the
+  reason it links to none (a commit not read). Notes refs are listed,
+  their own commits are not walked. Tags and notes are checked against
+  git's own `for-each-ref` and `notes list`. A partial clone that lacks a
+  notes ref's trees has that ref's notes counted as unread; nothing is
+  fetched.
+
 ## 0.20.6 — narratives: the people a commit's trailers name
 
 - A commit links the people its trailers name, read by git's own rule for

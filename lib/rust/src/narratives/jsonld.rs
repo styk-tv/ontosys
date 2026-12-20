@@ -2,7 +2,7 @@
 //! context ontosys ships, read back to triples one line at a time.
 
 use super::history::{Commit, History, TRAILER_LINKS};
-use super::link::{LinkKind, Narrative};
+use super::link::{LinkKind, Narrative, Reason};
 use super::{CONTEXT, CONTEXT_IRI};
 use crate::ontology::instance_iri;
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
@@ -38,8 +38,8 @@ pub(crate) struct ReadNode {
 /// The lines of a build's narratives: text files by path, comments by file
 /// and start byte (a file's sequence), people by id, unread submodules by
 /// path, refs (HEAD first, then by name), commits by id (each followed by
-/// its trailer nodes, in the trailers' order), merge requests by
-/// number, and what was read
+/// its trailer nodes, in the trailers' order), merge requests by number,
+/// annotated tags by name, notes by notes ref and object, and what was read
 /// last. Each line is one JSON object whose keys
 /// start with `@context`, `type` and `id`, the rest in a fixed order.
 pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
@@ -68,11 +68,17 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
     let read = &extra.read;
     if let Some(h) = &extra.history {
         let commit_iri = |id: &str| instance_iri(p, "commit", id).as_str().to_string();
+        let ref_iri = |name: &str| instance_iri(p, "ref", name).as_str().to_string();
+        let tag_iri = |name: &str| instance_iri(p, "tag", name.strip_prefix("refs/tags/").unwrap_or(name)).as_str().to_string();
+        let persons = |ids: &BTreeSet<String>| -> Value { ids.iter().map(|id| instance_iri(p, "person", id).as_str().to_string()).collect() };
         for r in &h.refs {
             let mut fields: Vec<(&str, Value)> = vec![("refName", r.name.as_str().into())];
             fields.extend(r.tip.as_deref().map(|tip| ("tip", commit_iri(tip).into())));
+            if h.tags.contains_key(&r.name) {
+                fields.push(("tagObject", tag_iri(&r.name).into()));
+            }
             fields.push(("refOf", extra.project_iri.as_str().into()));
-            out += &line("Ref", instance_iri(p, "ref", &r.name).as_str(), fields);
+            out += &line("Ref", &ref_iri(&r.name), fields);
         }
         for c in h.commits.values() {
             let built = (c.id == h.head).then_some(read.build_iri.as_str());
@@ -93,6 +99,30 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
                 fields.push(("includesCommit", mr.includes.iter().map(|id| commit_iri(id)).collect()));
             }
             out += &line("MergeRequest", instance_iri(p, "mr", &mr.number.to_string()).as_str(), fields);
+        }
+        for t in h.tags.values() {
+            let mut fields: Vec<(&str, Value)> = Vec::new();
+            fields.extend(t.text.as_deref().map(|text| ("text", text.into())));
+            fields.extend(t.tagger.as_deref().map(|id| ("taggedBy", instance_iri(p, "person", id).as_str().into())));
+            fields.extend(t.target.as_deref().map(|id| ("tags", commit_iri(id).into())));
+            if !t.persons.is_empty() {
+                fields.push(("mentionsPerson", persons(&t.persons)));
+            }
+            out += &line("Tag", &tag_iri(&t.name), fields);
+        }
+        for n in h.notes.values() {
+            let mut fields: Vec<(&str, Value)> = Vec::new();
+            fields.extend(n.text.as_deref().map(|text| ("text", text.into())));
+            if h.commits.contains_key(&n.object) {
+                fields.push(("annotates", commit_iri(&n.object).into()));
+            } else {
+                fields.push(("unlinkedBecause", Reason::NotInHistory.local().into()));
+            }
+            fields.push(("inNotesRef", ref_iri(&n.notes_ref).into()));
+            if !n.persons.is_empty() {
+                fields.push(("mentionsPerson", persons(&n.persons)));
+            }
+            out += &line("Note", instance_iri(p, "note", &format!("{}/{}", n.notes_ref, n.object)).as_str(), fields);
         }
     }
     let mut fields: Vec<(&str, Value)> = vec![("ofBuild", read.build_iri.as_str().into()), ("shallow", read.shallow.into())];
@@ -288,7 +318,7 @@ impl<'de> serde::Deserialize<'de> for LineContext {
 mod tests {
     use super::super::kinds::Kind;
     use super::super::link::Reason;
-    use super::super::history::{Commit, History, MergeRequest, MrForm, Ref, Trailer};
+    use super::super::history::{Commit, History, MergeRequest, MrForm, Note, Ref, Tag, Trailer};
     use super::super::runs::{Family, Lang, Position, Run};
     use super::*;
 
@@ -442,6 +472,9 @@ mod tests {
             commits: [(c1.clone(), stripped), (c2.clone(), commit(&c2, vec![c1.clone()]))].into(),
             head: c2,
             mrs: Default::default(),
+            tags: Default::default(),
+            notes: Default::default(),
+            notes_unread: Default::default(),
         }
     }
 
@@ -531,6 +564,52 @@ mod tests {
             format!("{node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Trailer> ."),
             format!("{node} <https://ontosys.io/ns/code#trailerKey> \"Approved-by\" ."),
             format!("{node} <https://ontosys.io/ns/code#person> <https://ontosys.io/id/p/person/dddd> ."),
+        ] {
+            assert!(nt.contains(&want), "{want}\n{nt}");
+        }
+    }
+
+    #[test]
+    fn tags_and_notes_follow_the_requests() {
+        let mut h = history();
+        let (c2, unread) = ("2".repeat(40), "3".repeat(40));
+        let r = |name: &str, tip: Option<&String>| Ref { name: name.to_string(), tip: tip.cloned() };
+        h.refs = vec![r("HEAD", Some(&c2)), r("refs/heads/main", Some(&c2)), r("refs/notes/commits", None), r("refs/tags/t", None), r("refs/tags/v1", Some(&c2))];
+        let tag = |name: &str, text: &str, target: Option<&String>, persons: &[&str]| {
+            let t = Tag { name: name.to_string(), text: Some(text.to_string()), tagger: Some("aaaa".to_string()), target: target.cloned(), persons: persons.iter().map(|p| p.to_string()).collect() };
+            (name.to_string(), t)
+        };
+        h.tags = [tag("refs/tags/v1", "One by [person:cccc].\n", Some(&c2), &["cccc"]), tag("refs/tags/t", "A tree.\n", None, &[])].into();
+        let note = |object: &String, text: Option<&str>| {
+            let n = Note { notes_ref: "refs/notes/commits".to_string(), object: object.clone(), blob: "4".repeat(40), text: text.map(str::to_string), persons: BTreeSet::new() };
+            ((n.notes_ref.clone(), object.clone()), n)
+        };
+        h.notes = [note(&unread, None), note(&c2, Some("Seen.\n"))].into();
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(h), ..extra() });
+        let lines: Vec<&str> = out.lines().collect();
+        let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types[2..], ["Ref", "Ref", "Ref", "Ref", "Ref", "Commit", "Commit", "Tag", "Tag", "Note", "Note", "NarrativesRead"]);
+        assert_eq!(keys(lines[4]).unwrap()[3..], ["refName", "refOf"], "a notes ref names no tip");
+        assert_eq!(keys(lines[5]).unwrap()[3..], ["refName", "tagObject", "refOf"]);
+        assert_eq!(keys(lines[6]).unwrap()[3..], ["refName", "tip", "tagObject", "refOf"]);
+        assert_eq!(keys(lines[9]).unwrap()[3..], ["text", "taggedBy"], "a tag of a tree tags no commit");
+        assert_eq!(keys(lines[10]).unwrap()[3..], ["text", "taggedBy", "tags", "mentionsPerson"]);
+        assert_eq!(keys(lines[11]).unwrap()[3..], ["text", "annotates", "inNotesRef"]);
+        assert_eq!(keys(lines[12]).unwrap()[3..], ["unlinkedBecause", "inNotesRef"], "a note on a commit not read, its blob not held");
+        let nt = to_ntriples(&out).unwrap();
+        let id = "https://ontosys.io/id/p";
+        let code = "https://ontosys.io/ns/code#";
+        let (v1, note_c2, note_unread) = (format!("<{id}/tag/v1>"), format!("<{id}/note/refs/notes/commits/{c2}>"), format!("<{id}/note/refs/notes/commits/{unread}>"));
+        for want in [
+            format!("<{id}/ref/refs/tags/v1> <{code}tagObject> {v1} ."),
+            format!("{v1} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{code}Tag> ."),
+            format!("{v1} <{code}tags> <{id}/commit/{c2}> ."),
+            format!("{v1} <{code}taggedBy> <{id}/person/aaaa> ."),
+            format!("{v1} <{code}mentionsPerson> <{id}/person/cccc> ."),
+            format!("{note_c2} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{code}Note> ."),
+            format!("{note_c2} <{code}annotates> <{id}/commit/{c2}> ."),
+            format!("{note_c2} <{code}inNotesRef> <{id}/ref/refs/notes/commits> ."),
+            format!("{note_unread} <{code}unlinkedBecause> <{code}NotInHistory> ."),
         ] {
             assert!(nt.contains(&want), "{want}\n{nt}");
         }
@@ -709,8 +788,8 @@ mod tests {
         for n in positions {
             assert!(ttl.contains(&format!("code:{n} a owl:NamedIndividual, code:CommentPosition")), "{n}");
         }
-        let reasons: Vec<&str> = [Reason::InSyntaxError, Reason::FileChangedSinceCommit, Reason::NotInGraph].iter().map(|r| r.local()).collect();
-        assert_eq!(reasons, ["InSyntaxError", "FileChangedSinceCommit", "NotInGraph"]);
+        let reasons: Vec<&str> = [Reason::InSyntaxError, Reason::FileChangedSinceCommit, Reason::NotInGraph, Reason::NotInHistory].iter().map(|r| r.local()).collect();
+        assert_eq!(reasons, ["InSyntaxError", "FileChangedSinceCommit", "NotInGraph", "NotInHistory"]);
         for n in reasons {
             assert!(ttl.contains(&format!("code:{n} a owl:NamedIndividual, code:UnlinkedReason")), "{n}");
         }

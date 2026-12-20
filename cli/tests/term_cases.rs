@@ -333,15 +333,19 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:MergeRequest", Narratives, "every request a commit names (#7, #12, #34)"),
     ("code:NarrativesRead", Narratives, "every build that reads the narratives"),
     ("code:NotInGraph", Narratives, "a comment in a committed file the graph does not hold (src/ignored.rs)"),
+    ("code:NotInHistory", Narratives, "a note on a commit the shallow file cuts off (the first)"),
+    ("code:Note", Narratives, "a note (`git notes add`)"),
     ("code:Person", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
     ("code:Ref", Narratives, "HEAD, a branch (main)"),
     ("code:SquashSubject", Narratives, "a subject ending `(#12)`"),
+    ("code:Tag", Narratives, "an annotated tag (v1)"),
     ("code:Task", Narratives, "a comment with `TODO`"),
     ("code:TextFile", Narratives, "a committed file the graph does not hold (src/ignored.rs)"),
     ("code:Trailer", Narratives, "a trailer `Approved-by: Bo Example <bo@example.org>` (`Third (#12)`)"),
     ("code:Trailing", Narratives, "a comment after code on its line (`// across`)"),
     ("code:UnreadSubmodule", Narratives, "a gitlink (vendor/lib)"),
     ("code:ackedBy", Narratives, "a trailer `Acked-by:` naming someone (`Third (#12)`)"),
+    ("code:annotates", Narratives, "a note on a commit read (HEAD)"),
     ("code:authoredBy", Narratives, "every commit (`Ann Example <ann@example.org>` after the first)"),
     ("code:blob", Narratives, "every comment"),
     ("code:blobsMissing", Narratives, "every build that reads the narratives"),
@@ -360,6 +364,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:form", Narratives, "every merge request"),
     ("code:gitlink", Narratives, "a gitlink (vendor/lib)"),
     ("code:helpedBy", Narratives, "a trailer `Helped-by:` naming someone (`Third (#12)`)"),
+    ("code:inNotesRef", Narratives, "every note"),
     ("code:includesCommit", Narratives, "a request merged by a merge commit (#7, #34)"),
     ("code:islands", Narratives, "every build that reads the narratives"),
     ("code:kind", Narratives, "a comment with a marker (`TODO`, `SAFETY:`)"),
@@ -369,6 +374,8 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:mentionsPerson", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
     ("code:mergeRequests", Narratives, "every build that reads the narratives"),
     ("code:mergedAs", Narratives, "every merge request"),
+    ("code:notesFound", Narratives, "every build that reads the narratives"),
+    ("code:notesKept", Narratives, "every build that reads the narratives"),
     ("code:number", Narratives, "every merge request"),
     ("code:ofBuild", Narratives, "every build that reads the narratives"),
     ("code:parent", Narratives, "a commit with a parent read (`Third (#12)`)"),
@@ -387,6 +394,11 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:subject", Narratives, "every commit"),
     ("code:submoduleNotRead", Narratives, "a gitlink (vendor/lib)"),
     ("code:suggestedBy", Narratives, "a trailer `Suggested-by:` naming someone (`Third (#12)`)"),
+    ("code:tagObject", Narratives, "a ref naming an annotated tag (v1)"),
+    ("code:taggedBy", Narratives, "an annotated tag (v1)"),
+    ("code:tags", Narratives, "an annotated tag of a commit (v1)"),
+    ("code:tagsFound", Narratives, "every build that reads the narratives"),
+    ("code:tagsKept", Narratives, "every build that reads the narratives"),
     ("code:testedBy", Narratives, "a trailer `Tested-by:` naming someone (`Third (#12)`)"),
     ("code:textsDiffering", Narratives, "every build that reads the narratives"),
     ("code:tip", Narratives, "a ref naming a commit"),
@@ -687,6 +699,8 @@ fn narratives() -> PathBuf {
     let keys = ["Signed-off-by", "Co-authored-by", "Reviewed-by", "Acked-by", "Tested-by", "Reported-by", "Suggested-by", "Helped-by", "Cc", "Approved-by"];
     let trailers: String = keys.iter().map(|key| format!("{key}: Bo Example <bo@example.org>\n")).collect();
     git(&["commit", "-q", "--allow-empty", "-m", &format!("Third (#12)\n\n{trailers}")]);
+    let root = git(&["rev-list", "--max-parents=0", "HEAD"]);
+    git(&["notes", "add", "-m", "On the first commit.", &root]);
     std::fs::write(repo.join(".git/shallow"), git(&["rev-parse", "HEAD~1"]) + "\n").unwrap();
     for (branch, message) in [("feat", "Merge pull request #7 from ann/feat\n\nFeat title"), ("g", "Merge branch 'g' into 'main'\n\nG title\n\nSee merge request grp/proj!34")] {
         git(&["checkout", "-q", "-b", branch]);
@@ -694,6 +708,8 @@ fn narratives() -> PathBuf {
         git(&["checkout", "-q", "-"]);
         git(&["merge", "-q", "--no-ff", branch, "-m", message]);
     }
+    git(&["tag", "-a", "v1", "-m", "Release one."]);
+    git(&["notes", "add", "-m", "Seen.", "HEAD"]);
     std::fs::write(repo.join("src/changed.rs"), "// edited\n/// Before.\npub fn c() {}\n").unwrap();
     std::fs::write(repo.join(".gitignore"), "src/ignored.rs\n.ontosys/\n").unwrap();
     common::ontosys(&data, &["build", "--narratives"]);

@@ -1,11 +1,12 @@
 //! History narratives: every commit on the refs narratives read (HEAD, local
 //! and remote branches, tags), its whole message, its parents and people,
-//! the refs themselves, and the merge requests the messages name in the
-//! forms git holds. Read from raw objects through one cat-file
-//! session, walking parents here; the checker (`history_check.rs`) asks
-//! git's own commands for the same facts.
+//! the refs themselves, the merge requests the messages name in the
+//! forms git holds, every annotated tag's message and every note. Read from
+//! raw objects through one cat-file session, walking parents and notes
+//! trees here; the checker (`history_check.rs`) asks git's own commands for
+//! the same facts.
 
-use super::git::{Git, RefEntry, Session};
+use super::git::{parse_tree, Git, RefEntry, Session};
 use super::people::{person_id, tokenize, Mailmap, Salt};
 use anyhow::{ensure, Context};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -104,24 +105,76 @@ pub(crate) struct MergeRequest {
     pub includes: BTreeSet<String>,
 }
 
+/// An annotated tag: the tag object a tag ref names. A tag of a tag is
+/// its outer object, peeled to the commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tag {
+    /// The ref's full name, `refs/tags/<name>`.
+    pub name: String,
+    /// The whole message (a signature included), every identity replaced
+    /// by its token; bytes that are not UTF-8 are replaced.
+    pub text: Option<String>,
+    /// The tagger's person id, after the mailmap; None when the object
+    /// names no tagger.
+    pub tagger: Option<String>,
+    /// The commit it tags; None for a tree or a blob.
+    pub target: Option<String>,
+    pub persons: BTreeSet<String>,
+}
+
+/// A note: a blob a notes ref holds about one object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Note {
+    pub notes_ref: String,
+    /// The object it annotates, a commit or any other.
+    pub object: String,
+    pub blob: String,
+    /// The note's text, every identity replaced by its token; None when
+    /// the clone lacks its blob.
+    pub text: Option<String>,
+    pub persons: BTreeSet<String>,
+}
+
 /// What history narratives read.
 pub(crate) struct History {
-    /// HEAD first, then the refs by name.
+    /// HEAD first, then the refs by name; a notes ref names no tip.
     pub refs: Vec<Ref>,
     pub commits: BTreeMap<String, Commit>,
     /// The built commit.
     pub head: String,
     pub mrs: BTreeMap<u64, MergeRequest>,
+    /// The annotated tags, by ref name.
+    pub tags: BTreeMap<String, Tag>,
+    /// The notes, by notes ref and the object they annotate.
+    pub notes: BTreeMap<(String, String), Note>,
+    /// The notes refs a partial clone lacks a tree of: none of their notes is read.
+    pub notes_unread: BTreeSet<String>,
 }
 
 /// Every commit HEAD and the refs reach, each once, by a walk over parents
-/// that stops at a shallow clone's boundary.
+/// that stops at a shallow clone's boundary; the tag objects tag refs name;
+/// the notes each notes ref holds, whose own commits are not walked.
 pub(crate) fn read_history(git: &Git, head: &str, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> anyhow::Result<History> {
     let shallow = git.shallow_commits()?;
     let mut session = git.session()?;
     let mut refs = vec![Ref { name: "HEAD".to_string(), tip: Some(head.to_string()) }];
-    for r in git.refs()?.into_iter().filter(|r| !r.name.starts_with("refs/notes/")) {
-        refs.push(Ref { tip: peel(&mut session, &r)?, name: r.name });
+    let (mut tags, mut notes, mut notes_unread) = (BTreeMap::new(), BTreeMap::new(), BTreeSet::new());
+    for r in git.refs()? {
+        if r.name.starts_with("refs/notes/") {
+            match read_notes(&mut session, &r, salt, mailmap, decorators)? {
+                Some(read) => notes.extend(read.into_iter().map(|n| ((n.notes_ref.clone(), n.object.clone()), n))),
+                None => {
+                    notes_unread.insert(r.name.clone());
+                }
+            }
+            refs.push(Ref { name: r.name, tip: None });
+            continue;
+        }
+        let (tip, tag) = peel(&mut session, &r)?;
+        if let (Some(bytes), true) = (tag, r.name.starts_with("refs/tags/")) {
+            tags.insert(r.name.clone(), parse_tag(&r.name, &bytes, tip.clone(), salt, mailmap, decorators));
+        }
+        refs.push(Ref { tip, name: r.name });
     }
     let mut queue: VecDeque<String> = refs.iter().filter_map(|r| r.tip.clone()).collect();
     let mut commits = BTreeMap::new();
@@ -136,7 +189,7 @@ pub(crate) fn read_history(git: &Git, head: &str, salt: &Salt, mailmap: &Mailmap
         commits.insert(id, commit);
     }
     let mrs = merge_requests(&commits);
-    Ok(History { refs, commits, head: head.to_string(), mrs })
+    Ok(History { refs, commits, head: head.to_string(), mrs, tags, notes, notes_unread })
 }
 
 /// The merge requests the commits' messages name, by number.
@@ -212,16 +265,64 @@ fn number(digits: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The commit a ref names, through any tags; None for a tree or a blob.
-fn peel(session: &mut Session, r: &RefEntry) -> anyhow::Result<Option<String>> {
-    let (mut kind, mut oid) = (r.kind.clone(), r.oid.clone());
+/// The commit a ref names, through any tags (None for a tree or a blob),
+/// and the bytes of the tag object it names, if it names one.
+fn peel(session: &mut Session, r: &RefEntry) -> anyhow::Result<(Option<String>, Option<Vec<u8>>)> {
+    let (mut kind, mut oid, mut first) = (r.kind.clone(), r.oid.clone(), None);
     while kind == "tag" {
         let (_, bytes) = session.get(&oid)?.with_context(|| format!("the repository holds no tag {oid}"))?;
         let (headers, _) = split_object(&bytes);
         oid = header(&headers, "object").context("a tag without its object")?;
         kind = header(&headers, "type").context("a tag without its type")?;
+        first.get_or_insert(bytes);
     }
-    Ok((kind == "commit").then_some(oid))
+    Ok(((kind == "commit").then_some(oid), first))
+}
+
+/// A tag object read: its tagger after the mailmap, and its whole message
+/// (a signature included) read as UTF-8, each invalid sequence replaced.
+fn parse_tag(name: &str, bytes: &[u8], target: Option<String>, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> Tag {
+    let (headers, message) = split_object(bytes);
+    let tagger = header(&headers, "tagger").map(|value| {
+        let (name, address, _) = ident(&value);
+        let (name, address) = mailmap.map(&name, &address);
+        person_id(salt, &name, &address)
+    });
+    let (text, persons) = tokenize(&String::from_utf8_lossy(message), salt, mailmap, decorators);
+    Tag { name: name.to_string(), text: Some(text), tagger, target, persons }
+}
+
+/// The notes a notes ref holds, by git's rule: each blob of its commit's
+/// tree whose path, folders of two hex digits (a fanout) and its name
+/// joined, spells a full object id. None when the clone lacks one of the
+/// trees; a note whose blob it lacks has no text.
+fn read_notes(session: &mut Session, r: &RefEntry, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> anyhow::Result<Option<Vec<Note>>> {
+    let hex = r.oid.len();
+    let (_, bytes) = session.get(&r.oid)?.with_context(|| format!("the repository holds no commit {}", r.oid))?;
+    let mut trees = vec![(header(&split_object(&bytes).0, "tree").context("a notes commit without its tree")?, String::new())];
+    let mut notes = Vec::new();
+    while let Some((tree, prefix)) = trees.pop() {
+        let Some((_, bytes)) = session.get(&tree)? else { return Ok(None) };
+        for (mode, name, oid) in parse_tree(&bytes, hex / 2)? {
+            let path = format!("{prefix}{}", String::from_utf8_lossy(&name)).to_ascii_lowercase();
+            if !path.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            if mode == "040000" && name.len() == 2 && path.len() < hex {
+                trees.push((oid, path));
+            } else if mode.starts_with("10") && path.len() == hex {
+                let (text, persons) = match session.get(&oid)? {
+                    Some((_, b)) => {
+                        let (text, persons) = tokenize(&String::from_utf8_lossy(&b), salt, mailmap, decorators);
+                        (Some(text), persons)
+                    }
+                    None => (None, BTreeSet::new()),
+                };
+                notes.push(Note { notes_ref: r.name.clone(), object: path, blob: oid, text, persons });
+            }
+        }
+    }
+    Ok(Some(notes))
 }
 
 /// A commit object read: its parents, people, date and message.
@@ -592,8 +693,8 @@ mod tests {
         assert_eq!(h.commits.keys().cloned().collect::<BTreeSet<_>>(), want);
         assert!(!h.commits.contains_key(&backup));
         let names: Vec<&str> = h.refs.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["HEAD", "refs/heads/feat", "refs/heads/main", "refs/remotes/origin/main", "refs/tags/a", "refs/tags/l"]);
-        assert_eq!(h.refs[4].tip.as_ref(), Some(&main[1]), "an annotated tag is peeled to its commit");
+        assert_eq!(names, ["HEAD", "refs/heads/feat", "refs/heads/main", "refs/notes/commits", "refs/remotes/origin/main", "refs/tags/a", "refs/tags/l"]);
+        assert_eq!(h.refs[5].tip.as_ref(), Some(&main[1]), "an annotated tag is peeled to its commit");
         assert_eq!(h.commits[&main[1]].parents, [main[0].clone()]);
     }
 
@@ -605,6 +706,101 @@ mod tests {
         git_in(&r, &["tag", "tl", &tree]);
         let h = read(&r, "");
         assert_eq!(h.refs.iter().map(|r| (r.name.as_str(), r.tip.is_some())).collect::<Vec<_>>(), [("HEAD", true), ("refs/heads/main", true), ("refs/tags/t", false), ("refs/tags/tl", false)]);
+        let t = &h.tags["refs/tags/t"];
+        assert_eq!((t.target.as_ref(), t.text.as_deref()), (None, Some("A tree.\n")), "a tag of a tree keeps its message");
+        assert!(!h.tags.contains_key("refs/tags/tl"), "a lightweight tag has no tag object");
+    }
+
+    #[test]
+    fn annotated_tags_keep_their_message_and_tagger() {
+        let (r, main, _) = refs_fixture();
+        let message = "Release b.\n\nBy Ann Example <ann@example.org>.\n";
+        git_in(&r, &["-c", "user.name=Bo Example", "-c", "user.email=bo@example.org", "tag", "-a", "b", "-m", message, &main[0]]);
+        let a = out_of(&r, &["rev-parse", "refs/tags/a"]);
+        git_in(&r, &["tag", "-a", "outer", "-m", "Outer.", &a]);
+        let old = git_stdin(&r, &["hash-object", "-t", "tag", "-w", "--stdin", "--literally"], &format!("object {}\ntype commit\ntag old\n\nNo tagger.\n", main[0]));
+        git_in(&r, &["update-ref", "refs/tags/old", &old]);
+        let h = read(&r, "");
+        let names: Vec<&str> = h.tags.keys().map(String::as_str).collect();
+        assert_eq!(names, ["refs/tags/a", "refs/tags/b", "refs/tags/old", "refs/tags/outer"], "a lightweight tag has no tag object");
+        let s = salt();
+        let (bo, t) = (person_id(&s, "Bo Example", "bo@example.org"), person_id(&s, "t", "t@localhost"));
+        let (text, persons) = tokenize(message, &s, &Mailmap::parse(""), &BTreeSet::new());
+        let b = &h.tags["refs/tags/b"];
+        assert_eq!((b.target.as_ref(), b.tagger.as_ref(), b.text.as_deref(), &b.persons), (Some(&main[0]), Some(&bo), Some(text.as_str()), &persons));
+        assert_eq!(persons.len(), 1);
+        assert_eq!(h.tags["refs/tags/a"].tagger.as_ref(), Some(&t));
+        let outer = &h.tags["refs/tags/outer"];
+        assert_eq!((outer.target.as_ref(), outer.text.as_deref()), (Some(&main[1]), Some("Outer.\n")), "a tag of a tag: its own message, peeled to the commit");
+        assert_eq!(h.tags["refs/tags/old"].tagger, None, "a tag object without a tagger");
+        let mapped = read(&r, "Ann Example <ann@example.org> Bo Example <bo@example.org>");
+        assert_eq!(mapped.tags["refs/tags/b"].tagger, Some(person_id(&s, "Ann Example", "ann@example.org")), "the tagger after the mailmap");
+    }
+
+    #[test]
+    fn notes_annotate_their_objects_and_their_refs_are_not_walked() {
+        let (r, main, feat) = refs_fixture();
+        let review = "Looks right to Ann Example <ann@example.org>.\n";
+        git_in(&r, &["notes", "--ref=review", "add", "-m", review.trim_end(), &main[1]]);
+        let blob = out_of(&r, &["rev-parse", "HEAD:a.txt"]);
+        git_in(&r, &["notes", "--ref=review", "add", "-m", "On a blob.", &blob]);
+        let h = read(&r, "");
+        let keys: Vec<(&str, &str)> = h.notes.keys().map(|(r, o)| (r.as_str(), o.as_str())).collect();
+        let mut want = vec![("refs/notes/commits", main[0].as_str()), ("refs/notes/review", main[1].as_str()), ("refs/notes/review", blob.as_str())];
+        want.sort();
+        assert_eq!(keys, want);
+        let note = &h.notes[&("refs/notes/commits".to_string(), main[0].clone())];
+        assert_eq!((note.notes_ref.as_str(), note.object.as_str(), note.text.as_deref()), ("refs/notes/commits", main[0].as_str(), Some("A note.\n")));
+        assert_eq!(note.blob, out_of(&r, &["rev-parse", &format!("refs/notes/commits:{}", main[0])]));
+        let (text, persons) = tokenize(review, &salt(), &Mailmap::parse(""), &BTreeSet::new());
+        let on_main = &h.notes[&("refs/notes/review".to_string(), main[1].clone())];
+        assert_eq!((on_main.text.as_deref(), &on_main.persons), (Some(text.as_str()), &persons));
+        let notes_refs: Vec<(&str, bool)> = h.refs.iter().filter(|r| r.name.starts_with("refs/notes/")).map(|r| (r.name.as_str(), r.tip.is_some())).collect();
+        assert_eq!(notes_refs, [("refs/notes/commits", false), ("refs/notes/review", false)], "a notes ref is listed, never walked");
+        assert!(!h.commits.contains_key(&out_of(&r, &["rev-parse", "refs/notes/review"])));
+        assert!(h.commits.contains_key(&feat) && h.notes_unread.is_empty());
+    }
+
+    #[test]
+    fn a_fanned_out_notes_tree_is_read() {
+        let r = repo(&[("a.txt", "a\n")]);
+        let mut stream = String::new();
+        for i in 1..=300 {
+            let m = format!("c{i}");
+            stream += &format!("commit refs/heads/many\nmark :{i}\ncommitter t <t@localhost> 1797793585 +0000\ndata {}\n{m}\n", m.len());
+        }
+        // beside the notes, entries git does not read as notes: a file, a
+        // two-digit file, a folder of three digits
+        stream += "commit refs/notes/many\ncommitter t <t@localhost> 1797793585 +0000\ndata 0\n";
+        stream += "M 100644 inline README\ndata 4\nodd\nM 100644 inline ab\ndata 4\nodd\nM 100644 inline abc/0000000000000000000000000000000000000\ndata 4\nodd\n";
+        for i in 1..=300 {
+            let n = format!("note {i}");
+            stream += &format!("N inline :{i}\ndata {}\n{n}\n", n.len());
+        }
+        git_stdin(&r, &["fast-import", "--quiet"], &stream);
+        let top = out_of(&r, &["ls-tree", "refs/notes/many"]);
+        assert!(top.lines().any(|l| l.ends_with("\tab")) && !top.lines().any(|l| l.split('\t').nth(1).is_some_and(|n| n.len() == 40)), "git fans the notes out: {top}");
+        let h = read(&r, "");
+        let listed: BTreeSet<(String, String)> = out_of(&r, &["notes", "--ref=refs/notes/many", "list"]).lines().map(|l| (l[41..].to_string(), l[..40].to_string())).collect();
+        let got: BTreeSet<(String, String)> = h.notes.values().map(|n| (n.object.clone(), n.blob.clone())).collect();
+        assert_eq!((got.len(), got), (300, listed));
+        assert!(h.notes.values().all(|n| n.text.as_deref().is_some_and(|t| t.starts_with("note "))));
+    }
+
+    #[test]
+    fn a_partial_clone_reads_the_notes_it_holds_and_fetches_nothing() {
+        let (src, main, _) = refs_fixture();
+        for (filter, notes, unread) in [("--filter=blob:none", 1, 0), ("--filter=tree:0", 0, 1)] {
+            let c = clone_of(&src, &[filter, "--no-checkout"]);
+            git_in(&c, &["fetch", "-q", "origin", "refs/notes/commits:refs/notes/commits"]);
+            let before = out_of(&c, &["count-objects", "-v"]);
+            let h = read(&c, "");
+            assert_eq!((h.notes.len(), h.notes_unread.len()), (notes, unread), "{filter}");
+            if let Some(n) = h.notes.values().next() {
+                assert_eq!((n.object.as_str(), n.text.as_ref()), (main[0].as_str(), None), "a note whose blob the clone lacks has no text");
+            }
+            assert_eq!(out_of(&c, &["count-objects", "-v"]), before, "{filter}: nothing fetched");
+        }
     }
 
     #[test]

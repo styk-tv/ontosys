@@ -73,6 +73,12 @@ pub struct Meta {
     pub lossy_messages: usize,
     /// The merge requests written, after their checks.
     pub merge_requests: usize,
+    /// The tag objects git's tag refs name, and the tags written.
+    pub tags_found: usize,
+    pub tags_kept: usize,
+    /// The notes git lists for the notes refs read, and the notes written.
+    pub notes_found: usize,
+    pub notes_kept: usize,
     pub islands: usize,
     /// The first failures, at most [`FIRST_FAILURES`].
     pub first_failures: Vec<String>,
@@ -90,7 +96,7 @@ pub struct Output {
 
 /// The methods whose failures are links (or reasons, or history's facts)
 /// not written.
-const LINK_METHODS: [&str; 17] = [
+const LINK_METHODS: [&str; 21] = [
     "documents",
     "precedes",
     "commentsInside",
@@ -108,6 +114,10 @@ const LINK_METHODS: [&str; 17] = [
     "title",
     "includesCommit",
     "trailers",
+    "tagObject",
+    "tags",
+    "taggedBy",
+    "annotates",
 ];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
@@ -122,6 +132,10 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
         persons.extend(c.persons.iter().chain(&c.author).chain(&c.committer).cloned());
         persons.extend(c.trailer_links.iter().map(|(_, id)| id).chain(c.other_trailers.iter().flat_map(|t| &t.persons)).cloned());
     }
+    for t in history.tags.values() {
+        persons.extend(t.persons.iter().chain(&t.tagger).cloned());
+    }
+    persons.extend(history.notes.values().flat_map(|n| n.persons.iter().cloned()));
     let failed_links: usize = LINK_METHODS.iter().filter_map(|m| meta.failed.get(*m)).sum();
     let totals = |meta: &Meta| {
         vec![
@@ -137,6 +151,10 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
             ("commitsKept", meta.commits_kept),
             ("lossyMessages", meta.lossy_messages),
             ("mergeRequests", meta.merge_requests),
+            ("tagsFound", meta.tags_found),
+            ("tagsKept", meta.tags_kept),
+            ("notesFound", meta.notes_found),
+            ("notesKept", meta.notes_kept),
         ]
     };
     let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
@@ -237,6 +255,10 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let mut history = history::read_history(&git, &head, &salt, &mailmap, &facts.decorators)?;
     let tally = history_check::check_history(&git, &mut history, &salt, &mailmap, &facts.decorators)?;
     (meta.commits_found, meta.commits_kept, meta.lossy_messages, meta.merge_requests) = (tally.found, tally.kept, tally.lossy, history.mrs.len());
+    (meta.tags_found, meta.tags_kept, meta.notes_found, meta.notes_kept) = (tally.tags_found, history.tags.len(), tally.notes_found, history.notes.len());
+    if !history.notes_unread.is_empty() {
+        meta.notes.push(format!("the trees of {} notes refs are not in the local repository; their notes were not read", history.notes_unread.len()));
+    }
     meta.texts_checked += tally.texts_checked;
     meta.texts_differing += tally.texts_differing;
     for (into, from) in [(&mut meta.verified, tally.verified), (&mut meta.failed, tally.failed)] {
@@ -343,7 +365,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"]}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"],"tagObject":"https://ontosys.io/id/p/tag/v1","tags":"https://ontosys.io/id/p/commit/6","taggedBy":"https://ontosys.io/id/p/person/tagger","annotates":"https://ontosys.io/id/p/commit/7","inNotesRef":"https://ontosys.io/id/p/ref/refs/notes/commits"}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -394,6 +416,11 @@ mod tests {
             format!("{s} <{c}cc> <{i}person/cc> ."),
             format!("{s} <{c}trailerPerson> <{i}commit/5/trailer/1> ."),
             format!("{s} <{c}person> <{i}person/t> ."),
+            format!("{s} <{c}tagObject> <{i}tag/v1> ."),
+            format!("{s} <{c}tags> <{i}commit/6> ."),
+            format!("{s} <{c}taggedBy> <{i}person/tagger> ."),
+            format!("{s} <{c}annotates> <{i}commit/7> ."),
+            format!("{s} <{c}inNotesRef> <{i}ref/refs/notes/commits> ."),
         ]
         .into_iter()
         .collect();
@@ -451,6 +478,8 @@ mod tests {
         repo(dir.path(), "/// A.\nfn f() {}\n", 2);
         git_in(dir.path(), &["tag", "v1", "HEAD~1"]);
         git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "--allow-empty", "-m", "Add b (#3)\n\nCo-authored-by: Bo\n  Example <bo@example.org>"]);
+        git_in(dir.path(), &["-c", "user.name=Cy Example", "-c", "user.email=cy@example.org", "tag", "-a", "v2", "-m", "By Dee Example <dee@example.org>."]);
+        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "notes", "add", "-m", "Seen by Eve Example <eve@example.org>.", "HEAD"]);
         let graph = graph_of("A.");
         let build = "<https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
         let input = Input { build_iri: "https://ontosys.io/id/p/build/7", build_nt: build, ..input(dir.path(), &graph) };
@@ -458,16 +487,20 @@ mod tests {
         let types: Vec<String> = out.jsonl.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
         assert_eq!(types.iter().filter(|t| *t == "Commit").count(), 3);
         assert_eq!(types.iter().filter(|t| *t == "MergeRequest").count(), 1);
-        assert_eq!(types.iter().filter(|t| *t == "Ref").count(), 3, "HEAD, main and v1");
+        assert_eq!(types.iter().filter(|t| *t == "Ref").count(), 5, "HEAD, main, the notes, v1 and v2");
+        assert_eq!((types.iter().filter(|t| *t == "Tag").count(), types.iter().filter(|t| *t == "Note").count()), (1, 1));
         let m = &out.meta;
         assert_eq!((m.commits_found, m.commits_kept, m.islands, m.failed.values().sum::<usize>()), (3, 3, 0, 0), "{:?}", m.first_failures);
-        assert!(m.verified.get("parent") == Some(&3) && m.verified.get("tip") == Some(&2) && m.verified.get("mergedAs") == Some(&1), "{:?}", m.verified);
+        assert!(m.verified.get("parent") == Some(&3) && m.verified.get("tip") == Some(&3) && m.verified.get("mergedAs") == Some(&1), "{:?}", m.verified);
+        assert!(m.verified.get("taggedBy") == Some(&1) && m.verified.get("annotates") == Some(&1), "{:?}", m.verified);
         assert!(m.timings_ms.contains_key("history"));
         let read_node = out.jsonl.lines().last().unwrap();
-        for total in ["\"commitsFound\":3", "\"commitsKept\":3", "\"lossyMessages\":0", "\"mergeRequests\":1", "\"linksFailed\":0"] {
+        for total in ["\"commitsFound\":3", "\"commitsKept\":3", "\"lossyMessages\":0", "\"mergeRequests\":1", "\"tagsFound\":1", "\"tagsKept\":1", "\"notesFound\":1", "\"notesKept\":1", "\"linksFailed\":0"] {
             assert!(read_node.contains(total), "{total}: {read_node}");
         }
-        assert!(!out.jsonl.contains("ann@example.org") && !out.jsonl.contains("Ann Example"), "no person is written as text");
+        for who in ["ann@example.org", "Ann Example", "Cy Example", "dee@example.org", "eve@example.org"] {
+            assert!(!out.jsonl.contains(who), "no person is written as text: {who}");
+        }
         let typed: BTreeSet<&str> = out.jsonl.lines().filter(|l| l.contains("\"type\":\"Person\"")).filter_map(|l| l.split("\"id\":\"").nth(1)?.split('"').next()).collect();
         let linked: BTreeSet<&str> = out.jsonl.match_indices("https://ontosys.io/id/p/person/").map(|(i, _)| &out.jsonl[i..i + out.jsonl[i..].find('"').unwrap()]).collect();
         assert_eq!(linked, typed, "every person a line names is a Person node, a folded trailer's too");
@@ -484,6 +517,9 @@ mod tests {
         let url = format!("file://{}", src.display());
         git_in(&base, &["clone", "-q", "--depth", "1", &url, "shallow"]);
         git_in(&base, &["clone", "-q", "--filter=blob:none", "--no-checkout", &url, "partial"]);
+        git_in(&src, &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "notes", "add", "-m", "A note.", "HEAD"]);
+        git_in(&base, &["clone", "-q", "--filter=tree:0", "--no-checkout", &url, "treeless"]);
+        git_in(&base.join("treeless"), &["fetch", "-q", "origin", "refs/notes/commits:refs/notes/commits"]);
         let (p, int) = ("http://example.org/data/project/p", "^^<http://www.w3.org/2001/XMLSchema#integer>");
         let f = format!("{p}/file/a.rs");
         let graph = format!(
@@ -494,12 +530,15 @@ mod tests {
         let shallow = read(&input(&base.join("shallow"), &graph)).unwrap().unwrap().meta;
         let summary = narratives_summary(&base.join("shallow"), &graph).unwrap();
         let partial = read(&input(&base.join("partial"), &graph)).unwrap().unwrap().meta;
+        let treeless = read(&input(&base.join("treeless"), &graph)).unwrap().unwrap().meta;
         std::fs::remove_dir_all(&base).unwrap();
         assert!(shallow.shallow && shallow.notes[0].contains("shallow"), "{:?}", shallow.notes);
         assert_eq!(shallow.failed.get("documents"), Some(&1), "the graph's doc says B., the comment A.: {:?}", shallow.first_failures);
         assert!(summary.contains("\nFAILED documents a.rs:1 "), "{summary}");
         assert_eq!((partial.files, partial.blobs_missing), (0, 1), "a blob the clone does not hold is counted, never fetched");
         assert!(partial.notes.iter().any(|n| n == "1 blobs are not in the local repository; they were not read"), "{:?}", partial.notes);
+        assert!(treeless.notes.iter().any(|n| n == "the trees of 1 notes refs are not in the local repository; their notes were not read"), "{:?}", treeless.notes);
+        assert_eq!(treeless.failed.get("annotates"), None, "git cannot list them either");
     }
 }
 

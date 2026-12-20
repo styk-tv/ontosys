@@ -39,6 +39,11 @@
     "helpedBy": { "@type": "@id", "@container": "@set" },
     "cc": { "@type": "@id", "@container": "@set" },
     "trailerPerson": { "@type": "@id", "@container": "@set" },
-    "person": { "@type": "@id", "@container": "@set" }
+    "person": { "@type": "@id", "@container": "@set" },
+    "tagObject": { "@type": "@id" },
+    "tags": { "@type": "@id" },
+    "taggedBy": { "@type": "@id" },
+    "annotates": { "@type": "@id" },
+    "inNotesRef": { "@type": "@id" }
   }
 }

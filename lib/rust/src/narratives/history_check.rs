@@ -1,11 +1,12 @@
 //! The checker of history narratives: each fact the extractor read from raw
 //! objects, asked again of git's own commands (`rev-list --count`, `log`,
-//! `for-each-ref`, `rev-list` of a merge's range). A fact the two disagree
-//! on is removed before anything is written, and counted. Merge requests
-//! are read again from git's messages by a scan of their own.
+//! `for-each-ref`, `rev-list` of a merge's range, `notes list`, and
+//! `cat-file` for the blobs `notes list` names). A fact the two disagree on
+//! is removed before anything is written, and counted. Merge requests are
+//! read again from git's messages by a scan of their own.
 
 
-use super::git::Git;
+use super::git::{Git, TagRef};
 use super::history::{decode, ident, trailer_people, History, MrForm};
 use super::people::{person_id, tokenize, Mailmap, Salt};
 use anyhow::ensure;
@@ -22,6 +23,10 @@ pub(crate) struct HistoryTally {
     pub lossy: usize,
     pub texts_checked: usize,
     pub texts_differing: usize,
+    /// The tag objects git's tag refs name.
+    pub tags_found: usize,
+    /// The notes git lists for the notes refs read.
+    pub notes_found: usize,
     pub verified: BTreeMap<&'static str, usize>,
     pub failed: BTreeMap<&'static str, usize>,
     /// What failed, for `build-meta.json`.
@@ -90,9 +95,9 @@ pub(crate) fn parse_log(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Logged>
         .collect())
 }
 
-/// Checks every commit and ref against git (V1–V3) and removes what does
-/// not agree: a commit git does not list, and any fact of a commit or a
-/// ref's tip that git states otherwise.
+/// Checks every commit, ref, tag and note against git (V1–V3) and removes
+/// what does not agree: a commit git does not list, and any fact of a
+/// commit, a ref's tip, a tag or a note that git states otherwise.
 pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> anyhow::Result<HistoryTally> {
     let mut t = HistoryTally::default();
     let tips: Vec<String> = h.refs.iter().filter_map(|r| r.tip.clone()).collect::<BTreeSet<_>>().into_iter().collect();
@@ -155,13 +160,80 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
     check_requests(git, h, &logged, requests, &mut t)?;
     t.judge("builtAs", h.commits.contains_key(&h.head), || format!("{} is not among the commits kept", h.head));
     let peeled = git.peeled_refs()?;
-    for r in h.refs.iter_mut().filter(|r| r.name != "HEAD") {
+    for r in h.refs.iter_mut().filter(|r| r.name != "HEAD" && !r.name.starts_with("refs/notes/")) {
         let git_tip = peeled.get(&r.name).cloned().flatten();
         if !t.judge("tip", r.tip == git_tip, || format!("{}: read {:?}, git {:?}", r.name, r.tip, git_tip)) {
             r.tip = None;
         }
     }
+    let text_of = |bytes: &[u8]| tokenize(&String::from_utf8_lossy(bytes), salt, mailmap, decorators).0;
+    check_tags(git, h, &peeled, &id_of, &text_of, &mut t)?;
+    check_notes(git, h, &text_of, &mut t)?;
     Ok(t)
+}
+
+/// Checks every annotated tag against `for-each-ref`: that its ref names a
+/// tag object (and that every tag object's ref was read), the commit it
+/// tags by git's peeling, its tagger and its message.
+fn check_tags(git: &Git, h: &mut History, peeled: &BTreeMap<String, Option<String>>, id_of: &dyn Fn(&(String, String)) -> String, text_of: &dyn Fn(&[u8]) -> String, t: &mut HistoryTally) -> anyhow::Result<()> {
+    let refs = git.tag_refs()?;
+    let objects: BTreeMap<&str, &TagRef> = refs.iter().filter(|r| r.kind == "tag").map(|r| (r.name.as_str(), r)).collect();
+    t.tags_found = objects.len();
+    for name in objects.keys().filter(|n| !h.tags.contains_key(**n)) {
+        t.judge("tagObject", false, || format!("{name}: a tag object, not read"));
+    }
+    h.tags.retain(|name, _| t.judge("tagObject", objects.contains_key(name.as_str()), || format!("{name}: names no tag object in git")));
+    for (name, tag) in h.tags.iter_mut() {
+        let g = objects[name.as_str()];
+        let target = peeled.get(name).cloned().flatten();
+        if !t.judge("tags", tag.target == target, || format!("{name}: read {:?}, git {target:?}", tag.target)) {
+            tag.target = None;
+        }
+        let tagger = (!g.tagger.0.is_empty() || !g.tagger.1.is_empty()).then(|| id_of(&g.tagger));
+        if (tag.tagger.is_some() || tagger.is_some()) && !t.judge("taggedBy", tag.tagger == tagger, || name.clone()) {
+            tag.tagger = None;
+        }
+        t.texts_checked += 1;
+        if tag.text.as_deref() != Some(text_of(&g.contents).as_str()) {
+            t.texts_differing += 1;
+            t.failures.push(format!("text {name}"));
+            (tag.text, tag.persons) = (None, BTreeSet::new());
+        }
+    }
+    Ok(())
+}
+
+/// Checks every note against `notes list` of its ref: the object it
+/// annotates and its blob (and that every note git lists was read), and its
+/// text against the bytes git gives for that blob. A notes ref read as
+/// unread is one git cannot list either.
+fn check_notes(git: &Git, h: &mut History, text_of: &dyn Fn(&[u8]) -> String, t: &mut HistoryTally) -> anyhow::Result<()> {
+    let mut said: BTreeMap<(String, String), String> = BTreeMap::new();
+    for r in h.refs.iter().filter(|r| r.name.starts_with("refs/notes/")) {
+        if h.notes_unread.contains(&r.name) {
+            t.judge("annotates", git.notes(&r.name).is_err(), || format!("{}: read as unread, git lists its notes", r.name));
+            continue;
+        }
+        said.extend(git.notes(&r.name)?.into_iter().map(|(blob, object)| ((r.name.clone(), object), blob)));
+    }
+    t.notes_found = said.len();
+    for ((notes_ref, object), blob) in said.iter().filter(|(key, _)| !h.notes.contains_key(*key)) {
+        t.judge("annotates", false, || format!("{notes_ref} {object}: git lists blob {blob}, not read"));
+    }
+    h.notes.retain(|(notes_ref, object), n| t.judge("annotates", said.get(&(notes_ref.clone(), object.clone())) == Some(&n.blob), || format!("{notes_ref} {object}: blob {}", n.blob)));
+    let blobs: Vec<String> = h.notes.values().map(|n| n.blob.clone()).collect();
+    for (n, bytes) in h.notes.values_mut().zip(git.blobs(&blobs)?) {
+        let text = bytes.map(|b| text_of(&b));
+        if n.text.is_some() || text.is_some() {
+            t.texts_checked += 1;
+            if n.text != text {
+                t.texts_differing += 1;
+                t.failures.push(format!("text {} {}", n.notes_ref, n.object));
+                (n.text, n.persons) = (None, BTreeSet::new());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What git's messages say of one merge request.
@@ -256,7 +328,7 @@ fn scan_request(text: &[u8]) -> Option<(u64, MrForm, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::history::{mr_of, read_history, History, MergeRequest, MrForm};
+    use super::super::history::{mr_of, read_history, History, MergeRequest, MrForm, Note, Tag};
     use super::super::people::{salt, Mailmap, Salt};
     use super::super::git::Git;
     use super::super::testrepo::*;
@@ -304,7 +376,7 @@ mod tests {
         let before = h.commits.clone();
         let t = check(&g, &mut h);
         assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
-        assert_eq!((t.found, t.kept, t.texts_checked, t.texts_differing, t.lossy), (9, 9, 9, 0, 1));
+        assert_eq!((t.found, t.kept, t.texts_checked, t.texts_differing, t.lossy), (9, 9, 10, 0, 1), "nine commits' texts and tag v1's");
         assert_eq!(h.commits, before, "nothing removed");
         for method in ["commits", "parent", "authoredBy", "committedBy", "committedAt", "tip", "builtAs"] {
             assert!(t.verified.get(method).is_some_and(|&n| n > 0), "{method}: {:?}", t.verified);
@@ -480,5 +552,78 @@ mod tests {
         assert_eq!(t.failed.get("trailers"), Some(&1), "{:?}", t.failures);
         let c = &h.commits[&head];
         assert!(c.trailer_links.is_empty() && c.other_trailers.is_empty(), "the commit's trailer links are dropped");
+    }
+
+    /// rich(), with a tag naming someone, a tag of a tree, and notes in two refs.
+    fn tagged() -> (Repo, [String; 5]) {
+        let (r, ids, _) = rich();
+        git_in(&r, &["-c", "user.name=Bo Example", "-c", "user.email=bo@example.org", "tag", "-a", "v2", "-m", "Two by Ann Example <ann@example.org>.", &ids[4]]);
+        let tree = out_of(&r, &["rev-parse", "HEAD^{tree}"]);
+        git_in(&r, &["tag", "-a", "of-tree", "-m", "A tree.", &tree]);
+        git_in(&r, &["notes", "add", "-m", "A note.", &ids[0]]);
+        git_in(&r, &["notes", "--ref=review", "add", "-m", "Reviewed.", &ids[4]]);
+        (r, ids)
+    }
+
+    #[test]
+    fn the_checker_agrees_with_git_on_tags_and_notes() {
+        let (r, _) = tagged();
+        let (g, mut h) = read(&r);
+        let (tags, notes) = (h.tags.clone(), h.notes.clone());
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!((h.tags.clone(), h.notes.clone()), (tags, notes), "nothing removed");
+        assert_eq!((t.tags_found, t.notes_found, t.texts_checked), (3, 2, 9 + 3 + 2));
+        for (method, n) in [("tagObject", 3), ("tags", 3), ("taggedBy", 3), ("annotates", 2)] {
+            assert_eq!(t.verified.get(method), Some(&n), "{method}: {:?}", t.verified);
+        }
+        let tips = h.refs.iter().filter(|r| r.name != "HEAD" && !r.name.starts_with("refs/notes/")).count();
+        assert_eq!(t.verified.get("tip"), Some(&tips), "a notes ref has no tip to check");
+    }
+
+    #[test]
+    fn a_tampered_tag_or_note_is_removed_and_counted() {
+        let (r, ids) = tagged();
+        let (g, mut h) = read(&r);
+        let v1 = h.tags.get_mut("refs/tags/v1").unwrap();
+        (v1.target, v1.tagger, v1.text) = (Some(ids[0].clone()), Some("0".repeat(16)), Some("changed".into()));
+        let light = Tag { name: "refs/tags/light".into(), text: None, tagger: None, target: None, persons: BTreeSet::new() };
+        h.tags.insert(light.name.clone(), light);
+        h.tags.remove("refs/tags/v2");
+        let first = ("refs/notes/commits".to_string(), ids[0].clone());
+        h.notes.get_mut(&first).unwrap().text = Some("changed".into());
+        h.notes.get_mut(&("refs/notes/review".to_string(), ids[4].clone())).unwrap().blob = "0".repeat(40);
+        let fake = Note { notes_ref: first.0.clone(), object: ids[1].clone(), blob: "1".repeat(40), text: None, persons: BTreeSet::new() };
+        h.notes.insert((fake.notes_ref.clone(), fake.object.clone()), fake);
+        let t = check(&g, &mut h);
+        let failed: Vec<(&str, usize)> = t.failed.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(failed, [("annotates", 2), ("tagObject", 2), ("taggedBy", 1), ("tags", 1)], "{:?}", t.failures);
+        assert_eq!(t.texts_differing, 2);
+        let v1 = &h.tags["refs/tags/v1"];
+        assert_eq!((v1.target.as_ref(), v1.tagger.as_ref(), v1.text.as_ref(), v1.persons.len()), (None, None, None, 0));
+        assert_eq!(h.tags.keys().map(String::as_str).collect::<Vec<_>>(), ["refs/tags/of-tree", "refs/tags/v1"]);
+        assert_eq!(h.notes.keys().collect::<Vec<_>>(), [&first]);
+        assert_eq!(h.notes[&first].text, None);
+        assert_eq!(t.failures.len(), 8, "{:?}", t.failures);
+    }
+
+    #[test]
+    fn notes_a_partial_clone_lacks_are_what_git_cannot_list() {
+        let (src, _, _) = refs_fixture();
+        for filter in ["--filter=blob:none", "--filter=tree:0"] {
+            let c = clone_of(&src, &[filter, "--no-checkout"]);
+            git_in(&c, &["fetch", "-q", "origin", "refs/notes/commits:refs/notes/commits"]);
+            let (g, mut h) = read(&c);
+            let t = check(&g, &mut h);
+            assert_eq!(t.failed, BTreeMap::new(), "{filter}: {:?}", t.failures);
+            assert_eq!(t.verified.get("annotates"), Some(&1), "{filter}: the note read, or git unable to list it too");
+        }
+        let (g, mut h) = read(&src);
+        h.notes.clear();
+        let t = check(&g, &mut h);
+        assert_eq!((t.failed.get("annotates"), t.notes_found), (Some(&1), 1), "a note git lists, not read: {:?}", t.failures);
+        h.notes_unread.insert("refs/notes/commits".into());
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed.get("annotates"), Some(&1), "said unread, while git lists its notes: {:?}", t.failures);
     }
 }

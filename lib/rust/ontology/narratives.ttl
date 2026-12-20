@@ -88,6 +88,9 @@ code:FileChangedSinceCommit a owl:NamedIndividual, code:UnlinkedReason ;
 code:NotInGraph a owl:NamedIndividual, code:UnlinkedReason ;
     rdfs:label "not in graph" ;
     rdfs:comment "The file, or the declaration the rule points at, is not one the code graph holds; for example a doc comment on a local variable." .
+code:NotInHistory a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "not in history" ;
+    rdfs:comment "A note on an object that is not among the commits read: a commit past a shallow boundary or on a ref not read, or an object that is not a commit." .
 
 # ---- Links ------------------------------------------------------------------
 
@@ -215,7 +218,7 @@ code:Commit a owl:Class ;
 
 code:Ref a owl:Class ;
     rdfs:label "ref" ;
-    rdfs:comment "HEAD, a local or remote branch or a tag: its name and the commit it names after tags are peeled. Its IRI is ref/<name>. Symbolic refs, backups, stashes, replacements, prefetches and bisection refs are not read." .
+    rdfs:comment "HEAD, a local or remote branch, a tag or a notes ref: its name and the commit it names after tags are peeled. Its IRI is ref/<name>. A notes ref names no tip: its own commits are not walked. Symbolic refs, backups, stashes, replacements, prefetches and bisection refs are not read." .
 
 code:parent a owl:ObjectProperty ;
     rdfs:label "parent" ;
@@ -393,3 +396,56 @@ code:cc a owl:ObjectProperty ;
     rdfs:label "cc" ;
     rdfs:comment "From a commit to a person a Cc trailer names (the key in any case), hashed as the text's token is." ;
     rdfs:range code:Person .
+
+code:Tag a owl:Class ;
+    rdfs:label "tag" ;
+    rdfs:comment "An annotated tag: the tag object a tag ref names, its whole message (a signature included, people replaced by their tokens) and its tagger. A tag of a tag is its outer object. Its IRI is tag/<name>; a lightweight tag is a ref alone." .
+
+code:tagObject a owl:ObjectProperty ;
+    rdfs:label "tag object" ;
+    rdfs:comment "From a tag ref to the annotated tag it names." ;
+    rdfs:range code:Tag .
+
+code:tags a owl:ObjectProperty ;
+    rdfs:label "tags" ;
+    rdfs:comment "From an annotated tag to the commit it tags, through any tags; absent for a tag of a tree or a blob." ;
+    rdfs:range code:Commit .
+
+code:taggedBy a owl:ObjectProperty ;
+    rdfs:label "tagged by" ;
+    rdfs:comment "From an annotated tag to its tagger, after the mailmap; absent when the tag names no tagger." ;
+    rdfs:range code:Person .
+
+code:Note a owl:Class ;
+    rdfs:label "note" ;
+    rdfs:comment "A note a notes ref holds about one object (git notes): its text, people replaced by their tokens; no text when the clone lacks its blob. Its IRI is note/<notes ref>/<object id>." .
+
+code:annotates a owl:ObjectProperty ;
+    rdfs:label "annotates" ;
+    rdfs:comment "From a note to the commit it is about, when that commit is among those read; otherwise the note states code:unlinkedBecause code:NotInHistory." ;
+    rdfs:range code:Commit .
+
+code:inNotesRef a owl:ObjectProperty ;
+    rdfs:label "in notes ref" ;
+    rdfs:comment "From a note to the notes ref that holds it." ;
+    rdfs:range code:Ref .
+
+code:tagsFound a owl:DatatypeProperty ;
+    rdfs:label "tags found" ;
+    rdfs:comment "Tag objects git's tag refs name (for-each-ref)." ;
+    rdfs:range xsd:integer .
+
+code:tagsKept a owl:DatatypeProperty ;
+    rdfs:label "tags kept" ;
+    rdfs:comment "Tag nodes written: those whose ref names a tag object in git." ;
+    rdfs:range xsd:integer .
+
+code:notesFound a owl:DatatypeProperty ;
+    rdfs:label "notes found" ;
+    rdfs:comment "Notes git lists (notes list) for the notes refs read; none for a notes ref whose trees a partial clone lacks." ;
+    rdfs:range xsd:integer .
+
+code:notesKept a owl:DatatypeProperty ;
+    rdfs:label "notes kept" ;
+    rdfs:comment "Note nodes written: those git lists with the same blob." ;
+    rdfs:range xsd:integer .

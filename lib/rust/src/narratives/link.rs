@@ -24,6 +24,8 @@ pub(crate) enum Reason {
     InSyntaxError,
     FileChangedSinceCommit,
     NotInGraph,
+    /// A note on an object that is not among the commits read.
+    NotInHistory,
 }
 
 impl Reason {
@@ -33,6 +35,7 @@ impl Reason {
             Reason::InSyntaxError => "InSyntaxError",
             Reason::FileChangedSinceCommit => "FileChangedSinceCommit",
             Reason::NotInGraph => "NotInGraph",
+            Reason::NotInHistory => "NotInHistory",
         }
     }
 }

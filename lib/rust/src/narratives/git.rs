@@ -1,10 +1,10 @@
 //! The only place narratives runs git: a reader of the committed state.
 //!
 //! Reading must never change the repository it reads: people may have
-//! uncommitted, staged or untracked work there. So only six read-only
+//! uncommitted, staged or untracked work there. So only seven read-only
 //! commands run ([`Sub`]: `rev-parse`, `rev-list`, `cat-file --batch`, in a
 //! partial clone `cat-file --batch-check --batch-all-objects`,
-//! `for-each-ref` and `log`), each with `--no-optional-locks`,
+//! `for-each-ref`, `log` and `notes list`), each with `--no-optional-locks`,
 //! no fsmonitor and no transport, without fetching, without prompting, and
 //! with no inherited `GIT_*` variable able to point git elsewhere. Trailers
 //! are read with git's default comment character and separator, whatever
@@ -44,11 +44,13 @@ pub(crate) enum Sub {
     ForEachRef,
     /// Commits' messages, identities, dates, trailers and changed paths.
     Log,
+    /// The notes a notes ref holds (`notes --ref=<ref> list`).
+    NotesList,
 }
 
 impl Sub {
     #[cfg(test)]
-    pub(crate) const ALL: [Sub; 6] = [Sub::RevParse, Sub::RevList, Sub::CatFile, Sub::HeldObjects, Sub::ForEachRef, Sub::Log];
+    pub(crate) const ALL: [Sub; 7] = [Sub::RevParse, Sub::RevList, Sub::CatFile, Sub::HeldObjects, Sub::ForEachRef, Sub::Log, Sub::NotesList];
 
     /// The subcommand and its fixed options.
     pub(crate) fn args(self) -> &'static [&'static str] {
@@ -59,6 +61,7 @@ impl Sub {
             Sub::HeldObjects => &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects", "--unordered"],
             Sub::ForEachRef => &["for-each-ref"],
             Sub::Log => &["log"],
+            Sub::NotesList => &["notes"],
         }
     }
 }
@@ -77,6 +80,17 @@ pub(crate) struct TreeEntry {
 
 /// An object's kind (`blob`, `tree`, `commit`, `tag`) and bytes.
 pub(crate) type Object = (String, Vec<u8>);
+
+/// A tag ref as `for-each-ref` reads it: the kind of object it names and,
+/// for a tag object, its tagger's name and address and its whole message
+/// (`%(contents)`, a signature included).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TagRef {
+    pub name: String,
+    pub kind: String,
+    pub tagger: (String, String),
+    pub contents: Vec<u8>,
+}
 
 /// One ref narratives read: its name, the object it names and that object's
 /// kind (`commit`, `tag`, `tree` or `blob`).
@@ -396,6 +410,19 @@ impl Git {
         Ok(self.run_stdin(Sub::Log, &args, id_lines(ids)?)?.stdout)
     }
 
+    /// Each tag ref, by name, as `for-each-ref` reads it.
+    pub fn tag_refs(&self) -> anyhow::Result<Vec<TagRef>> {
+        let format = "--format=%(refname)%00%(objecttype)%00%(taggername)%00%(taggeremail)%00%(contents)%00";
+        parse_tag_refs(&self.run(Sub::ForEachRef, &[format, "refs/tags"])?.stdout)
+    }
+
+    /// The notes of a notes ref: (the note's blob, the object it annotates).
+    pub fn notes(&self, notes_ref: &str) -> anyhow::Result<Vec<(String, String)>> {
+        ensure!(notes_ref.starts_with("refs/notes/") && !notes_ref.chars().any(|c| c.is_whitespace() || c.is_control()), "not a notes ref: {notes_ref:?}");
+        let out = self.run(Sub::NotesList, &[&format!("--ref={notes_ref}"), "list"])?;
+        String::from_utf8(out.stdout)?.lines().map(note_line).collect()
+    }
+
     /// Each branch's, remote branch's and tag's name, and the commit it
     /// names by git's own peeling of tags (`%(*objectname)`); None for a
     /// tree or a blob.
@@ -457,6 +484,28 @@ fn parse_refs(text: &str) -> anyhow::Result<Vec<RefEntry>> {
     Ok(refs)
 }
 
+/// `for-each-ref`'s `<name> NUL <kind> NUL <tagger name> NUL <<address>>
+/// NUL <contents> NUL LF` records.
+fn parse_tag_refs(mut rest: &[u8]) -> anyhow::Result<Vec<TagRef>> {
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let [name, kind, tagger, address, contents, tail] = rest.splitn(6, |&b| b == 0).collect::<Vec<_>>()[..] else { bail!("git for-each-ref's tags end early") };
+        let address = address.strip_prefix(b"<").and_then(|a| a.strip_suffix(b">")).unwrap_or(address);
+        out.push(TagRef { name: text(name), kind: text(kind), tagger: (text(tagger), text(address)), contents: contents.to_vec() });
+        rest = tail.strip_prefix(b"\n").context("git for-each-ref's tags end early")?;
+    }
+    Ok(out)
+}
+
+/// A `notes list` line, `<note blob> <annotated object>`.
+fn note_line(line: &str) -> anyhow::Result<(String, String)> {
+    match line.split(' ').collect::<Vec<_>>()[..] {
+        [blob, object] => Ok((object_id(blob)?.to_string(), object_id(object)?.to_string())),
+        _ => bail!("git notes list printed {line:?}"),
+    }
+}
+
 /// A `for-each-ref` line `<name> <kind> <id> <peeled kind> <peeled id>`:
 /// the name and the commit it names, if any.
 fn peeled_line(line: &str) -> anyhow::Result<(String, Option<String>)> {
@@ -496,7 +545,7 @@ fn commit_tree(bytes: &[u8]) -> anyhow::Result<String> {
 /// A tree object's entries, `<mode> SP <name> NUL <id>` each, the id
 /// `width` raw bytes: (the mode as `ls-tree` writes it, six digits; the
 /// name; the id in hex).
-fn parse_tree(bytes: &[u8], width: usize) -> anyhow::Result<Vec<(String, Vec<u8>, String)>> {
+pub(crate) fn parse_tree(bytes: &[u8], width: usize) -> anyhow::Result<Vec<(String, Vec<u8>, String)>> {
     let mut entries = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -657,18 +706,19 @@ mod tests {
         assert!(c.get_envs().any(|(k, v)| k == "ONTOSYS_KEPT" && v == Some(std::ffi::OsStr::new("1"))), "other variables are kept");
     }
 
-    /// The reader runs six git commands and no other, each named by its
+    /// The reader runs seven git commands and no other, each named by its
     /// own variant, never by a free string, and none of them writes.
     #[test]
-    fn the_closed_set_is_six_read_only_commands() {
+    fn the_closed_set_is_seven_read_only_commands() {
         let table: Vec<(Sub, &[&str])> = Sub::ALL.iter().map(|s| (*s, s.args())).collect();
-        let want: [(Sub, &[&str]); 6] = [
+        let want: [(Sub, &[&str]); 7] = [
             (Sub::RevParse, &["rev-parse"]),
             (Sub::RevList, &["rev-list"]),
             (Sub::CatFile, &["cat-file", "--batch"]),
             (Sub::HeldObjects, &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects", "--unordered"]),
             (Sub::ForEachRef, &["for-each-ref"]),
             (Sub::Log, &["log"]),
+            (Sub::NotesList, &["notes"]),
         ];
         assert_eq!(table, want);
         for s in Sub::ALL {
@@ -768,6 +818,33 @@ mod tests {
         want.sort();
         assert_eq!(got, want);
         assert!(Git::open(&r).range("HEAD", &c).is_err());
+    }
+
+    #[test]
+    fn notes_list_pairs_blob_and_object() {
+        let (r, main, _) = refs_fixture();
+        let g = Git::open(&r);
+        let blob = out_of(&r, &["rev-parse", &format!("refs/notes/commits:{}", main[0])]);
+        assert_eq!(g.notes("refs/notes/commits").unwrap(), [(blob, main[0].clone())]);
+        assert_eq!(g.notes("refs/notes/none").unwrap(), []);
+        for bad in ["refs/heads/main", "refs/notes/a b", "--ref=x", "refs/notes/a\n"] {
+            assert!(g.notes(bad).is_err(), "{bad:?}");
+        }
+        assert!(note_line("a b").is_err() && note_line(&"a".repeat(40)).is_err());
+    }
+
+    #[test]
+    fn tag_refs_carry_kind_tagger_and_whole_message() {
+        let (r, _, _) = refs_fixture();
+        let got = Git::open(&r).tag_refs().unwrap();
+        let kinds: Vec<(&str, &str)> = got.iter().map(|t| (t.name.as_str(), t.kind.as_str())).collect();
+        assert_eq!(kinds, [("refs/tags/a", "tag"), ("refs/tags/l", "commit")]);
+        assert_eq!(got[0].tagger, ("t".to_string(), "t@localhost".to_string()));
+        assert_eq!(got[0].contents, b"Release a.\n");
+        assert_eq!(got[1].tagger, (String::new(), String::new()), "a lightweight tag has no tagger");
+        assert_eq!(parse_tag_refs(b"").unwrap(), []);
+        assert!(parse_tag_refs(b"refs/tags/x\0tag\0t\0<t@x>\0text").is_err());
+        assert!(parse_tag_refs(b"refs/tags/x\0tag\0t\0<t@x>\0text\0").is_err());
     }
 
     #[test]
