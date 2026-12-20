@@ -388,9 +388,11 @@ mod tests {
         assert_eq!(got, want);
     }
 
-    /// Runs git in `dir` with no user or system configuration.
+    /// Runs git in `dir` with no user or system configuration, and no
+    /// identity guessed from the machine: a commit names its author, as on
+    /// any CI runner.
     fn git_in(dir: &std::path::Path, args: &[&str]) {
-        let out = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        let out = std::process::Command::new("git").args(["-c", "user.useConfigOnly=true"]).args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -435,7 +437,7 @@ mod tests {
         let dir = tempfile::Builder::new().prefix("ontosys-narratives-history-").tempdir().unwrap();
         repo(dir.path(), "/// A.\nfn f() {}\n", 2);
         git_in(dir.path(), &["tag", "v1", "HEAD~1"]);
-        git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "Add b (#3)"]);
+        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "--allow-empty", "-m", "Add b (#3)"]);
         let graph = graph_of("A.");
         let build = "<https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
         let input = Input { build_iri: "https://ontosys.io/id/p/build/7", build_nt: build, ..input(dir.path(), &graph) };

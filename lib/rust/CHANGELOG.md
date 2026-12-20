@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.20.4 — narratives: merge requests in the forms git holds
+## 0.20.5 — narratives: merge requests in the forms git holds
+
+0.20.4 was not released.
 
 - Narratives also hold the merge requests that commit messages name: a
   subject ending `(#N)`, a merge commit `Merge pull request #N from …`, or
