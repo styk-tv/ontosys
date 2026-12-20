@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.19.23 — a steady git test
+
+- Tests: the git repositories the tests build turn off git's background
+  maintenance. A commit could start it, and its lock file could come and go
+  while a test checked that reading changes nothing in `.git`.
+
 ## 0.19.22 — one node per definition
 
 - **A name defined twice in one scope is two nodes.** Two `impl` blocks of

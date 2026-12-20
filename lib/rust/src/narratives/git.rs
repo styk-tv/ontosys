@@ -249,6 +249,8 @@ mod tests {
     fn init() -> Repo {
         let r = Repo(tempfile::Builder::new().prefix("ontosys-git-").tempdir_in(std::env::temp_dir()).unwrap());
         git_in(&r, &["init", "-q"]);
+        git_in(&r, &["config", "maintenance.auto", "false"]);
+        git_in(&r, &["config", "gc.auto", "0"]);
         r
     }
 
@@ -293,6 +295,21 @@ mod tests {
         let tree = g.tree(&head).unwrap();
         assert_eq!(tree.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["a.rs"]);
         assert_eq!(g.blobs(&[tree[0].oid.clone()]).unwrap()[0].as_deref(), Some(&b"// one\n"[..]));
+    }
+
+    /// A commit can start git's auto-maintenance in the background, which
+    /// takes and drops `objects/maintenance.lock` while a test looks at
+    /// `.git`. A fixture repository turns it off, so only what is read can
+    /// change there.
+    #[test]
+    fn a_fixture_repository_starts_no_background_maintenance() {
+        let r = init();
+        let get = |key: &str| {
+            let out = std::process::Command::new("git").arg("-C").arg(&*r).args(["config", "--get", key]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(get("maintenance.auto"), "false");
+        assert_eq!(get("gc.auto"), "0");
     }
 
     #[test]
