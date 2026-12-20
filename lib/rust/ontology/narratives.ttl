@@ -329,3 +329,67 @@ code:mergeRequests a owl:DatatypeProperty ;
     rdfs:label "merge requests" ;
     rdfs:comment "Merge request nodes written: those whose commits git's messages agree on." ;
     rdfs:range xsd:integer .
+
+code:Trailer a owl:Class ;
+    rdfs:label "trailer" ;
+    rdfs:comment "A commit's trailer whose key ends -by and is none of the keys with their own link (as Assisted-by or Approved-by), when it names someone: its key as written and the people it names. Its IRI is commit/<id>/trailer/<n>, n its place among the commit's trailers from 1." .
+
+code:trailerPerson a owl:ObjectProperty ;
+    rdfs:label "trailer person" ;
+    rdfs:comment "From a commit to a trailer node of its own, for a -by key without its own link." ;
+    rdfs:range code:Trailer .
+
+code:person a owl:ObjectProperty ;
+    rdfs:label "person" ;
+    rdfs:comment "From a trailer node to a person its value names." ;
+    rdfs:range code:Person .
+
+code:trailerKey a owl:DatatypeProperty ;
+    rdfs:label "trailer key" ;
+    rdfs:comment "A trailer's key, as the message writes it (as Assisted-by)." ;
+    rdfs:range xsd:string .
+
+code:signedOffBy a owl:ObjectProperty ;
+    rdfs:label "signed off by" ;
+    rdfs:comment "From a commit to a person a Signed-off-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:coAuthoredBy a owl:ObjectProperty ;
+    rdfs:label "co-authored by" ;
+    rdfs:comment "From a commit to a person a Co-authored-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:reviewedBy a owl:ObjectProperty ;
+    rdfs:label "reviewed by" ;
+    rdfs:comment "From a commit to a person a Reviewed-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:ackedBy a owl:ObjectProperty ;
+    rdfs:label "acked by" ;
+    rdfs:comment "From a commit to a person a Acked-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:testedBy a owl:ObjectProperty ;
+    rdfs:label "tested by" ;
+    rdfs:comment "From a commit to a person a Tested-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:reportedBy a owl:ObjectProperty ;
+    rdfs:label "reported by" ;
+    rdfs:comment "From a commit to a person a Reported-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:suggestedBy a owl:ObjectProperty ;
+    rdfs:label "suggested by" ;
+    rdfs:comment "From a commit to a person a Suggested-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:helpedBy a owl:ObjectProperty ;
+    rdfs:label "helped by" ;
+    rdfs:comment "From a commit to a person a Helped-by trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .
+
+code:cc a owl:ObjectProperty ;
+    rdfs:label "cc" ;
+    rdfs:comment "From a commit to a person a Cc trailer names (the key in any case), hashed as the text's token is." ;
+    rdfs:range code:Person .

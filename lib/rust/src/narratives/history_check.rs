@@ -6,7 +6,7 @@
 
 
 use super::git::Git;
-use super::history::{decode, ident, History, MrForm};
+use super::history::{decode, ident, trailer_people, History, MrForm};
 use super::people::{person_id, tokenize, Mailmap, Salt};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,8 +42,12 @@ impl HistoryTally {
 }
 
 /// What `log` gives each commit: its parents, identities, committer date
-/// (raw), declared encoding and message, in that order, NUL between them.
-const FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%cd%x00%e%x00%B";
+/// (raw), declared encoding, message and trailers (each `Key: value` on its
+/// line, unfolded), in that order, NUL between them.
+const FORMAT: &str = "%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce%x00%cd%x00%e%x00%B%x00%(trailers:only,unfold)";
+
+/// The fields of one commit in [`FORMAT`].
+const FIELDS: usize = 10;
 
 /// One commit as `log` gives it.
 #[derive(Debug)]
@@ -55,15 +59,22 @@ pub(crate) struct Logged {
     date: String,
     encoding: String,
     pub(crate) message: Vec<u8>,
+    /// Each trailer's key and value, as git reads them.
+    pub(crate) trailers: Vec<(String, String)>,
 }
 
 /// `log`'s records in [`FORMAT`], each ended by NUL, by commit id.
 pub(crate) fn parse_log(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Logged>> {
     let fields: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-    ensure!(fields.len() % 9 == 1 && fields.last().is_some_and(|f| f.is_empty()), "git log's records do not parse");
+    ensure!(fields.len() % FIELDS == 1 && fields.last().is_some_and(|f| f.is_empty()), "git log's records do not parse");
     let text = |f: &[u8]| String::from_utf8_lossy(f).into_owned();
+    // git writes each trailer `<key>: <value>`; a key holds no `:`
+    let trailer = |line: &str| {
+        let (key, value) = line.split_once(':').unwrap_or((line, ""));
+        (key.to_string(), value.strip_prefix(' ').unwrap_or(value).to_string())
+    };
     Ok(fields
-        .chunks_exact(9)
+        .chunks_exact(FIELDS)
         .map(|f| {
             let logged = Logged {
                 parents: text(f[1]).split_whitespace().map(str::to_string).collect(),
@@ -72,6 +83,7 @@ pub(crate) fn parse_log(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, Logged>
                 date: text(f[6]),
                 encoding: text(f[7]),
                 message: f[8].to_vec(),
+                trailers: text(f[9]).lines().map(trailer).collect(),
             };
             (text(f[0]), logged)
         })
@@ -120,6 +132,11 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
         }
         if let Some((n, form, title)) = scan_request(text.as_bytes()) {
             requests.push((id.clone(), n, form, title));
+        }
+        let (links, others) = trailer_people(&l.trailers, salt, mailmap, decorators);
+        let read_any = !c.trailer_links.is_empty() || !c.other_trailers.is_empty();
+        if (read_any || !links.is_empty() || !others.is_empty()) && !t.judge("trailers", c.trailer_links == links && c.other_trailers == others, || id.clone()) {
+            (c.trailer_links, c.other_trailers) = (Vec::new(), Vec::new());
         }
         if !t.judge("parent", c.parents == l.parents, || format!("{id}: read {:?}, git {:?}", c.parents, l.parents)) {
             c.parents.clear();
@@ -437,7 +454,31 @@ mod tests {
     fn a_log_that_does_not_parse_is_refused() {
         assert!(parse_log(b"a\0b\0").is_err());
         assert_eq!(parse_log(b"").unwrap().len(), 0);
-        let one = [&b"f"[..]; 1].iter().map(|_| format!("{}\0\0A\0a@x\0A\0a@x\x001 +0000\0\0m\n\0", "a".repeat(40))).collect::<String>();
-        assert_eq!(parse_log(one.as_bytes()).unwrap()[&"a".repeat(40)].message, b"m\n");
+        let one = format!("{}\0\0A\0a@x\0A\0a@x\x001 +0000\0\0m\n\0Acked-by: B\nTested-by: \n\0", "a".repeat(40));
+        let logged = &parse_log(one.as_bytes()).unwrap()[&"a".repeat(40)];
+        assert_eq!(logged.message, b"m\n");
+        assert_eq!(logged.trailers, [("Acked-by".to_string(), "B".to_string()), ("Tested-by".to_string(), String::new())]);
+    }
+
+    #[test]
+    fn the_checker_agrees_with_git_on_trailers() {
+        let (r, _, _) = rich();
+        let message = "T.\n\nBody.\n\nSigned-off-by: Ann Example <ann@example.org>\nApproved-by: Bo Example <bo@example.org>\nCo-authored-by: Cy\n  Example <cy@example.org>\n";
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", message]);
+        let (g, mut h) = read(&r);
+        let before = h.commits.clone();
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!(h.commits, before, "nothing removed");
+        assert_eq!(t.verified.get("trailers"), Some(&1), "{:?}", t.verified);
+        let head = h.head.clone();
+        assert_eq!((h.commits[&head].trailer_links.len(), h.commits[&head].other_trailers.len()), (2, 1));
+
+        let (g, mut h) = read(&r);
+        h.commits.get_mut(&head).unwrap().trailer_links.push(("ackedBy", "0".repeat(16)));
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed.get("trailers"), Some(&1), "{:?}", t.failures);
+        let c = &h.commits[&head];
+        assert!(c.trailer_links.is_empty() && c.other_trailers.is_empty(), "the commit's trailer links are dropped");
     }
 }

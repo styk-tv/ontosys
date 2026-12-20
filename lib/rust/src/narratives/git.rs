@@ -6,7 +6,9 @@
 //! partial clone `cat-file --batch-check --batch-all-objects`,
 //! `for-each-ref` and `log`), each with `--no-optional-locks`,
 //! no fsmonitor and no transport, without fetching, without prompting, and
-//! with no inherited `GIT_*` variable able to point git elsewhere. Revisions
+//! with no inherited `GIT_*` variable able to point git elsewhere. Trailers
+//! are read with git's default comment character and separator, whatever
+//! the repository configures. Revisions
 //! reach git only as full object ids. In a partial clone only the objects it
 //! holds are asked for.
 
@@ -143,7 +145,7 @@ impl Git {
     /// with no input.
     pub(crate) fn cmd(&self, sub: Sub, args: &[&str]) -> Command {
         let mut c = Command::new("git");
-        c.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C"]).arg(&self.root);
+        c.args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-c", "core.commentChar=#", "-c", "trailer.separators=:", "-C"]).arg(&self.root);
         c.args(sub.args()).args(args);
         c.env_clear().envs(self.env.iter().map(|(k, v)| (k, v)));
         c.env("GIT_NO_LAZY_FETCH", "1").env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_REPLACE_OBJECTS", "1");
@@ -674,7 +676,8 @@ mod tests {
         }
         let c = Git::open(Path::new("/r")).cmd(Sub::RevList, &["x"]);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        assert_eq!(args, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C", "/r", "rev-list", "x"]);
+        let fixed = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-c", "core.commentChar=#", "-c", "trailer.separators=:"];
+        assert_eq!(args, [&fixed[..], &["-C", "/r", "rev-list", "x"]].concat(), "trailers are read as git reads them by default");
     }
 
     #[test]

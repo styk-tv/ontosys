@@ -31,7 +31,36 @@ pub(crate) struct Commit {
     pub boundary: bool,
     /// The people the message names.
     pub persons: BTreeSet<String>,
+    /// For each trailer of a known key ([`TRAILER_LINKS`]), its link and
+    /// each person it names, in the trailers' order.
+    pub trailer_links: Vec<(&'static str, String)>,
+    /// Each other trailer whose key ends `-by` and that names someone.
+    pub other_trailers: Vec<Trailer>,
 }
+
+/// A trailer of a key ending `-by` that is not one of [`TRAILER_LINKS`]:
+/// its place among the commit's trailers (from 1), its key as written, and
+/// the people it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Trailer {
+    pub n: usize,
+    pub key: String,
+    pub persons: BTreeSet<String>,
+}
+
+/// The trailer keys that link a commit to a person, lower-cased, and their
+/// links.
+pub(crate) const TRAILER_LINKS: [(&str, &str); 9] = [
+    ("signed-off-by", "signedOffBy"),
+    ("co-authored-by", "coAuthoredBy"),
+    ("reviewed-by", "reviewedBy"),
+    ("acked-by", "ackedBy"),
+    ("tested-by", "testedBy"),
+    ("reported-by", "reportedBy"),
+    ("suggested-by", "suggestedBy"),
+    ("helped-by", "helpedBy"),
+    ("cc", "cc"),
+];
 
 /// A ref and the commit it names, after tags are peeled; none when it names
 /// a tree or a blob.
@@ -211,6 +240,7 @@ fn parse_commit(id: &str, bytes: &[u8], shallow: bool, salt: &Salt, mailmap: &Ma
     };
     let (raw, exact) = decode(message, encoding.as_deref());
     let (text, persons) = tokenize(&raw, salt, mailmap, decorators);
+    let (trailer_links, other_trailers) = trailer_people(&trailers(&raw), salt, mailmap, decorators);
     Commit {
         id: id.to_string(),
         boundary: shallow && !parents.is_empty(),
@@ -221,7 +251,202 @@ fn parse_commit(id: &str, bytes: &[u8], shallow: bool, salt: &Salt, mailmap: &Ma
         text: Some(text),
         lossy: !exact,
         persons,
+        trailer_links,
+        other_trailers,
     }
+}
+
+/// The people each trailer names, as a commit's text names them: the
+/// trailer `Key: value` tokenized. A known key's links, and the other
+/// `-by` trailers that name someone, numbered by their place.
+pub(crate) fn trailer_people(trailers: &[(String, String)], salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> (Vec<(&'static str, String)>, Vec<Trailer>) {
+    let (mut links, mut others) = (Vec::new(), Vec::new());
+    for (i, (key, value)) in trailers.iter().enumerate() {
+        let lower = key.to_ascii_lowercase();
+        let known = TRAILER_LINKS.iter().find(|(k, _)| *k == lower).map(|&(_, link)| link);
+        if known.is_none() && !lower.ends_with("-by") {
+            continue;
+        }
+        let persons = tokenize(&format!("{key}: {value}"), salt, mailmap, decorators).1;
+        match known {
+            Some(link) => links.extend(persons.into_iter().map(|id| (link, id))),
+            None if !persons.is_empty() => others.push(Trailer { n: i + 1, key: key.clone(), persons }),
+            None => {}
+        }
+    }
+    (links, others)
+}
+
+/// C's `isspace`, which git's trailer parser uses.
+fn space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// The start of the line after the one holding `at`, or the end.
+fn next_line(b: &[u8], at: usize) -> usize {
+    b[at..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| at + p + 1)
+}
+
+/// The line from `at` holds only whitespace.
+fn blank_line(b: &[u8], at: usize) -> bool {
+    b[at..].iter().take_while(|&&c| c != b'\n').all(|&c| space(c))
+}
+
+/// Where a trailer's key ends: a run of letters, digits and `-`, then
+/// spaces or tabs, then `:`. Git's `find_separator`.
+fn separator(line: &[u8]) -> Option<usize> {
+    let mut spaced = false;
+    for (i, &c) in line.iter().enumerate() {
+        if c == b':' {
+            return Some(i);
+        }
+        if !spaced && (c.is_ascii_alphanumeric() || c == b'-') {
+            continue;
+        }
+        if i > 0 && (c == b' ' || c == b'\t') {
+            spaced = true;
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Where the message ends for its trailers: before the comment lines,
+/// empty lines and old `Conflicts:` block that close it, and anything from
+/// a scissors line on. Git's `find_end_of_log_message` as `log` calls it:
+/// a `---` line is text, not the start of a patch.
+fn message_end(b: &[u8]) -> usize {
+    let end = b.len();
+    const SCISSORS: &[u8] = b"\n# ------------------------ >8 ------------------------\n";
+    let cutoff = if b.starts_with(&SCISSORS[1..]) { 0 } else { b.windows(SCISSORS.len()).position(|w| w == SCISSORS).map_or(end, |p| (p + 1).min(end)) };
+    // where the closing lines start, 0 for none, as git keeps it (`boc`)
+    let (mut closing, mut conflicts, mut at) = (0, false, 0);
+    while at < cutoff {
+        let line = &b[at..end];
+        if line.starts_with(b"#") || line.starts_with(b"\n") {
+            closing = if closing == 0 { at } else { closing };
+        } else if line.starts_with(b"Conflicts:\n") {
+            conflicts = true;
+            closing = if closing == 0 { at } else { closing };
+        } else if conflicts && line.starts_with(b"\t") {
+        } else if closing != 0 {
+            (closing, conflicts) = (0, false);
+        }
+        at = next_line(&b[..end], at);
+    }
+    if closing != 0 { closing } else { cutoff }
+}
+
+/// Where the trailer block starts in `b`, a message up to its end; `b.len()`
+/// when it has none. The last paragraph, never the first: every line a
+/// trailer or a continuation, or one line `Signed-off-by: ` or `(cherry
+/// picked from commit ` and three trailers for each other line at most.
+/// Git's `find_trailer_block_start`.
+fn block_start(b: &[u8]) -> usize {
+    let mut title = 0;
+    while title < b.len() && (b[title..].starts_with(b"#") || !blank_line(b, title)) {
+        title = next_line(b, title);
+    }
+    // the start of the line holding byte `len - 1`; a final line break
+    // belongs to the line it ends
+    let last_line = |len: usize| (len > 0).then(|| b[..len - 1].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1));
+    let (mut only_spaces, mut recognized) = (true, false);
+    let (mut trailer, mut other, mut continued) = (0usize, 0usize, 0usize);
+    let mut at = last_line(b.len());
+    while let Some(bol) = at.filter(|&l| l >= title) {
+        at = last_line(bol);
+        let line = &b[bol..];
+        if line.starts_with(b"#") {
+            other += continued;
+            continued = 0;
+        } else if blank_line(b, bol) {
+            if only_spaces {
+                continue;
+            }
+            other += continued;
+            let ok = (recognized && trailer * 3 >= other) || (trailer > 0 && other == 0);
+            return if ok { next_line(b, bol) } else { b.len() };
+        } else {
+            only_spaces = false;
+            if line.starts_with(b"Signed-off-by: ") || line.starts_with(b"(cherry picked from commit ") {
+                (trailer, continued, recognized) = (trailer + 1, 0, true);
+            } else if separator(line).is_some_and(|p| p >= 1) && !space(line[0]) {
+                (trailer, continued) = (trailer + 1, 0);
+            } else if space(line[0]) {
+                continued += 1;
+            } else {
+                (other, continued) = (other + 1 + continued, 0);
+            }
+        }
+    }
+    b.len()
+}
+
+/// A value's continuation lines joined: each line break and the
+/// whitespace after it become one space. Git's `unfold_value`.
+fn unfold(value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] == b'\n' {
+            i += 1;
+            while i < value.len() && space(value[i]) {
+                i += 1;
+            }
+            out.push(b' ');
+        } else {
+            out.push(value[i]);
+            i += 1;
+        }
+    }
+    trim(&out).to_vec()
+}
+
+/// `b` without C whitespace at either end.
+fn trim(b: &[u8]) -> &[u8] {
+    let start = b.iter().position(|&c| !space(c)).unwrap_or(b.len());
+    let end = b.iter().rposition(|&c| !space(c)).map_or(start, |e| e + 1);
+    &b[start..end]
+}
+
+/// A message's trailers as `git log` reads them (`%(trailers:only,unfold)`,
+/// after the blank lines that open the message): each key, trimmed, and
+/// value, trimmed and unfolded, in order. Comment lines in the block are
+/// skipped; a line that starts with whitespace continues the trailer
+/// before it.
+pub(crate) fn trailers(text: &str) -> Vec<(String, String)> {
+    let mut b = text.as_bytes();
+    while !b.is_empty() && blank_line(b, 0) {
+        b = &b[next_line(b, 0)..];
+    }
+    let b = &b[..message_end(b)];
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let mut last: Option<usize> = None;
+    let mut at = block_start(b);
+    while at < b.len() {
+        let line = &b[at..next_line(b, at)];
+        at = next_line(b, at);
+        if line.starts_with(b"#") {
+            continue;
+        }
+        match last {
+            Some(i) if space(line[0]) => items[i].extend_from_slice(line),
+            _ if separator(line).is_some_and(|p| p >= 1) => {
+                items.push(line.to_vec());
+                last = Some(items.len() - 1);
+            }
+            _ => last = None,
+        }
+    }
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    items
+        .iter()
+        .filter_map(|item| {
+            let p = separator(item)?;
+            Some((text(trim(&item[..p])), text(&unfold(trim(&item[p + 1..])))))
+        })
+        .collect()
 }
 
 /// An object's header lines: each key, and its value with continuation
@@ -521,5 +746,82 @@ mod tests {
         let h = read(&dst, "");
         assert_eq!(h.mrs[&7].merged_as, [m].into());
         assert_eq!(h.mrs[&7].includes, [f2].into(), "f1 is past the boundary");
+    }
+
+    #[test]
+    fn trailers_follow_gits_rule() {
+        // each list as git 2.51's `log --format=%(trailers:only,unfold)` printed it for a
+        // commit of the same message (log reads a `---` line as text, not as a divider,
+        // and starts after any blank lines that open the message)
+        let kv = |pairs: &[(&str, &str)]| -> Vec<(String, String)> { pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let (ann, bo, b) = ("Ann Example <ann@example.org>", "Bo Example <bo@example.org>", "B <b@example.org>");
+        let cases = [
+            ("Pure.\n\nCo-authored-by: Ann Example <ann@example.org>\nReviewed-by: Bo Example <bo@example.org>\n", kv(&[("Co-authored-by", ann), ("Reviewed-by", bo)])),
+            ("Mixed with sign-off.\n\nSome words here\nmore words\nSigned-off-by: Ann Example <ann@example.org>\n", kv(&[("Signed-off-by", ann)])),
+            ("Mixed without.\n\nSome words here\nmore words\nReviewed-by: Bo Example <bo@example.org>\n", kv(&[])),
+            ("One: paragraph only\n", kv(&[])),
+            ("Subject: only\nSigned-off-by: A <a@example.org>\n", kv(&[])),
+            ("Folded.\n\nCo-authored-by: Ann\n  Example <ann@example.org>\nKey  : spaced\n", kv(&[("Co-authored-by", ann), ("Key", "spaced")])),
+            ("Comment.\n\nBody.\n\n#123 a comment line\nAcked-by: Bo <bo@example.org>\n", kv(&[("Acked-by", "Bo <bo@example.org>")])),
+            ("Divider.\n\nBody.\n\nSigned-off-by: A <a@example.org>\n---\nnot: a trailer\n", kv(&[("Signed-off-by", "A <a@example.org>"), ("not", "a trailer")])),
+            ("Divider before.\n\nBody.\n---\nupdated: x\n\nSigned-off-by: S <s@example.org>\n", kv(&[("Signed-off-by", "S <s@example.org>")])),
+            ("CRLF divider.\r\n\r\nBody.\r\n---\r\n\r\nSigned-off-by: R <r@example.org>\r\n", kv(&[("Signed-off-by", "R <r@example.org>")])),
+            ("Divider no space.\n\nBody.\n\nAcked-by: B <b@example.org>\n---x\nTested-by: C <c@example.org>\n", kv(&[])),
+            ("Pick.\n\nBody.\n\nReviewed-by: B <b@example.org>\n(cherry picked from commit abc)\n", kv(&[("Reviewed-by", b)])),
+            ("Conflicts.\n\nBody.\n\nAcked-by: B <b@example.org>\n\nConflicts:\n\ta.c\n", kv(&[("Acked-by", b)])),
+            ("Scissors.\n\nBody.\n\nAcked-by: B <b@example.org>\n# ------------------------ >8 ------------------------\nTested-by: C <c@example.org>\n", kv(&[("Acked-by", b)])),
+            ("Words.\n\nKey word: x\nAcked-by: B <b@example.org>\n", kv(&[])),
+            ("No final break.\n\nAcked-by: B <b@example.org>", kv(&[("Acked-by", b)])),
+            ("Trailing blanks.\n\nAcked-by: B <b@example.org>\n\n\n", kv(&[("Acked-by", b)])),
+            ("Quarter.\n\na\nb\nc\nd\ne\nf\nSigned-off-by: S <s@example.org>\nAcked-by: B <b@example.org>\n", kv(&[("Signed-off-by", "S <s@example.org>"), ("Acked-by", b)])),
+            ("Under.\n\na\nb\nc\nd\ne\nf\ng\nSigned-off-by: S <s@example.org>\nAcked-by: B <b@example.org>\n", kv(&[])),
+            ("Continued after other.\n\nSigned-off-by: S <s@example.org>\nfree text\n  indented\nAcked-by: B\n  <b@example.org>\n", kv(&[("Signed-off-by", "S <s@example.org>"), ("Acked-by", b)])),
+            ("Empty value.\n\nAcked-by:\nTested-by:   \n", kv(&[("Acked-by", ""), ("Tested-by", "")])),
+            ("Tab.\n\nAcked-by:\tB <b@example.org>\n\tcontinued\n", kv(&[("Acked-by", "B <b@example.org> continued")])),
+            ("CRLF.\r\n\r\nAcked-by: B <b@example.org>\r\n", kv(&[("Acked-by", b)])),
+            ("\n\nLeading blank.\n\nAcked-by: B <b@example.org>\n", kv(&[("Acked-by", b)])),
+            ("Comment title.\n# c\n\nAcked-by: B <b@example.org>\n", kv(&[("Acked-by", b)])),
+            ("\nAcked-by: B <b@example.org>\n", kv(&[])),
+            ("Spaces.\n\nAcked-by: B <b@example.org>\n  \n\t\n", kv(&[("Acked-by", b)])),
+            ("Spaces only.\n\n  \n", kv(&[])),
+            ("x", kv(&[])),
+            ("", kv(&[])),
+        ];
+        for (text, want) in cases {
+            assert_eq!(trailers(text), want, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn each_known_key_links_and_others_keep_theirs() {
+        let keys = ["Signed-off-by", "co-authored-by", "Reviewed-by", "Acked-by", "Tested-by", "Reported-by", "Suggested-by", "Helped-by", "Cc"];
+        let mut message = "Known keys.\n\n".to_string();
+        for (n, key) in keys.iter().enumerate() {
+            message += &format!("{key}: P{n} Example <p{n}@example.org>\n");
+        }
+        message += "Approved-by: Bo Example <bo@example.org>\nGenerated-by: a tool\nAssisted-by: @bo-example\n";
+        let r = repo(&[("a.txt", "a\n")]);
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", &message]);
+        let h = read(&r, "");
+        let head = &h.commits[&h.head];
+        let links: Vec<&str> = head.trailer_links.iter().map(|(link, _)| *link).collect();
+        assert_eq!(links, ["signedOffBy", "coAuthoredBy", "reviewedBy", "ackedBy", "testedBy", "reportedBy", "suggestedBy", "helpedBy", "cc"]);
+        let ids: BTreeSet<&String> = head.trailer_links.iter().map(|(_, id)| id).collect();
+        assert_eq!(ids.len(), 9);
+        assert!(ids.iter().all(|id| head.persons.contains(*id)), "each is the text's own token");
+        let others: Vec<(usize, &str, usize)> = head.other_trailers.iter().map(|t| (t.n, t.key.as_str(), t.persons.len())).collect();
+        assert_eq!(others, [(10, "Approved-by", 1), (12, "Assisted-by", 1)], "a value naming no one is no node");
+        let text = head.text.as_deref().unwrap();
+        assert!(!text.contains("example.org") && text.contains("Generated-by: a tool") && text.contains("Approved-by: [person:"), "{text}");
+    }
+
+    #[test]
+    fn a_trailer_and_an_author_are_one_person() {
+        let r = repo(&[("a.txt", "a\n")]);
+        git_in(&r, &["-c", "user.name=Ann Example", "-c", "user.email=ann@old.example.org", "commit", "-q", "--allow-empty", "-m", "Mine.\n\nSigned-off-by: Ann Example <ann@old.example.org>"]);
+        let h = read(&r, "Ann Example <ann@example.org> <ann@old.example.org>\n");
+        let head = &h.commits[&h.head];
+        assert_eq!(head.trailer_links, [("signedOffBy", head.author.clone().unwrap())]);
+        assert_eq!(head.author.as_deref(), Some(person_id(&salt(), "Ann Example", "ann@example.org").as_str()), "after the mailmap");
     }
 }

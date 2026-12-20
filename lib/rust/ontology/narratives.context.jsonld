@@ -28,6 +28,17 @@
     "title": { "@container": "@set" },
     "form": { "@type": "@vocab", "@container": "@set" },
     "mergedAs": { "@type": "@id", "@container": "@set" },
-    "includesCommit": { "@type": "@id", "@container": "@set" }
+    "includesCommit": { "@type": "@id", "@container": "@set" },
+    "signedOffBy": { "@type": "@id", "@container": "@set" },
+    "coAuthoredBy": { "@type": "@id", "@container": "@set" },
+    "reviewedBy": { "@type": "@id", "@container": "@set" },
+    "ackedBy": { "@type": "@id", "@container": "@set" },
+    "testedBy": { "@type": "@id", "@container": "@set" },
+    "reportedBy": { "@type": "@id", "@container": "@set" },
+    "suggestedBy": { "@type": "@id", "@container": "@set" },
+    "helpedBy": { "@type": "@id", "@container": "@set" },
+    "cc": { "@type": "@id", "@container": "@set" },
+    "trailerPerson": { "@type": "@id", "@container": "@set" },
+    "person": { "@type": "@id", "@container": "@set" }
   }
 }

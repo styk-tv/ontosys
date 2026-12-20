@@ -1,7 +1,7 @@
 //! Narratives as JSON-LD lines: one object per node, each naming the
 //! context ontosys ships, read back to triples one line at a time.
 
-use super::history::{Commit, History};
+use super::history::{Commit, History, TRAILER_LINKS};
 use super::link::{LinkKind, Narrative};
 use super::{CONTEXT, CONTEXT_IRI};
 use crate::ontology::instance_iri;
@@ -37,7 +37,8 @@ pub(crate) struct ReadNode {
 
 /// The lines of a build's narratives: text files by path, comments by file
 /// and start byte (a file's sequence), people by id, unread submodules by
-/// path, refs (HEAD first, then by name), commits by id, merge requests by
+/// path, refs (HEAD first, then by name), commits by id (each followed by
+/// its trailer nodes, in the trailers' order), merge requests by
 /// number, and what was read
 /// last. Each line is one JSON object whose keys
 /// start with `@context`, `type` and `id`, the rest in a fixed order.
@@ -76,6 +77,10 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
         for c in h.commits.values() {
             let built = (c.id == h.head).then_some(read.build_iri.as_str());
             out += &line("Commit", &commit_iri(&c.id), commit(c, p, built));
+            for t in &c.other_trailers {
+                let persons: Vec<String> = t.persons.iter().map(|id| instance_iri(p, "person", id).as_str().to_string()).collect();
+                out += &line("Trailer", &trailer_iri(p, &c.id, t.n), vec![("trailerKey", t.key.as_str().into()), ("person", persons.into())]);
+            }
         }
         for mr in h.mrs.values() {
             let mut fields: Vec<(&str, Value)> = vec![("number", mr.number.into())];
@@ -137,7 +142,9 @@ fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
 }
 
 /// A commit's fields after its id: its text and subject, date, parents,
-/// people, whether it is a shallow boundary, and the build it was built as.
+/// author and committer, the people its trailers name (each known key's
+/// link, then the nodes of the other `-by` trailers), the people its text
+/// names, whether it is a shallow boundary, and the build it was built as.
 /// A fact its checks removed is absent.
 fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static str, Value)> {
     let person = |id: &str| Value::from(instance_iri(project_id, "person", id).as_str());
@@ -152,6 +159,15 @@ fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static
     }
     fields.extend(c.author.as_deref().map(|id| ("authoredBy", person(id))));
     fields.extend(c.committer.as_deref().map(|id| ("committedBy", person(id))));
+    for (_, link) in TRAILER_LINKS {
+        let ids: Vec<Value> = c.trailer_links.iter().filter(|(l, _)| *l == link).map(|(_, id)| person(id)).collect();
+        if !ids.is_empty() {
+            fields.push((link, ids.into()));
+        }
+    }
+    if !c.other_trailers.is_empty() {
+        fields.push(("trailerPerson", c.other_trailers.iter().map(|t| trailer_iri(project_id, &c.id, t.n)).collect()));
+    }
     if !c.persons.is_empty() {
         fields.push(("mentionsPerson", c.persons.iter().map(|id| person(id)).collect()));
     }
@@ -160,6 +176,11 @@ fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static
     }
     fields.extend(built_as.map(|build| ("builtAs", build.into())));
     fields
+}
+
+/// A commit's trailer node: `commit/<id>/trailer/<n>`.
+fn trailer_iri(project_id: &str, commit: &str, n: usize) -> String {
+    instance_iri(project_id, "commit", &format!("{commit}/trailer/{n}")).as_str().to_string()
 }
 
 /// One JSON object on one line: `@context`, `type`, `id`, then `fields` in
@@ -267,7 +288,7 @@ impl<'de> serde::Deserialize<'de> for LineContext {
 mod tests {
     use super::super::kinds::Kind;
     use super::super::link::Reason;
-    use super::super::history::{Commit, History, MergeRequest, MrForm, Ref};
+    use super::super::history::{Commit, History, MergeRequest, MrForm, Ref, Trailer};
     use super::super::runs::{Family, Lang, Position, Run};
     use super::*;
 
@@ -408,6 +429,8 @@ mod tests {
             lossy: false,
             boundary: false,
             persons: ["cccc".to_string()].into(),
+            trailer_links: Vec::new(),
+            other_trailers: Vec::new(),
         };
         let stripped = Commit { author: None, committer: None, committed_at: None, text: None, persons: BTreeSet::new(), boundary: true, ..commit(&c1, Vec::new()) };
         History {
@@ -480,6 +503,34 @@ mod tests {
             format!("{mr7} <https://ontosys.io/ns/code#includesCommit> <{c1}> ."),
             format!("{mr12} <https://ontosys.io/ns/code#title> \"Add c\" ."),
             format!("{mr12} <https://ontosys.io/ns/code#form> <https://ontosys.io/ns/code#SquashSubject> ."),
+        ] {
+            assert!(nt.contains(&want), "{want}\n{nt}");
+        }
+    }
+
+    #[test]
+    fn trailer_links_and_nodes_follow_their_commit() {
+        let mut h = history();
+        let c2 = "2".repeat(40);
+        let head = h.commits.get_mut(&c2).unwrap();
+        head.trailer_links = vec![("signedOffBy", "aaaa".to_string()), ("coAuthoredBy", "cccc".to_string())];
+        head.other_trailers = vec![Trailer { n: 3, key: "Approved-by".to_string(), persons: ["dddd".to_string()].into() }];
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(h), ..extra() });
+        let lines: Vec<&str> = out.lines().collect();
+        let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types[5..], ["Commit", "Commit", "Trailer", "NarrativesRead"]);
+        assert_eq!(keys(lines[6]).unwrap()[3..], ["text", "subject", "committedAt", "parent", "authoredBy", "committedBy", "signedOffBy", "coAuthoredBy", "trailerPerson", "mentionsPerson", "builtAs"]);
+        assert_eq!(keys(lines[7]).unwrap()[3..], ["trailerKey", "person"]);
+        let nt = to_ntriples(&out).unwrap();
+        let commit = format!("https://ontosys.io/id/p/commit/{c2}");
+        let node = format!("<{commit}/trailer/3>");
+        for want in [
+            format!("<{commit}> <https://ontosys.io/ns/code#signedOffBy> <https://ontosys.io/id/p/person/aaaa> ."),
+            format!("<{commit}> <https://ontosys.io/ns/code#coAuthoredBy> <https://ontosys.io/id/p/person/cccc> ."),
+            format!("<{commit}> <https://ontosys.io/ns/code#trailerPerson> {node} ."),
+            format!("{node} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Trailer> ."),
+            format!("{node} <https://ontosys.io/ns/code#trailerKey> \"Approved-by\" ."),
+            format!("{node} <https://ontosys.io/ns/code#person> <https://ontosys.io/id/p/person/dddd> ."),
         ] {
             assert!(nt.contains(&want), "{want}\n{nt}");
         }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.6 — narratives: the people a commit's trailers name
+
+- A commit links the people its trailers name, read by git's own rule for
+  where trailers are: `Signed-off-by`, `Co-authored-by`, `Reviewed-by`,
+  `Acked-by`, `Tested-by`, `Reported-by`, `Suggested-by`, `Helped-by` and
+  `Cc` each have their own link; any other key ending `-by` (as
+  `Assisted-by`) keeps its key on a node of its own. People are hashed as
+  everywhere else. Each commit's trailers are checked against git's.
+
 ## 0.20.5 — narratives: merge requests in the forms git holds
 
 0.20.4 was not released.

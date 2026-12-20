@@ -90,7 +90,7 @@ pub struct Output {
 
 /// The methods whose failures are links (or reasons, or history's facts)
 /// not written.
-const LINK_METHODS: [&str; 16] = [
+const LINK_METHODS: [&str; 17] = [
     "documents",
     "precedes",
     "commentsInside",
@@ -107,6 +107,7 @@ const LINK_METHODS: [&str; 16] = [
     "form",
     "title",
     "includesCommit",
+    "trailers",
 ];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
@@ -119,6 +120,7 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
     let mut persons: std::collections::BTreeSet<String> = narratives.iter().flat_map(|n| n.persons.iter().cloned()).collect();
     for c in history.commits.values() {
         persons.extend(c.persons.iter().chain(&c.author).chain(&c.committer).cloned());
+        persons.extend(c.trailer_links.iter().map(|(_, id)| id).chain(c.other_trailers.iter().flat_map(|t| &t.persons)).cloned());
     }
     let failed_links: usize = LINK_METHODS.iter().filter_map(|m| meta.failed.get(*m)).sum();
     let totals = |meta: &Meta| {
@@ -341,7 +343,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"]}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"]}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -381,6 +383,17 @@ mod tests {
             format!("{s} <{c}form> <{c}SquashSubject> ."),
             format!("{s} <{c}mergedAs> <{i}commit/3> ."),
             format!("{s} <{c}includesCommit> <{i}commit/4> ."),
+            format!("{s} <{c}signedOffBy> <{i}person/signedoffby> ."),
+            format!("{s} <{c}coAuthoredBy> <{i}person/coauthoredby> ."),
+            format!("{s} <{c}reviewedBy> <{i}person/reviewedby> ."),
+            format!("{s} <{c}ackedBy> <{i}person/ackedby> ."),
+            format!("{s} <{c}testedBy> <{i}person/testedby> ."),
+            format!("{s} <{c}reportedBy> <{i}person/reportedby> ."),
+            format!("{s} <{c}suggestedBy> <{i}person/suggestedby> ."),
+            format!("{s} <{c}helpedBy> <{i}person/helpedby> ."),
+            format!("{s} <{c}cc> <{i}person/cc> ."),
+            format!("{s} <{c}trailerPerson> <{i}commit/5/trailer/1> ."),
+            format!("{s} <{c}person> <{i}person/t> ."),
         ]
         .into_iter()
         .collect();
@@ -437,7 +450,7 @@ mod tests {
         let dir = tempfile::Builder::new().prefix("ontosys-narratives-history-").tempdir().unwrap();
         repo(dir.path(), "/// A.\nfn f() {}\n", 2);
         git_in(dir.path(), &["tag", "v1", "HEAD~1"]);
-        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "--allow-empty", "-m", "Add b (#3)"]);
+        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "--allow-empty", "-m", "Add b (#3)\n\nCo-authored-by: Bo\n  Example <bo@example.org>"]);
         let graph = graph_of("A.");
         let build = "<https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
         let input = Input { build_iri: "https://ontosys.io/id/p/build/7", build_nt: build, ..input(dir.path(), &graph) };
@@ -455,6 +468,10 @@ mod tests {
             assert!(read_node.contains(total), "{total}: {read_node}");
         }
         assert!(!out.jsonl.contains("ann@example.org") && !out.jsonl.contains("Ann Example"), "no person is written as text");
+        let typed: BTreeSet<&str> = out.jsonl.lines().filter(|l| l.contains("\"type\":\"Person\"")).filter_map(|l| l.split("\"id\":\"").nth(1)?.split('"').next()).collect();
+        let linked: BTreeSet<&str> = out.jsonl.match_indices("https://ontosys.io/id/p/person/").map(|(i, _)| &out.jsonl[i..i + out.jsonl[i..].find('"').unwrap()]).collect();
+        assert_eq!(linked, typed, "every person a line names is a Person node, a folded trailer's too");
+        assert!(out.jsonl.contains("\"coAuthoredBy\""));
         assert_eq!(read(&input).unwrap().unwrap().jsonl, out.jsonl, "the same state, the same bytes");
     }
 
