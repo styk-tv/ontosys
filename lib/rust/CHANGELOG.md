@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.19.24 — a doc block links as one
+
+- **docs.json: every line of a long doc comment names its definition.** A
+  line more than ten lines above the definition (a long `///` block, or
+  attributes between) is linked when its whole block, the doc lines on
+  consecutive lines around it, is that definition's documentation in the
+  graph, line for line, and ends at most ten lines above it. Before, it was
+  linked to nothing. A doc line with a marker word (kind `todo`) is a line of
+  its block and is linked with it. Doc lines inside a macro call stay
+  unlinked, even when a later definition's documentation shares a line with
+  them. Lines within ten lines are linked as before.
+- Library: `DocsBuilder::add_source_file_from` links a file's comments with a
+  graph's documentation, and `GraphEntities::documentation_is` says whether
+  some lines are a definition's documentation.
+
 ## 0.19.23 — a steady git test
 
 - Tests: the git repositories the tests build turn off git's background

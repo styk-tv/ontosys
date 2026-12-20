@@ -18,6 +18,46 @@ impl Engine {
 
 /// The next one.
 pub fn next() {}
+
+pub struct Config {
+    /// Verbose 1.
+    /// Verbose 2.
+    /// Verbose 3.
+    /// Verbose 4.
+    /// Verbose 5.
+    /// Verbose 6.
+    /// Verbose 7.
+    /// Verbose 8.
+    /// Verbose 9.
+    /// Verbose 10.
+    /// Verbose 11.
+    /// Verbose 12.
+    /// Note: a doc line with a marker word.
+    #[allow(
+        dead_code,
+    )]
+    pub verbose: bool,
+}
+
+actions!(
+    menu,
+    [
+        /// Moves right.
+        ///
+        /// Shared sentence.
+        Right,
+    ]
+);
+
+// A plain comment, which documents nothing: the definition below
+// stands more than ten lines under the doc lines inside the macro
+// call above.
+
+/// Opens the menu.
+///
+/// Shared sentence.
+#[derive(Clone)]
+pub struct Open(String);
 ";
 
 const APP: &str = "/** Adds two numbers. */
@@ -73,7 +113,7 @@ fn every_entity_iri_in_docs_json_is_a_node_of_the_graph() {
     let (nt, docs) = built();
     let nodes = subjects(nt);
     let links = linked(docs);
-    assert_eq!(links.len(), 5, "{links:#?}");
+    assert_eq!(links.len(), 21, "{links:#?}");
     for (file, text, iri) in &links {
         assert!(nodes.contains(iri.as_str()), "{file}: {text:?} names {iri}, which is no node of graph.nt");
     }
@@ -92,4 +132,29 @@ fn a_doc_inside_a_struct_an_impl_or_a_class_names_that_definition() {
     assert_eq!(names("The next one.").as_deref(), Some("next"));
     assert_eq!(names("Adds two numbers.").as_deref(), Some("add"));
     assert_eq!(names("Count one more.").as_deref(), Some("increment"), "a class method's doc");
+    assert_eq!(names("Opens the menu.").as_deref(), Some("Open"));
+    for k in 1..=12 {
+        assert_eq!(names(&format!("Verbose {k}.")).as_deref(), Some("verbose"), "line {k} of a long block, far above its field");
+    }
+    assert_eq!(names("Note: a doc line with a marker word.").as_deref(), Some("verbose"), "a doc line with a marker is a line of its block");
+}
+
+/// Doc lines inside a macro call document what the macro makes, which the
+/// graph does not hold. A definition further down whose doc shares a blank
+/// line or a sentence with them is not theirs.
+#[test]
+fn a_doc_line_inside_a_macro_call_names_no_later_definition() {
+    let (_, docs) = built();
+    let line_of = |text: &str| LIB.lines().position(|l| l.starts_with(text)).unwrap() + 1;
+    let (from, to) = (line_of("actions!("), line_of(");"));
+    let inside: Vec<_> = docs["files"]["src/lib.rs"]["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| (from..to).contains(&(c["line"].as_u64().unwrap() as usize)))
+        .collect();
+    assert_eq!(inside.len(), 3, "{inside:#?}");
+    for c in inside {
+        assert!(c["entity_iri"].is_null(), "line {} names {}", c["line"], c["entity_iri"]);
+    }
 }

@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use serde::Serialize;
 use crate::ontology::{metadata, Literal, Term, TripleSet};
-use crate::parser::comment_extractor::{CommentKind, FileComments};
+use crate::parser::comment_extractor::{CommentKind, ExtractedComment, FileComments};
 use crate::parser::markdown_parser::MarkdownFile;
 use crate::parser::AstNode;
 
@@ -95,21 +95,37 @@ impl DocsBuilder {
             .build_from_ast(ast_nodes)
             .map(|t| GraphEntities::from_triples(&t))
             .unwrap_or_default();
-        let mut entities: Vec<EntityAt> = graph.by_file.into_values().flatten().collect();
+        let mut entities: Vec<EntityAt> = graph.by_file.values().flatten().cloned().collect();
         entities.sort();
-        self.add_source_file_at(relative_path, file_comments, &entities);
+        self.add_comments(relative_path, file_comments, &entities, Some(&graph));
     }
 
     /// Add a source file's comments, each doc comment linked to the nearest
     /// of `entities` (the file's definitions in the graph, as
-    /// [`GraphEntities::in_file`] gives them) that starts on or below it.
+    /// [`GraphEntities::in_file`] gives them) that starts on or below it, at
+    /// most ten lines down.
     pub fn add_source_file_at(&mut self, relative_path: &str, file_comments: FileComments, entities: &[EntityAt]) {
-        let comments: Vec<CommentEntry> = file_comments.comments.iter().map(|c| {
-            let entity_iri = if c.kind == CommentKind::Doc {
-                nearest(c.line, entities).map(str::to_string)
-            } else {
-                None
-            };
+        self.add_comments(relative_path, file_comments, entities, None);
+    }
+
+    /// Add a source file's comments, each doc comment linked to the nearest
+    /// definition `graph` places on or below it: within ten lines, or further
+    /// when its doc block is, line for line, that definition's documentation
+    /// in the graph (a long block, attributes between).
+    pub fn add_source_file_from(&mut self, relative_path: &str, file_comments: FileComments, graph: &GraphEntities) {
+        self.add_comments(relative_path, file_comments, graph.in_file(relative_path), Some(graph));
+    }
+
+    fn add_comments(&mut self, relative_path: &str, file_comments: FileComments, entities: &[EntityAt], graph: Option<&GraphEntities>) {
+        let blocks = graph.map(|g| block_links(&file_comments.comments, entities, g)).unwrap_or_default();
+        let comments: Vec<CommentEntry> = file_comments.comments.iter().enumerate().map(|(i, c)| {
+            let block = blocks.get(i).copied().flatten();
+            let entity_iri = match c.kind {
+                CommentKind::Doc => nearest(c.line, entities).or(block),
+                CommentKind::Todo => block,
+                CommentKind::Regular | CommentKind::ModuleDoc => None,
+            }
+            .map(str::to_string);
 
             CommentEntry {
                 kind: comment_kind_str(&c.kind),
@@ -208,6 +224,8 @@ pub struct EntityAt {
 #[derive(Debug, Clone, Default)]
 pub struct GraphEntities {
     by_file: BTreeMap<String, Vec<EntityAt>>,
+    /// The documentation the graph states for each of them.
+    docs: BTreeMap<String, Vec<String>>,
 }
 
 impl GraphEntities {
@@ -216,14 +234,17 @@ impl GraphEntities {
     /// neither is a definition a comment documents. A subject with several
     /// start lines (two definitions given one IRI) is a definition at each:
     /// the k-th line with the k-th column, or the last column there is.
+    /// Each keeps the documentation the graph states for it.
     pub fn from_triples(triples: &TripleSet) -> Self {
         #[derive(Default)]
         struct Seen<'a> {
             path: Option<&'a str>,
             lines: Vec<usize>,
             columns: Vec<usize>,
+            docs: Vec<&'a str>,
         }
         let (file_path, start_line, start_column) = (metadata::file_path(), metadata::start_line(), metadata::start_column());
+        let documentation = metadata::documentation();
         let mut seen: std::collections::HashMap<&str, Seen> = std::collections::HashMap::new();
         for t in triples.iter() {
             let (Term::Iri(s), Term::Literal(o)) = (&t.subject, &t.object) else { continue };
@@ -235,9 +256,12 @@ impl GraphEntities {
                 seen.entry(s.as_str()).or_default().lines.extend(value.parse::<usize>().ok());
             } else if t.predicate == start_column {
                 seen.entry(s.as_str()).or_default().columns.extend(value.parse::<usize>().ok());
+            } else if t.predicate == documentation {
+                seen.entry(s.as_str()).or_default().docs.push(value);
             }
         }
         let mut by_file: BTreeMap<String, Vec<EntityAt>> = BTreeMap::new();
+        let mut docs: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (iri, mut s) in seen {
             let Some(path) = s.path else { continue };
             s.lines.sort_unstable();
@@ -248,11 +272,20 @@ impl GraphEntities {
                 let start_column = s.columns.get(k).copied().unwrap_or(last);
                 at.push(EntityAt { start_line, start_column, iri: iri.to_string() });
             }
+            if !s.docs.is_empty() {
+                docs.insert(iri.to_string(), s.docs.iter().map(|d| d.to_string()).collect());
+            }
         }
         for v in by_file.values_mut() {
             v.sort();
         }
-        GraphEntities { by_file }
+        GraphEntities { by_file, docs }
+    }
+
+    /// Whether `lines` are a documentation the graph states for `iri`: its
+    /// lines in order, each trimmed.
+    pub fn documentation_is(&self, iri: &str, lines: &[&str]) -> bool {
+        self.docs.get(iri).is_some_and(|docs| docs.iter().any(|d| d.split('\n').map(str::trim).eq(lines.iter().map(|l| l.trim()))))
     }
 
     /// The definitions in `path`, in the order they start.
@@ -270,6 +303,38 @@ fn nearest(comment_line: usize, entities: &[EntityAt]) -> Option<&str> {
         .filter(|e| e.start_line >= comment_line && e.start_line - comment_line <= 10)
         .min()
         .map(|e| e.iri.as_str())
+}
+
+/// For each of `comments`, the definition its doc block documents, however
+/// far above that definition the comment stands. A block is a run of doc
+/// comments on consecutive lines; a doc line with a marker word (TODO, NOTE,
+/// ...) is one of them. It
+/// documents the first of `entities` that starts below it when that one
+/// starts at most ten lines under the block's last line and `graph` states
+/// the block, line for line, as its documentation.
+fn block_links<'e>(comments: &[ExtractedComment], entities: &'e [EntityAt], graph: &GraphEntities) -> Vec<Option<&'e str>> {
+    let mut out = vec![None; comments.len()];
+    let mut i = 0;
+    while i < comments.len() {
+        let in_block = |c: &ExtractedComment| matches!(c.kind, CommentKind::Doc | CommentKind::Todo);
+        if !in_block(&comments[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut next = comments[i].line;
+        while j < comments.len() && in_block(&comments[j]) && comments[j].line == next {
+            next += comments[j].text.split('\n').count();
+            j += 1;
+        }
+        let lines: Vec<&str> = comments[i..j].iter().flat_map(|c| c.text.split('\n')).collect();
+        let e = entities.iter().filter(|e| e.start_line >= comments[i].line).min();
+        if let Some(e) = e.filter(|e| e.start_line >= next && e.start_line - next < 10 && graph.documentation_is(&e.iri, &lines)) {
+            out[i..j].fill(Some(e.iri.as_str()));
+        }
+        i = j;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -446,6 +511,80 @@ mod tests {
                 at(60, 4, "http://e/f/impl/inherent-for-U"),
             ]
         );
+    }
+
+    fn doc(line: usize, text: &str) -> ExtractedComment {
+        ExtractedComment { kind: CommentKind::Doc, text: text.to_string(), line, marker: None }
+    }
+
+    fn todo(line: usize, text: &str) -> ExtractedComment {
+        ExtractedComment { kind: CommentKind::Todo, text: text.to_string(), line, marker: Some("NOTE".to_string()) }
+    }
+
+    fn documented(iri: &str, line: i64, doc: &str) -> GraphEntities {
+        use crate::ontology::{metadata, Iri, Literal, Triple, TripleSet};
+        let mut t = TripleSet::new();
+        let s = Iri::new(iri);
+        t.add(Triple::new(s.clone(), metadata::file_path(), Literal::string("src/lib.rs")));
+        t.add(Triple::new(s.clone(), metadata::start_line(), Literal::integer(line)));
+        t.add(Triple::new(s.clone(), metadata::start_column(), Literal::integer(4)));
+        t.add(Triple::new(s, metadata::documentation(), Literal::string(doc)));
+        GraphEntities::from_triples(&t)
+    }
+
+    /// What docs.json links each comment to, one file read with `graph`.
+    fn linked_with(comments: Vec<ExtractedComment>, graph: &GraphEntities) -> Vec<Option<String>> {
+        let mut b = DocsBuilder::new();
+        b.add_source_file_from("src/lib.rs", FileComments { language: "rust".to_string(), module_doc: None, comments }, graph);
+        b.build().files["src/lib.rs"].comments.iter().map(|c| c.entity_iri.clone()).collect()
+    }
+
+    /// A doc block may start more than ten lines above its definition (a
+    /// long block, attributes between). Its lines link there when the block
+    /// ends at most ten lines above the definition and the graph states it,
+    /// line for line, as that definition's documentation: the parser
+    /// attached that block there.
+    #[test]
+    fn a_doc_block_far_above_its_definition_links_when_the_graph_has_it_as_its_doc() {
+        let x = "http://e/f/struct/S/field/x";
+        let g = documented(x, 21, "First line.\n\nLast line.");
+        let some = Some(x.to_string());
+        let block = vec![doc(9, "First line."), doc(10, ""), doc(11, "Last line.")];
+        assert_eq!(linked_with(block, &g), [some.clone(), some.clone(), some.clone()]);
+        let tail = vec![doc(9, "Other."), doc(10, ""), doc(11, "Last line.")];
+        assert_eq!(linked_with(tail, &g), [None, None, some.clone()], "a block whose tail is the doc is not that doc; ten lines away the window still links");
+        let far = vec![doc(5, "First line."), doc(6, ""), doc(7, "Last line.")];
+        assert_eq!(linked_with(far, &g), [None, None, None], "a block that ends more than ten lines above");
+        let spans = vec![doc(9, "First line.\n"), doc(11, "Last line.")];
+        assert_eq!(linked_with(spans, &g), [some.clone(), some.clone()], "a comment of two lines");
+        let noted = vec![doc(9, "First line."), todo(10, ""), doc(11, "Last line.")];
+        assert_eq!(linked_with(noted, &g), [some.clone(), some.clone(), some], "a doc line with a marker is a line of its block");
+        let alone = vec![todo(11, "Last line.")];
+        assert_eq!(linked_with(alone, &g), [None], "one with a marker links only as a line of a block that is the doc");
+    }
+
+    /// A documentation is its lines in order, each trimmed.
+    #[test]
+    fn a_documentation_is_its_lines_in_order() {
+        let x = "http://e/f/fn/f";
+        let g = documented(x, 3, "  a\n\nb  ");
+        assert!(g.documentation_is(x, &["a", "", "b"]));
+        assert!(g.documentation_is(x, &[" a ", "", "b"]));
+        assert!(!g.documentation_is(x, &["a", "b"]));
+        assert!(!g.documentation_is(x, &["", "b"]), "a tail is not the doc");
+        assert!(!g.documentation_is(x, &["a", "", "b", ""]));
+        assert!(!g.documentation_is("http://e/f/fn/none", &["a"]));
+    }
+
+    /// Positions alone: the ten-line window, nothing more.
+    #[test]
+    fn add_source_file_at_links_by_position_alone() {
+        let comments = FileComments { language: "rust".to_string(), module_doc: None, comments: vec![doc(10, "x"), doc(25, "y")] };
+        let mut b = DocsBuilder::new();
+        b.add_source_file_at("a.rs", comments, &[at(30, 0, "far")]);
+        let docs = b.build();
+        let iris: Vec<Option<&str>> = docs.files["a.rs"].comments.iter().map(|c| c.entity_iri.as_deref()).collect();
+        assert_eq!(iris, [None, Some("far")]);
     }
 
     #[test]

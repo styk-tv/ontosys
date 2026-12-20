@@ -573,7 +573,7 @@ pub fn run(
 
             if let Ok(source) = fs::read_to_string(file_path) {
                 let file_comments = extract_comments(&source, language);
-                docs_builder.add_source_file_at(&relative_path, file_comments, graph_entities.in_file(&relative_path));
+                docs_builder.add_source_file_from(&relative_path, file_comments, &graph_entities);
             }
         }
 
