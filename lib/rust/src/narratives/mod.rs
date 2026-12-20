@@ -8,6 +8,8 @@ mod delimiter;
 mod git;
 #[allow(dead_code)] // used once the build reads narratives
 mod kinds;
+#[allow(dead_code)] // used once the build reads narratives
+mod people;
 
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
 

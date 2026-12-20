@@ -31,7 +31,7 @@ impl Kind {
 
 /// The kinds `text` states, sorted, each once.
 pub(crate) fn kinds(text: &str) -> Vec<Kind> {
-    let has = |marker: &str| at_boundaries(text, marker).next().is_some();
+    let has = |marker: &str| has_marker(text, marker);
     let any_line = |f: fn(&str) -> bool| text.lines().any(f);
     let caution = has("SAFETY:") || has("WARNING:") || has("Do not") || any_line(|l| matches!(l.trim(), "# Safety" | "# Panics"));
     let task = ["TODO", "FIXME", "HACK", "XXX"].into_iter().any(has);
@@ -39,6 +39,11 @@ pub(crate) fn kinds(text: &str) -> Vec<Kind> {
     let licence = has("SPDX-License-Identifier") || has("Copyright");
     let found = [(caution, Kind::Caution), (task, Kind::Task), (deprecated, Kind::Deprecated), (licence, Kind::Licence), (any_line(generated), Kind::Generated)];
     found.into_iter().filter_map(|(yes, k)| yes.then_some(k)).collect()
+}
+
+/// Whether `marker` stands in `text` at word boundaries.
+pub(crate) fn has_marker(text: &str, marker: &str) -> bool {
+    at_boundaries(text, marker).next().is_some()
 }
 
 /// Whether a line reads `Code generated <anything> DO NOT EDIT`.

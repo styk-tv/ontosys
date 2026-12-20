@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.19.27 — people as hashes
+
+- Narratives (not yet a stable API): every identity in a text becomes
+  `[person:<id>]`, the id the first 16 hex digits of a SHA-256 of the
+  repository's salt (its lowest root commit), the name and the address.
+  Identities are a `Name <address>` pair after the repository's `.mailmap`, a
+  bare address, an `@author` argument, and an @handle where a person is meant
+  (not a decorator, a doc tag, code or part of an identifier). The same pair
+  gives the same id; no name or address is kept.
+- On a copyright line the holders stay as written; an address there becomes
+  `<email>` and is joined to no id.
+
 ## 0.19.26 — a text without its comment syntax
 
 - Narratives (not yet a stable API): a comment's or docstring's text drops
