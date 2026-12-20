@@ -94,9 +94,9 @@ impl Mailmap {
 /// `text` with every identity replaced by `[person:<id>]`, and the ids it
 /// names. On a copyright line the holders stay as written and an address
 /// becomes `<email>`, joined to no id.
-pub(crate) fn tokenize(text: &str, salt: &Salt, mailmap: &Mailmap) -> (String, BTreeSet<String>) {
+pub(crate) fn tokenize(text: &str, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>) -> (String, BTreeSet<String>) {
     let mut ids = BTreeSet::new();
-    let lines: Vec<String> = text.split('\n').map(|line| tokenize_line(line, salt, mailmap, &mut ids)).collect();
+    let lines: Vec<String> = text.split('\n').map(|line| tokenize_line(line, salt, mailmap, decorators, &mut ids)).collect();
     (lines.join("\n"), ids)
 }
 
@@ -106,13 +106,13 @@ fn token(id: String, ids: &mut BTreeSet<String>) -> String {
     t
 }
 
-fn tokenize_line(line: &str, salt: &Salt, mailmap: &Mailmap, ids: &mut BTreeSet<String>) -> String {
+fn tokenize_line(line: &str, salt: &Salt, mailmap: &Mailmap, decorators: &BTreeSet<String>, ids: &mut BTreeSet<String>) -> String {
     let copyright = has_marker(line, "Copyright") || has_marker(line, "SPDX-FileCopyrightText");
     let line = addresses_replaced(line, copyright, salt, mailmap, ids);
     if copyright {
         return line;
     }
-    handles_replaced(&author_replaced(&line, salt, ids), salt, ids)
+    handles_replaced(&author_replaced(&line, salt, ids), salt, decorators, ids)
 }
 
 /// Each `Name <address>` and each bare address replaced: by its token, or on
@@ -255,8 +255,9 @@ const NOT_PEOPLE: &[&str] = &[
 /// or after anything else (`+@all`, `(a@b)@c`, `:@YES`); not before `(`, `/`,
 /// `[`, `=`, or `.` and a word character (a call, a path or a member); not
 /// in a backtick span; and not a word of `NOT_PEOPLE` (`@ref`, `@param`,
-/// `@staticmethod`) nor the `@author` tag.
-fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> String {
+/// `@staticmethod`), a name the code applies as a decorator (`decorators`,
+/// lower-cased), nor the `@author` tag.
+fn handles_replaced(line: &str, salt: &Salt, decorators: &BTreeSet<String>, ids: &mut BTreeSet<String>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(line.len());
     let mut last = 0;
@@ -278,7 +279,10 @@ fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> Stri
             && !after.starts_with(['(', '/', '[', '='])
             && !(after.starts_with('.') && after[1..].chars().next().is_some_and(is_word))
             && line[..at].matches('`').count().is_multiple_of(2)
-            && NOT_PEOPLE.binary_search(&handle.to_ascii_lowercase().as_str()).is_err();
+            && {
+                let word = handle.to_ascii_lowercase();
+                NOT_PEOPLE.binary_search(&word.as_str()).is_err() && !decorators.contains(&word)
+            };
         if person {
             out.push_str(&line[last..at]);
             out.push_str(&token(person_id(salt, "", &format!("@{}", handle.to_lowercase())), ids));
@@ -323,7 +327,7 @@ mod tests {
     #[test]
     fn identities_become_tokens_and_nothing_of_them_remains() {
         let s = Salt("ab".into());
-        let (t, ids) = tokenize("Signed-off-by: Jane Doe <jane@x.org>\nmail bob@y.io, thanks @octo-cat\n@author Ann Lee", &s, &none());
+        let (t, ids) = tokenize("Signed-off-by: Jane Doe <jane@x.org>\nmail bob@y.io, thanks @octo-cat\n@author Ann Lee", &s, &none(), &BTreeSet::new());
         assert!(t.starts_with("Signed-off-by: [person:"), "{t}");
         for gone in ["Jane", "jane@", "bob@", "octo-cat", "Ann Lee"] {
             assert!(!t.contains(gone), "{gone} in {t}");
@@ -341,7 +345,7 @@ mod tests {
     fn a_name_is_the_words_before_its_address_from_the_nearest_boundary() {
         let s = Salt("ab".into());
         let id = |name: &str, address: &str| format!("[person:{}]", person_id(&s, name, address));
-        let tok = |t: &str| tokenize(t, &s, &none()).0;
+        let tok = |t: &str| tokenize(t, &s, &none(), &BTreeSet::new()).0;
         assert_eq!(tok("(Jane Doe <j@x.org>)"), format!("({})", id("Jane Doe", "j@x.org")));
         assert_eq!(tok("by \"Jane Doe\" <j@x.org>"), format!("by {}", id("Jane Doe", "j@x.org")), "a quoted name");
         assert_eq!(tok("Cc: A <a@x.org>, B <b@x.org>"), format!("Cc: {}, {}", id("A", "a@x.org"), id("B", "b@x.org")));
@@ -376,14 +380,14 @@ mod tests {
             "a tagged literal \"hello\"@en here",
             "or 'hallo'@de-AT, too",
         ] {
-            assert_eq!(tokenize(keep, &s, &none()).0, keep, "{keep}");
+            assert_eq!(tokenize(keep, &s, &none(), &BTreeSet::new()).0, keep, "{keep}");
         }
-        let (t, ids) = tokenize("ask @octo-cat256.", &s, &none());
+        let (t, ids) = tokenize("ask @octo-cat256.", &s, &none(), &BTreeSet::new());
         assert_eq!(t, format!("ask [person:{}].", person_id(&s, "", "@octo-cat256")), "a sentence's full stop is not part of a handle");
         assert_eq!(ids.len(), 1);
-        assert_eq!(tokenize("cc @Octo", &s, &none()).0, tokenize("cc @octo", &s, &none()).0, "a handle is case-blind");
-        assert_eq!(tokenize("TODO(@hubot7): x", &s, &none()).0, format!("TODO([person:{}]): x", person_id(&s, "", "@hubot7")));
-        assert_eq!(tokenize("say \"@octo\"", &s, &none()).0, format!("say \"[person:{}]\"", person_id(&s, "", "@octo")), "a quote that opens is no literal's end");
+        assert_eq!(tokenize("cc @Octo", &s, &none(), &BTreeSet::new()).0, tokenize("cc @octo", &s, &none(), &BTreeSet::new()).0, "a handle is case-blind");
+        assert_eq!(tokenize("TODO(@hubot7): x", &s, &none(), &BTreeSet::new()).0, format!("TODO([person:{}]): x", person_id(&s, "", "@hubot7")));
+        assert_eq!(tokenize("say \"@octo\"", &s, &none(), &BTreeSet::new()).0, format!("say \"[person:{}]\"", person_id(&s, "", "@octo")), "a quote that opens is no literal's end");
     }
 
     /// Found on the corpora, each hashed as a person before: a doc command or
@@ -415,10 +419,23 @@ mod tests {
             "copies (e.g. @1, @2) into a wrapper",
             "base + @3",
         ] {
-            assert_eq!(tokenize(keep, &s, &none()).0, keep, "{keep}");
+            assert_eq!(tokenize(keep, &s, &none(), &BTreeSet::new()).0, keep, "{keep}");
         }
         let id = |h: &str| format!("[person:{}]", person_id(&s, "", h));
-        assert_eq!(tokenize("cc @octo, [@hubot7] <@ann-b>,@zed9", &s, &none()).0, format!("cc {}, [{}] <{}>,{}", id("@octo"), id("@hubot7"), id("@ann-b"), id("@zed9")), "after a space, an opening bracket or a comma, a handle is a person");
+        assert_eq!(tokenize("cc @octo, [@hubot7] <@ann-b>,@zed9", &s, &none(), &BTreeSet::new()).0, format!("cc {}, [{}] <{}>,{}", id("@octo"), id("@hubot7"), id("@ann-b"), id("@zed9")), "after a space, an opening bracket or a comma, a handle is a person");
+    }
+
+    /// A name the code applies as a decorator is no person, whatever its
+    /// case; with no such name, the same word is a handle.
+    #[test]
+    fn a_decorator_the_code_applies_is_no_person() {
+        let s = Salt("ab".into());
+        let decorators: BTreeSet<String> = ["onlycuda", "dtypes"].map(String::from).into();
+        for keep in ["tests decorated with @onlyCUDA.", "don't use @dtypes decorator"] {
+            assert_eq!(tokenize(keep, &s, &none(), &decorators).0, keep, "{keep}");
+        }
+        assert_eq!(tokenize("cc @octo", &s, &none(), &decorators).0, format!("cc [person:{}]", person_id(&s, "", "@octo")));
+        assert_ne!(tokenize("decorated with @onlyCUDA", &s, &none(), &BTreeSet::new()).0, "decorated with @onlyCUDA", "no such decorator: a handle");
     }
 
     /// The vocabulary is sorted and lower case, as the lookup needs.
@@ -432,7 +449,7 @@ mod tests {
     fn the_mailmap_joins_an_old_address_to_the_proper_one() {
         let s = Salt("ab".into());
         let m = Mailmap::parse("Jane Doe <jane@new.org> <jane@old.org>\n");
-        assert_eq!(tokenize("Jane <jane@old.org>", &s, &m).0, tokenize("Jane Doe <jane@new.org>", &s, &m).0);
+        assert_eq!(tokenize("Jane <jane@old.org>", &s, &m, &BTreeSet::new()).0, tokenize("Jane Doe <jane@new.org>", &s, &m, &BTreeSet::new()).0);
     }
 
     #[test]
@@ -454,7 +471,7 @@ mod tests {
         assert_eq!(map("Someone Else", "four@old.org"), pair("Someone Else", "four@old.org"), "the entry's name must match too");
         assert_eq!(map("Nobody", "nobody@x.org"), pair("Nobody", "nobody@x.org"));
         let s = Salt("ab".into());
-        assert_eq!(tokenize("mail two@old.org", &s, &m).0, format!("mail [person:{}]", person_id(&s, "", "two@new.org")), "a bare address is mailmapped, its name kept empty");
+        assert_eq!(tokenize("mail two@old.org", &s, &m, &BTreeSet::new()).0, format!("mail [person:{}]", person_id(&s, "", "two@new.org")), "a bare address is mailmapped, its name kept empty");
     }
 
     #[test]
@@ -477,20 +494,20 @@ mod tests {
     #[test]
     fn copyright_holders_stay_as_written() {
         let s = Salt("ab".into());
-        assert_eq!(tokenize("Copyright 2024 Jane Doe", &s, &none()).0, "Copyright 2024 Jane Doe");
-        let (t, ids) = tokenize("Copyright 2024 Jane Doe <jane@x.org> and @octo\nthanks @octo", &s, &none());
+        assert_eq!(tokenize("Copyright 2024 Jane Doe", &s, &none(), &BTreeSet::new()).0, "Copyright 2024 Jane Doe");
+        let (t, ids) = tokenize("Copyright 2024 Jane Doe <jane@x.org> and @octo\nthanks @octo", &s, &none(), &BTreeSet::new());
         assert_eq!(t, format!("Copyright 2024 Jane Doe <email> and @octo\nthanks [person:{}]", person_id(&s, "", "@octo")), "the holder stays; an address never does, and joins no id");
         assert_eq!(ids.len(), 1);
-        assert_eq!(tokenize("SPDX-FileCopyrightText: 2024 Jane <j@x.org>", &s, &none()).0, "SPDX-FileCopyrightText: 2024 Jane <email>");
+        assert_eq!(tokenize("SPDX-FileCopyrightText: 2024 Jane <j@x.org>", &s, &none(), &BTreeSet::new()).0, "SPDX-FileCopyrightText: 2024 Jane <email>");
     }
 
     #[test]
     fn an_author_already_a_token_is_not_hashed_again() {
         let s = Salt("ab".into());
-        let (t, ids) = tokenize("@author Ann Lee <ann@x.org>", &s, &none());
+        let (t, ids) = tokenize("@author Ann Lee <ann@x.org>", &s, &none(), &BTreeSet::new());
         assert_eq!(t, format!("@author [person:{}]", person_id(&s, "Ann Lee", "ann@x.org")));
         assert_eq!(ids.len(), 1);
-        assert_eq!(tokenize("@author", &s, &none()).0, "@author", "no argument, nothing hashed");
-        assert_eq!(tokenize("@author <ann@x.org>", &s, &none()).0, format!("@author [person:{}]", person_id(&s, "", "ann@x.org")), "a tag is not a name");
+        assert_eq!(tokenize("@author", &s, &none(), &BTreeSet::new()).0, "@author", "no argument, nothing hashed");
+        assert_eq!(tokenize("@author <ann@x.org>", &s, &none(), &BTreeSet::new()).0, format!("@author [person:{}]", person_id(&s, "", "ann@x.org")), "a tag is not a name");
     }
 }

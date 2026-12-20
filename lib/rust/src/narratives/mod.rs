@@ -164,7 +164,7 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
             };
             let runs = runs::runs_parsed(lang, &parsed, blob);
             let mut narratives = link::narratives(input.project_id, &file, runs.runs, &facts, &salt, &mailmap);
-            let checked = check::Checked { file: &file, parsed: &parsed, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, redact: input.redact_emails };
+            let checked = check::Checked { file: &file, parsed: &parsed, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, decorators: &facts.decorators, redact: input.redact_emails };
             let tally = check::check_file(&checked, &mut narratives);
             (narratives, tally, runs.lossy)
         })

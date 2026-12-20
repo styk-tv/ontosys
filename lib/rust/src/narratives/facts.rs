@@ -2,7 +2,7 @@
 //! `graph.nt` in one pass over its lines: each file's node and doc, and each
 //! entity's span, label and doc.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
@@ -48,6 +48,10 @@ pub(crate) struct FileFacts {
 pub(crate) struct GraphFacts {
     pub project_iri: String,
     pub files: BTreeMap<String, FileFacts>,
+    /// The names the code applies as decorators (`code:hasAttribute
+    /// "@name…"`), lower-cased: each dotted name's first and last part. An
+    /// `@` word that is one of them is no person.
+    pub decorators: BTreeSet<String>,
 }
 
 /// What one subject states, of the predicates read.
@@ -69,6 +73,7 @@ impl GraphFacts {
         let mut nodes: HashMap<String, Node> = HashMap::new();
         let mut project_iri = String::new();
         let mut files = Vec::new();
+        let mut decorators = BTreeSet::new();
         for line in graph_nt.lines() {
             let Some((s, p, o)) = triple(line) else { continue };
             let Some(pred) = Pred::of(p) else { continue };
@@ -83,6 +88,7 @@ impl GraphFacts {
                 (Pred::Doc, Obj::Literal(v)) => n.doc.push(v),
                 (Pred::InFile, Obj::Iri(f)) => n.file = Some(f.to_string()),
                 (Pred::Child, Obj::Iri(c)) => n.children.push(c.to_string()),
+                (Pred::Attribute, Obj::Literal(v)) => decorators.extend(decorator_names(&v)),
                 (Pred::HasFile, Obj::Iri(f)) => {
                     project_iri = s.to_string();
                     files.push(f.to_string());
@@ -140,8 +146,20 @@ impl GraphFacts {
             f.go_groups.sort();
             out.insert(paths.remove(&iri).unwrap_or_default(), f);
         }
-        GraphFacts { project_iri, files: out }
+        GraphFacts { project_iri, files: out, decorators }
     }
+}
+
+/// A decorator's names as an `@` word could write them: the first and the
+/// last part of its dotted name, lower-cased (`@pytest.mark.parametrize(…)`:
+/// `pytest`, `parametrize`); none for an attribute that is no decorator.
+fn decorator_names(attribute: &str) -> Vec<String> {
+    let Some(rest) = attribute.strip_prefix('@') else { return Vec::new() };
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).unwrap_or(rest.len());
+    let parts: Vec<&str> = rest[..end].split('.').filter(|p| !p.is_empty()).collect();
+    let mut names: Vec<String> = parts.first().into_iter().chain(parts.last()).map(|p| p.to_lowercase()).collect();
+    names.dedup();
+    names
 }
 
 /// An entity's definitions from the lines and end lines the graph states:
@@ -188,6 +206,7 @@ enum Pred {
     InFile,
     Child,
     HasFile,
+    Attribute,
 }
 
 impl Pred {
@@ -204,6 +223,7 @@ impl Pred {
                     (EX, "endLine") | (CX, "endLine") => Pred::End,
                     (EX, "documentation") => Pred::Doc,
                     (EX, "hasFile") => Pred::HasFile,
+                    (EX, "hasAttribute") => Pred::Attribute,
                     (CODE, "inFile") | (CX, "definedIn" | "declaredIn") => Pred::InFile,
                     (CX, "hasField" | "hasMember") => Pred::Child,
                     _ => return None,
@@ -266,6 +286,21 @@ fn hex(chars: &mut std::str::Chars, n: usize) -> Option<char> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each decorator the graph states gives its first and last dotted part,
+    /// lower-cased; an attribute that is no decorator gives none.
+    #[test]
+    fn decorators_are_read_from_the_graphs_attributes() {
+        let a = "<http://example.org/code/hasAttribute>";
+        let g = GraphFacts::read(&[
+            format!("<g:f> {a} \"@staticmethod\" ."),
+            format!("<g:g> {a} \"@pytest.mark.parametrize(\\\"x\\\", [1])\" ."),
+            format!("<g:h> {a} \"@onlyCUDA\" ."),
+            format!("<g:i> {a} \"#[derive(Debug)]\" ."),
+            format!("<g:j> {a} \"@\" ."),
+        ].join("\n"));
+        assert_eq!(g.decorators.into_iter().collect::<Vec<_>>(), ["onlycuda", "parametrize", "pytest", "staticmethod"]);
+    }
 
     const P: &str = "http://example.org/data/project/p";
     const ID: &str = "https://ontosys.io/id/p";

@@ -76,7 +76,7 @@ pub(crate) fn narratives(project_id: &str, file: &FileInput, runs: Vec<Run>, fac
     let mut seen: HashMap<String, usize> = HashMap::new();
     runs.into_iter()
         .map(|run| {
-            let (text, persons) = tokenize(&run.text, salt, mailmap);
+            let (text, persons) = tokenize(&run.text, salt, mailmap, &facts.decorators);
             let hex: String = Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
             let n = seen.entry(hex.clone()).or_insert(0);
             *n += 1;
@@ -211,7 +211,7 @@ mod tests {
 
     fn facts(path: &str, entities: Vec<Entity>) -> GraphFacts {
         let file = FileFacts { iri: format!("g:{path}"), entities, ..FileFacts::default() };
-        GraphFacts { project_iri: "g:p".into(), files: [(path.to_string(), file)].into() }
+        GraphFacts { project_iri: "g:p".into(), files: [(path.to_string(), file)].into(), ..GraphFacts::default() }
     }
 
     fn input(path: &str) -> FileInput<'_> {

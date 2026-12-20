@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.20.2 — narratives: a decorator the code applies is no person
+
+- In narratives, an `@` word naming a decorator the repository's own code
+  applies (as the graph states it, `code:hasAttribute`) stays as written,
+  as `@onlyCUDA` or `@dtypes` in a test suite that defines them.
+
 ## 0.20.1 — narratives: an `@` word is a person only where one is meant
 
 - In narratives, an `@` word is hashed as a person only when it follows a

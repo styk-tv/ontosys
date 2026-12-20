@@ -50,6 +50,9 @@ pub(crate) struct Checked<'a> {
     pub held: Option<&'a FileFacts>,
     pub salt: &'a Salt,
     pub mailmap: &'a Mailmap,
+    /// The names the code applies as decorators: an `@` word that is one is
+    /// no person.
+    pub decorators: &'a BTreeSet<String>,
     /// The build redacts addresses in the graph's texts.
     pub redact: bool,
 }
@@ -104,7 +107,7 @@ pub(crate) fn check_file(c: &Checked, narratives: &mut [Narrative]) -> Tally {
         // V2: the text at the span, by the delimiter rule, people replaced
         let pieces: Vec<String> = r.tokens.iter().map(|&(s, e)| String::from_utf8_lossy(&f.blob[s..e]).into_owned()).collect();
         let raw = if r.family == Family::Docstring { pieces.iter().map(|p| docstring_text(p)).collect() } else { pieces.iter().map(|p| comment_text(p)).collect::<Vec<_>>().join("\n") };
-        let (text, persons) = tokenize(&raw, c.salt, c.mailmap);
+        let (text, persons) = tokenize(&raw, c.salt, c.mailmap, c.decorators);
         let newlines = f.blob[r.start_byte..r.end_byte].iter().filter(|&&b| b == b'\n').count();
         t.texts_checked += 1;
         if text != n.text || persons != n.persons || newlines != r.end_line - r.start_line {
@@ -440,7 +443,7 @@ mod tests {
 
     fn graph(path: &str, doc: Option<&str>, entities: Vec<Entity>) -> GraphFacts {
         let file = FileFacts { iri: format!("g:{path}"), doc: doc.map(String::from), entities, go_groups: Vec::new() };
-        GraphFacts { project_iri: "http://example.org/data/project/p".to_string(), files: [(path.to_string(), file)].into() }
+        GraphFacts { project_iri: "http://example.org/data/project/p".to_string(), files: [(path.to_string(), file)].into(), ..GraphFacts::default() }
     }
 
     fn rust_graph() -> GraphFacts {
@@ -453,7 +456,7 @@ mod tests {
         let (salt, mailmap) = (salt(&["0".repeat(40)]).unwrap(), Mailmap::parse(""));
         let mut ns = narratives("p", &file, runs(lang, file.blob).runs, facts, &salt, &mailmap);
         mutate(&mut ns);
-        let c = Checked { file: &file, parsed: file.blob, held: facts.files.get(path), salt: &salt, mailmap: &mailmap, redact: true };
+        let c = Checked { file: &file, parsed: file.blob, held: facts.files.get(path), salt: &salt, mailmap: &mailmap, decorators: &facts.decorators, redact: true };
         (check_file(&c, &mut ns), ns)
     }
 
