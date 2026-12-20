@@ -3,7 +3,11 @@
 //! ships.
 
 #[allow(dead_code)] // used once the build reads narratives
+mod delimiter;
+#[allow(dead_code)] // used once the build reads narratives
 mod git;
+#[allow(dead_code)] // used once the build reads narratives
+mod kinds;
 
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
 

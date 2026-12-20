@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.19.26 — a text without its comment syntax
+
+- Narratives (not yet a stable API): a comment's or docstring's text drops
+  only its comment syntax. A line comment loses `///`, `//!`, `//` or `#` and
+  one space; a block comment its opener, `*/` and the leading `*` of each line;
+  a docstring its prefix and quotes, its content kept raw. Every word stays,
+  and a final `\r` is part of the line ending.
+- A text's kinds come from fixed markers only, case-sensitive, at word
+  boundaries: Caution (`SAFETY:`, `WARNING:`, `Do not`, a line `# Safety` or
+  `# Panics`), Task (`TODO`, `FIXME`, `HACK`, `XXX`), Deprecated, Licence
+  (`SPDX-License-Identifier`, `Copyright`) and Generated (a line
+  `Code generated … DO NOT EDIT`).
+
 ## 0.19.25 — a reader that cannot fetch
 
 - **The narratives git reader reads partial clones without fetching.** In a
