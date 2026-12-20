@@ -83,6 +83,17 @@ names (`const a = 1, b = 2;`) `documents` each, as a list. A comment the rules l
 `unlinkedBecause`. `kind` marks a `TODO`, a `SAFETY:`, a deprecation, a licence or generated code. Names and
 addresses in a text are replaced by ids, never stored. The last line counts what was read and checked.
 
+The history is in the same file. A commit, by one person with another as co-author, is one line:
+
+```json
+{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Commit","id":"https://ontosys.io/id/shop/commit/cd73db0aee5b044c305672e9bc8415a95188ecc7","text":"Add the order total (#12)\n\nTaxes are added once, at the end.\n\nCo-authored-by: [person:840e8c624802087c]\n","subject":"Add the order total (#12)","committedAt":"2026-12-01T10:00:00+00:00","authoredBy":"https://ontosys.io/id/shop/person/abf2417cc9a47ff8","committedBy":"https://ontosys.io/id/shop/person/abf2417cc9a47ff8","coAuthoredBy":["https://ontosys.io/id/shop/person/840e8c624802087c"],"touched":["http://example.org/data/project/shop/file/orders.py"],"mentionsPerson":["https://ontosys.io/id/shop/person/840e8c624802087c"],"builtAs":"https://ontosys.io/id/shop/build/b7f1499b9fcb1fe8"}
+```
+
+The message is kept whole, with each name and address replaced by an id. A person's id is a hash of the name and
+address with a salt the repository's root commit gives, so the same person has the same id across commits and no
+text holds who it is. `touched` links the files the commit changed that the built commit still holds. Refs, merge
+requests (`mr/12` here, from the subject's `(#12)`), annotated tags and notes are lines of their own.
+
 From Rust: [build a graph](ONTOSYS.LIB.md#21-build-a-graph).
 
 ## Graph any folder

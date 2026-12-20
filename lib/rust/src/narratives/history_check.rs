@@ -695,6 +695,17 @@ mod tests {
     }
 
     #[test]
+    fn a_gitlink_the_repository_tells_git_to_ignore_is_still_listed() {
+        let (r, ids) = changes();
+        git_in(&r, &["config", "diff.ignoreSubmodules", "all"]);
+        std::fs::write(r.join(".gitmodules"), "[submodule \"sub\"]\n\tpath = sub\n\turl = ./nowhere\n\tignore = all\n").unwrap();
+        let (g, mut h) = read(&r);
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!(h.commits[&ids[4]].touched, Some(["sub".to_string()].into()));
+    }
+
+    #[test]
     fn touched_a_clone_cannot_read_is_what_git_cannot_list() {
         let (src, _) = changes();
         let shallow = clone_of(&src, &["--depth", "2"]);

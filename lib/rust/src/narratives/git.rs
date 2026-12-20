@@ -456,8 +456,9 @@ fn id_lines(ids: &[String]) -> anyhow::Result<String> {
 /// commits given, in that encoding: git writes a commit that declares it as
 /// written), raw dates, the format;
 /// with `name_status`, every path a commit changed against its first parent
-/// (a root's against nothing), without renames, external diffs or text
-/// conversion. None of them depends on the caller's configuration.
+/// (a root's against nothing), gitlinks included whatever the repository
+/// says to ignore, without renames, external diffs or text conversion.
+/// None of them depends on the caller's configuration.
 pub(crate) fn log_args(format: &str, name_status: bool, verbatim: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = ["--stdin", "-z", "--no-color", "--no-show-signature", "--no-use-mailmap", "--no-notes"].map(String::from).into();
     match verbatim {
@@ -466,7 +467,7 @@ pub(crate) fn log_args(format: &str, name_status: bool, verbatim: Option<&str>) 
     }
     args.extend(["--date=raw".to_string(), format!("--format={format}")]);
     if name_status {
-        args.extend(["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv"].map(String::from));
+        args.extend(["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"].map(String::from));
     }
     args
 }
@@ -798,7 +799,7 @@ mod tests {
     fn log_args_carry_the_fixed_options() {
         assert_eq!(log_args("%H", false, None), ["--stdin", "-z", "--no-color", "--no-show-signature", "--no-use-mailmap", "--no-notes", "--encoding=UTF-8", "--date=raw", "--format=%H"]);
         let with = log_args("@%H", true, None);
-        assert_eq!(with[9..], ["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv"]);
+        assert_eq!(with[9..], ["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"]);
         assert_eq!(log_args("%B", false, Some("Shift_JIS"))[6..], ["--no-walk=unsorted", "--encoding=Shift_JIS", "--date=raw", "--format=%B"]);
         let g = Git::open(Path::new("/r"));
         for bad in ["", "a b", "--x=1;", &"x".repeat(41)] {

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.21.0 — narratives: the repository's history
+
+- With `--narratives`, the history the local repository holds is read with
+  the built commit's texts: every commit on HEAD, the branches and the tags,
+  with its whole message, its parents and its hashed people; the people its
+  trailers name; the merge requests its message names; annotated tags'
+  messages; notes; and the files it touched. Every link is checked against
+  git's own answer before it is written. Nothing is fetched, and nothing in
+  `.git` is written. 0.20.3 to 0.20.8 added these one at a time.
+- A gitlink's changes are checked as git lists them even where the
+  repository's settings tell git to ignore submodules; they were counted as
+  failed links there.
+
 ## 0.20.8 — narratives: the files each commit touched
 
 - A commit links each file it changed that the built commit still holds:
