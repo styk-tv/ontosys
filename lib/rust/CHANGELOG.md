@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.32 — narratives checked before they are written
+
+- Narratives (not yet a stable API): `narratives::read` checks every run
+  against git and the graph before writing its lines. An independent count
+  of the file's comments must give the same runs and positions; each text
+  must be the one at its span; each link and reason must follow from its
+  rule, and a `documents` link must be held by the doc the graph attached.
+  Each doc the graph holds must be exactly the docs that document it. A
+  link that fails is not written; the totals, per method tallies and the
+  first failures are reported, and the lines must join the project.
+- Fixes: a Go method's doc names the method, never the `impl` that holds
+  it; a C comment that ends on the row its declaration starts on is that
+  code's trailing comment.
+
 ## 0.19.31 — narratives as JSON-LD lines
 
 - Narratives (not yet a stable API): written one JSON-LD object per line,

@@ -509,4 +509,18 @@ mod tests {
         let err = to_ntriples(&bad.join("\n")).unwrap_err().to_string();
         assert!(err.starts_with("narratives line 4: no @context"), "{err}");
     }
+
+    /// V4: what the lines name joins the project; a node nothing links to
+    /// it, such as a person no comment mentions, is an island.
+    #[test]
+    fn an_unlinked_person_node_is_an_island() {
+        let graph = "<http://example.org/data/project/p> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://usefulinc.com/ns/doap#Project> .\n\
+                     <http://example.org/data/project/p> <http://example.org/code/hasFile> <http://example.org/data/project/p/file/a.rs> .\n\
+                     <https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
+        let islands = |extra: &Extra| crate::closure::check(&[graph, &to_ntriples(&write_lines(&[full()], extra)).unwrap()]);
+        let joined = Extra { persons: ["abcd".to_string()].into(), ..extra() };
+        assert_eq!(islands(&joined).island_nodes(), 0, "{:?}", islands(&joined).islands);
+        let alone = islands(&extra());
+        assert_eq!((alone.island_nodes(), alone.islands.keys().map(String::as_str).collect::<Vec<_>>()), (1, vec!["https://ontosys.io/ns/code#Person"]));
+    }
 }

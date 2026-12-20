@@ -147,12 +147,13 @@ fn links(run: &Run, file: &FileInput, held: Option<&FileFacts>, file_iri: &str, 
 }
 
 /// The entity a target names: the one starting on its line, with its name
-/// for a label when both are known. Two such are a fault of the graph; the
+/// for a label when both are known; never a Go `impl` holder, which starts
+/// on its first method's line. Two such are a fault of the graph; the
 /// lowest IRI is taken, and the checker counts them.
 fn entity_at<'f>(file: &'f FileFacts, t: &Target) -> Option<&'f Entity> {
     file.entities
         .iter()
-        .filter(|e| e.start == Some(t.line))
+        .filter(|e| e.start == Some(t.line) && !e.go_impl)
         .filter(|e| match (&e.label, &t.name) {
             (Some(label), Some(name)) => label == name,
             _ => true,
@@ -256,6 +257,15 @@ mod tests {
         let n = read(&input("m.go"), vec![run(InsideBody, Plain, (6, 6), None, "in"), run(Elsewhere, Plain, (12, 12), None, "between")], &no_end);
         assert_eq!(links_of(&n[0]), [(CommentsInside, "g:impl/File/fn/Read")]);
         assert!(n[1].links.is_empty() && n[1].unlinked.is_none(), "{:?}", n[1].links);
+    }
+
+    #[test]
+    fn a_go_method_doc_names_the_method_not_its_impl_holder() {
+        let mut holder = entity("g:impl/File", None, (5, 20));
+        holder.go_impl = true;
+        let g = facts("m.go", vec![holder, entity("g:impl/File/fn/Read", Some("Read"), (5, 8))]);
+        let n = read(&input("m.go"), vec![run(Doc, Plain, (4, 4), Some((5, Some("Read"))), "Read reads.")], &g);
+        assert_eq!(links_of(&n[0]), [(Documents, "g:impl/File/fn/Read")], "the holder starts on its first method's line");
     }
 
     #[test]

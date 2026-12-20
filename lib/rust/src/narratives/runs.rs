@@ -395,6 +395,11 @@ impl<'a> File<'a> {
         if self.lang == Lang::Go {
             return (self.syn.is_decl(x) && x.start_position().row == last.end_row + 1).then_some(x);
         }
+        // A run ending on the row its declaration starts on is that code's
+        // trailing comment, never its doc, as the graph's C parser reads it.
+        if x.start_position().row <= last.end_row {
+            return None;
+        }
         let mut guards = Vec::new();
         while matches!(x.kind(), "preproc_if" | "preproc_ifdef") {
             let cond = x.child_by_field_name(if x.kind() == "preproc_if" { "condition" } else { "name" })?;
@@ -795,6 +800,8 @@ int z;
         assert_eq!(summary(&define), [(Doc, Plain, 2, 2, Some(3))], "a macro is a declaration");
         let first_inside = runs(Lang::C, b"int a;\n/* outer */\n#ifdef X\n/* inner */\nint k;\n#endif\n");
         assert_eq!(summary(&first_inside), [(Elsewhere, Plain, 2, 2, None), (Doc, Plain, 4, 4, Some(5))]);
+        let same_line = runs(Lang::C, b"int a;\n/* doc */\n/* implicit */ int k;\n");
+        assert_eq!(summary(&same_line), [(Elsewhere, Plain, 2, 3, None)], "a run that ends on its declaration's line documents nothing, as the graph reads it");
     }
 
     const TS: &str = "\

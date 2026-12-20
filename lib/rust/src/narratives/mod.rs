@@ -3,6 +3,10 @@
 //! ships.
 
 #[allow(dead_code)] // used once the build reads narratives
+mod check;
+#[allow(dead_code)] // used once the build reads narratives
+mod count;
+#[allow(dead_code)] // used once the build reads narratives
 mod delimiter;
 #[allow(dead_code)] // used once the build reads narratives
 mod facts;
@@ -24,6 +28,7 @@ mod syntax;
 #[doc(hidden)]
 pub use facts::graph_facts_summary;
 pub use jsonld::to_ntriples;
+use std::collections::BTreeMap;
 
 
 /// The IRI every narratives line names as its `@context`.
@@ -32,16 +37,112 @@ pub const CONTEXT_IRI: &str = "https://ontosys.io/ns/narratives.jsonld";
 /// The JSON-LD context served at [`CONTEXT_IRI`], as ontosys ships it.
 pub const CONTEXT: &str = include_str!("../../ontology/narratives.context.jsonld");
 
-/// The narratives of a repository's built commit (its HEAD), each linked to
-/// the graph in `graph_nt`; `None` when HEAD is unborn. Files come from the
-/// commit's tree, in the build's languages; a working file whose lines
-/// differ from its blob's is marked changed, and a blob the repository does
-/// not hold is skipped.
-pub(crate) fn narratives_of(repo: &std::path::Path, graph_nt: &str, languages: &[crate::commands::Language], project_id: &str) -> anyhow::Result<Option<Vec<link::Narrative>>> {
-    let git = git::Git::open(repo);
+/// What a build gives narratives to read: the repository and its build's
+/// identity, languages and records.
+pub struct Input<'a> {
+    pub repo: &'a std::path::Path,
+    pub project_id: &'a str,
+    /// `build.nt`'s build node.
+    pub build_iri: &'a str,
+    pub languages: &'a [crate::commands::Language],
+    pub graph_nt: &'a str,
+    pub complexity_nt: &'a str,
+    pub build_nt: &'a str,
+    /// The build redacts addresses in the graph's texts.
+    pub redact_emails: bool,
+}
+
+/// What narratives read and proved, for `build-meta.json`. Counts are keyed
+/// `lang/Position` (found, kept) or by method (verified, failed) or reason
+/// (unlinked).
+#[derive(serde::Serialize, Default, Debug, Clone, PartialEq, Eq)]
+pub struct Meta {
+    pub notes: Vec<String>,
+    pub shallow: bool,
+    pub files: usize,
+    pub blobs_missing: usize,
+    pub lossy_files: usize,
+    pub found: BTreeMap<String, usize>,
+    pub kept: BTreeMap<String, usize>,
+    pub verified: BTreeMap<String, usize>,
+    pub failed: BTreeMap<String, usize>,
+    pub unlinked: BTreeMap<String, usize>,
+    pub texts_checked: usize,
+    pub texts_differing: usize,
+    pub islands: usize,
+    /// The first failures, at most [`FIRST_FAILURES`].
+    pub first_failures: Vec<String>,
+    pub timings_ms: BTreeMap<&'static str, u128>,
+}
+
+/// How many failures `build-meta.json` lists.
+pub const FIRST_FAILURES: usize = 20;
+
+/// Narratives as written: the lines, and what was read and proved.
+pub struct Output {
+    pub jsonl: String,
+    pub meta: Meta,
+}
+
+/// The methods whose failures are links (or reasons) not written.
+const LINK_METHODS: [&str; 5] = ["documents", "precedes", "commentsInside", "unlinkedBecause", "reverse"];
+
+/// The narratives of a repository's built commit (its HEAD), checked and
+/// written as JSON-LD lines; `None` when HEAD is unborn. The lines are
+/// checked to join the project with the build's other records (V4), and the
+/// node of what was read carries every total, zeros included.
+pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
+    let Some(Checked { narratives, text_files, submodules, project_iri, mut meta }) = read_checked(input)? else { return Ok(None) };
+    let clock = std::time::Instant::now();
+    let persons = narratives.iter().flat_map(|n| n.persons.iter().cloned()).collect();
+    let failed_links: usize = LINK_METHODS.iter().filter_map(|m| meta.failed.get(*m)).sum();
+    let totals = |meta: &Meta| {
+        vec![
+            ("commentsFound", meta.found.values().sum()),
+            ("commentsKept", narratives.len()),
+            ("textsDiffering", meta.texts_differing),
+            ("linksFailed", failed_links),
+            ("unlinkedCount", meta.unlinked.values().sum()),
+            ("islands", meta.islands),
+            ("blobsMissing", meta.blobs_missing),
+            ("lossyFiles", meta.lossy_files),
+        ]
+    };
+    let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
+    let mut extra = jsonld::Extra { project_id: input.project_id.to_string(), project_iri, text_files, persons, submodules, read };
+    let lines = jsonld::write_lines(&narratives, &extra);
+    meta.timings_ms.insert("write", clock.elapsed().as_millis());
+    let clock = std::time::Instant::now();
+    meta.islands = crate::closure::check(&[input.graph_nt, input.complexity_nt, input.build_nt, &to_ntriples(&lines)?]).island_nodes();
+    extra.read.totals = totals(&meta);
+    meta.timings_ms.insert("closure", clock.elapsed().as_millis());
+    Ok(Some(Output { jsonl: jsonld::write_lines(&narratives, &extra), meta }))
+}
+
+/// A repository's narratives after V1–V3, with what the lines besides them
+/// need and what was found.
+struct Checked {
+    narratives: Vec<link::Narrative>,
+    /// The paths of the files read that the graph holds no File node for.
+    text_files: Vec<String>,
+    submodules: Vec<(String, String)>,
+    project_iri: String,
+    meta: Meta,
+}
+
+/// Reads, links and checks the narratives of the built commit's files, in
+/// the build's languages, in parallel. A working file whose lines differ
+/// from its blob's is changed; a blob the repository does not hold is
+/// counted, never fetched.
+fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
+    use rayon::prelude::*;
+    let clock = std::time::Instant::now();
+    let mut meta = Meta::default();
+    let git = git::Git::open(input.repo);
     let Some(head) = git.head()? else { return Ok(None) };
     let tree = git.tree(&head)?;
-    let files: Vec<(&git::TreeEntry, runs::Lang)> = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755")).filter_map(|e| runs::lang_of(&e.path, languages).map(|l| (e, l))).collect();
+    let submodules = tree.iter().filter(|e| e.mode == "160000").map(|e| (e.path.clone(), e.oid.clone())).collect();
+    let files: Vec<(&git::TreeEntry, runs::Lang)> = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755")).filter_map(|e| runs::lang_of(&e.path, input.languages).map(|l| (e, l))).collect();
     let mailmap_entry = tree.iter().find(|e| e.path == ".mailmap" && e.mode.starts_with("100"));
     let mut oids: Vec<String> = files.iter().map(|(e, _)| e.oid.clone()).collect();
     oids.extend(mailmap_entry.map(|e| e.oid.clone()));
@@ -49,15 +150,54 @@ pub(crate) fn narratives_of(repo: &std::path::Path, graph_nt: &str, languages: &
     let mailmap_text = mailmap_entry.and_then(|_| blobs.pop().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
     let mailmap = people::Mailmap::parse(&mailmap_text);
     let salt = people::salt(&git.roots(&head)?).ok_or_else(|| anyhow::anyhow!("{head} reaches no root commit"))?;
-    let facts = facts::GraphFacts::read(graph_nt);
-    let mut out = Vec::new();
-    for ((entry, lang), blob) in files.iter().zip(&blobs) {
-        let Some(blob) = blob else { continue };
-        let changed = std::fs::read(repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
-        let file = link::FileInput { path: &entry.path, lang: *lang, blob_oid: &entry.oid, blob, changed };
-        out.extend(link::narratives(project_id, &file, runs::runs(*lang, blob).runs, &facts, &salt, &mailmap));
+    meta.shallow = git.is_shallow()?;
+    meta.timings_ms.insert("git", clock.elapsed().as_millis());
+    let clock = std::time::Instant::now();
+    let facts = facts::GraphFacts::read(input.graph_nt);
+    anyhow::ensure!(!facts.project_iri.is_empty(), "the graph names no project; narratives link to one");
+    meta.timings_ms.insert("facts", clock.elapsed().as_millis());
+    let clock = std::time::Instant::now();
+    let present: Vec<(&git::TreeEntry, runs::Lang, &Vec<u8>)> = files.iter().zip(&blobs).filter_map(|((e, l), b)| b.as_ref().map(|b| (*e, *l, b))).collect();
+    meta.files = present.len();
+    meta.blobs_missing = files.len() - present.len();
+    let per_file: Vec<(Vec<link::Narrative>, check::Tally, bool)> = present
+        .par_iter()
+        .map(|&(entry, lang, blob)| {
+            let changed = std::fs::read(input.repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
+            let file = link::FileInput { path: &entry.path, lang, blob_oid: &entry.oid, blob, changed };
+            let runs = runs::runs(lang, blob);
+            let mut narratives = link::narratives(input.project_id, &file, runs.runs, &facts, &salt, &mailmap);
+            let checked = check::Checked { file: &file, parsed: blob, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, redact: input.redact_emails };
+            let tally = check::check_file(&checked, &mut narratives);
+            (narratives, tally, runs.lossy)
+        })
+        .collect();
+    let mut narratives = Vec::new();
+    for (ns, tally, lossy) in per_file {
+        meta.lossy_files += usize::from(lossy);
+        let add = |into: &mut BTreeMap<String, usize>, from: BTreeMap<String, usize>| from.into_iter().for_each(|(k, v)| *into.entry(k).or_default() += v);
+        add(&mut meta.found, tally.found);
+        add(&mut meta.kept, tally.kept);
+        add(&mut meta.verified, tally.verified.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        add(&mut meta.failed, tally.failed.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        meta.texts_checked += tally.texts_checked;
+        meta.texts_differing += tally.texts_differing;
+        let room = FIRST_FAILURES.saturating_sub(meta.first_failures.len());
+        meta.first_failures.extend(tally.failures.into_iter().take(room));
+        for why in ns.iter().filter_map(|n| n.unlinked) {
+            *meta.unlinked.entry(why.local().to_string()).or_default() += 1;
+        }
+        narratives.extend(ns);
     }
-    Ok(Some(out))
+    if meta.shallow {
+        meta.notes.push("the clone is shallow: its person ids differ from a full clone's".to_string());
+    }
+    if meta.blobs_missing > 0 {
+        meta.notes.push(format!("{} blobs are not in the local repository; they were not read", meta.blobs_missing));
+    }
+    meta.timings_ms.insert("files", clock.elapsed().as_millis());
+    let text_files = narratives.iter().filter(|n| !facts.files.contains_key(&n.path)).map(|n| n.path.clone()).collect();
+    Ok(Some(Checked { narratives, text_files, submodules, project_iri: facts.project_iri, meta }))
 }
 
 /// Whether a working file holds its blob's lines: the bytes are the same
@@ -70,18 +210,25 @@ fn same_lines(working: &[u8], blob: &[u8]) -> bool {
     working == blob || lf(working).eq(lf(blob))
 }
 
-/// One line per narrative of a repository, for the integration tests:
-/// `path first-last position in-file links reason`, every language read.
+/// One line per narrative of a repository, checked, for the integration
+/// tests: `path first-last position in-file links reason`, every language
+/// read; then the failures, if any.
 #[doc(hidden)]
 pub fn narratives_summary(repo: &std::path::Path, graph_nt: &str) -> anyhow::Result<String> {
     use crate::commands::Language;
     let project = facts::GraphFacts::read(graph_nt).project_iri.rsplit('/').next().unwrap_or_default().to_string();
     let all = [Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C, Language::Go];
-    let narratives = narratives_of(repo, graph_nt, &all, &project)?.unwrap_or_default();
-    Ok(narratives
+    let input = Input { repo, project_id: &project, build_iri: "", languages: &all, graph_nt, complexity_nt: "", build_nt: "", redact_emails: true };
+    let Some(checked) = read_checked(&input)? else { return Ok(String::new()) };
+    let mut out: String = checked
+        .narratives
         .iter()
         .map(|n| format!("{} {}-{} {:?} {} {:?} {:?}\n", n.path, n.run.start_line, n.run.end_line, n.run.position, n.in_file, n.links, n.unlinked))
-        .collect())
+        .collect();
+    for failure in &checked.meta.first_failures {
+        out += &format!("FAILED {failure}\n");
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -184,5 +331,61 @@ mod tests {
         assert_eq!(got, want);
     }
 
+    /// Runs git in `dir` with no user or system configuration.
+    fn git_in(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
 
+    /// A repository holding `a.rs` with `text`, committed `commits` times.
+    fn repo(dir: &std::path::Path, text: &str, commits: usize) {
+        std::fs::create_dir_all(dir).unwrap();
+        git_in(dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.rs"), text).unwrap();
+        git_in(dir, &["add", "a.rs"]);
+        for n in 0..commits {
+            git_in(dir, &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "--allow-empty", "-m", &n.to_string()]);
+        }
+    }
+
+    fn input<'a>(repo: &'a std::path::Path, graph_nt: &'a str) -> Input<'a> {
+        Input { repo, project_id: "p", build_iri: "", languages: &[crate::commands::Language::Rust], graph_nt, complexity_nt: "", build_nt: "", redact_emails: true }
+    }
+
+    #[test]
+    fn a_graph_that_names_no_project_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ontosys-narratives-noproject-{}", std::process::id()));
+        repo(&dir, "// a\n", 1);
+        let err = read(&input(&dir, "")).err().map(|e| e.to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(err.as_deref(), Some("the graph names no project; narratives link to one"));
+    }
+
+    #[test]
+    fn read_notes_shallow_clones_missing_blobs_and_failures() {
+        let base = std::env::temp_dir().join(format!("ontosys-narratives-read-{}", std::process::id()));
+        let src = base.join("src");
+        repo(&src, "/// A.\nfn f() {}\n", 2);
+        git_in(&src, &["config", "uploadpack.allowfilter", "true"]);
+        let url = format!("file://{}", src.display());
+        git_in(&base, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+        git_in(&base, &["clone", "-q", "--filter=blob:none", "--no-checkout", &url, "partial"]);
+        let (p, int) = ("http://example.org/data/project/p", "^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let f = format!("{p}/file/a.rs");
+        let graph = format!(
+            "<{p}> <http://example.org/code/hasFile> <{f}> .\n<{f}> <http://example.org/code/filePath> \"a.rs\" .\n\
+             <{f}/fn/f> <https://ontosys.io/ns/code#inFile> <{f}> .\n<{f}/fn/f> <http://example.org/code/startLine> \"2\"{int} .\n\
+             <{f}/fn/f> <http://example.org/code/endLine> \"2\"{int} .\n<{f}/fn/f> <http://example.org/code/documentation> \"B.\" .\n"
+        );
+        let shallow = read(&input(&base.join("shallow"), &graph)).unwrap().unwrap().meta;
+        let summary = narratives_summary(&base.join("shallow"), &graph).unwrap();
+        let partial = read(&input(&base.join("partial"), &graph)).unwrap().unwrap().meta;
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(shallow.shallow && shallow.notes[0].contains("shallow"), "{:?}", shallow.notes);
+        assert_eq!(shallow.failed.get("documents"), Some(&1), "the graph's doc says B., the comment A.: {:?}", shallow.first_failures);
+        assert!(summary.contains("\nFAILED documents a.rs:1 "), "{summary}");
+        assert_eq!((partial.files, partial.blobs_missing), (0, 1), "a blob the clone does not hold is counted, never fetched");
+        assert!(partial.notes.iter().any(|n| n == "1 blobs are not in the local repository; they were not read"), "{:?}", partial.notes);
+    }
 }
+

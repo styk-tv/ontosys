@@ -2,7 +2,7 @@
 //! every entity with a start line, in its file.
 
 mod common;
-use common::{every_language, read};
+use common::{build, every_language, read};
 use std::collections::BTreeSet;
 use std::{fs, path::PathBuf, process::Command};
 
@@ -113,4 +113,51 @@ fn a_repository_with_no_commit_has_no_narratives() {
     fs::create_dir_all(&repo).unwrap();
     assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
     assert_eq!(ontosys::narratives::narratives_summary(&repo, "").unwrap(), "");
+}
+
+/// Reads a built fixture's narratives as a build would: its records, its
+/// build node, every language, addresses redacted.
+fn read_built(data: &std::path::Path) -> ontosys::narratives::Output {
+    use ontosys::commands::Language;
+    let (graph, complexity, build) = (read(data, "graph.nt"), read(data, "complexity.nt"), read(data, "build.nt"));
+    let build_iri = build.lines().find_map(|l| l.strip_suffix(" <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Build> .")).unwrap().trim_matches(['<', '>']).to_string();
+    let project = build_iri.split('/').nth(4).unwrap().to_string();
+    let all = [Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C, Language::Go];
+    let repo = data.parent().unwrap().parent().unwrap();
+    let input = ontosys::narratives::Input { repo, project_id: &project, build_iri: &build_iri, languages: &all, graph_nt: &graph, complexity_nt: &complexity, build_nt: &build, redact_emails: true };
+    ontosys::narratives::read(&input).unwrap().unwrap()
+}
+
+/// A repository with each position in each language.
+fn narrated(name: &str) -> PathBuf {
+    build(name, &[
+        ("Cargo.toml", "[package]\nname = \"n\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "//! The crate.\n\n/// A point.\n#[derive(Debug)]\npub struct Point {\n    /// Across.\n    pub x: i32,\n    pub y: i32, // down\n}\n\n// Above a function.\npub fn f() -> i32 {\n    // Inside f, thanks to Ann Example <ann@example.org>.\n    1\n}\n\npub mod inner {\n    //! The inner module.\n\n    /// In inner.\n    pub fn g() {}\n}\n"),
+        ("pkg/mod.py", "\"\"\"The module.\"\"\"\n\n# Above a class.\nclass C:\n    \"\"\"The class.\"\"\"\n\n    def m(self):\n        \"\"\"The method.\"\"\"\n        # inside m\n        return 1  # trailing\n\n\ndef f():\n    # inside f\n    pass\n"),
+        ("go.mod", "module example.com/m\n\ngo 1.21\n"),
+        ("m.go", "// Package m does things.\npackage m\n\n// T is a thing.\ntype T struct {\n\t// A is a field.\n\tA int\n}\n\n// New makes a T.\n//\n//go:noinline\nfunc New() T {\n\t// inside New\n\treturn T{}\n}\n"),
+        ("web/app.ts", "// header\n\n/** Doc of A. */\nexport class A {\n  /** Doc of m. */\n  m(): number {\n    // inside m\n    return 1;\n  }\n}\n"),
+        ("web/util.js", "/** Doc of f. */\nfunction f() {\n  // inside f\n  return 1;\n}\n"),
+        ("csrc/util.c", "/* A point. */\nstruct point {\n  int x; /* across */\n  int y;\n};\n\n/* Doubles x. */\nint twice(int x) {\n  /* inside twice */\n  return x * 2;\n}\n"),
+        ("notes.md", "# Notes\n"),
+    ])
+}
+
+#[test]
+fn every_language_has_zero_failures_and_zero_islands() {
+    let out = read_built(&narrated("checked"));
+    let m = &out.meta;
+    assert!(m.failed.values().all(|&v| v == 0) && m.first_failures.is_empty(), "{:#?}", m.first_failures);
+    assert_eq!((m.islands, m.texts_differing), (0, 0), "{m:#?}");
+    assert!(m.texts_checked > 0 && m.verified["documents"] > 0 && m.verified["reverse"] > 0, "{m:#?}");
+    assert_eq!(m.found, m.kept);
+    for lang in ["rust", "python", "go", "c", "javascript", "typescript"] {
+        for position in ["Doc", "InsideBody"] {
+            assert!(m.kept.get(&format!("{lang}/{position}")).is_some_and(|&n| n > 0), "no {lang}/{position}: {:?}", m.kept);
+        }
+    }
+    let read_node = out.jsonl.lines().last().unwrap();
+    for total in ["commentsFound", "commentsKept", "textsDiffering", "linksFailed", "unlinkedCount", "islands", "blobsMissing", "lossyFiles", "shallow"] {
+        assert!(read_node.contains(&format!("\"{total}\":")), "{total} on {read_node}");
+    }
 }
