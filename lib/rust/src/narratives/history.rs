@@ -1,6 +1,7 @@
 //! History narratives: every commit on the refs narratives read (HEAD, local
 //! and remote branches, tags), its whole message, its parents and people,
-//! and the refs themselves. Read from raw objects through one cat-file
+//! the refs themselves, and the merge requests the messages name in the
+//! forms git holds. Read from raw objects through one cat-file
 //! session, walking parents here; the checker (`history_check.rs`) asks
 //! git's own commands for the same facts.
 
@@ -40,6 +41,40 @@ pub(crate) struct Ref {
     pub tip: Option<String>,
 }
 
+/// The forms a merge request takes in git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MrForm {
+    /// A squash commit whose subject ends `(#N)`.
+    SquashSubject,
+    /// A merge commit `Merge pull request #N from …`.
+    MergePullRequest,
+    /// A merge commit with a line `See merge request <path>!N`.
+    GitLabMergeRequest,
+}
+
+impl MrForm {
+    /// The form's term in the `code:` namespace.
+    pub fn local(self) -> &'static str {
+        match self {
+            MrForm::SquashSubject => "SquashSubject",
+            MrForm::MergePullRequest => "MergePullRequest",
+            MrForm::GitLabMergeRequest => "GitLabMergeRequest",
+        }
+    }
+}
+
+/// A merge request by its number: every commit that carries it, and the
+/// titles and forms they carry it in; for a merge commit, the commits its
+/// second parent brings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MergeRequest {
+    pub number: u64,
+    pub titles: BTreeSet<String>,
+    pub forms: BTreeSet<MrForm>,
+    pub merged_as: BTreeSet<String>,
+    pub includes: BTreeSet<String>,
+}
+
 /// What history narratives read.
 pub(crate) struct History {
     /// HEAD first, then the refs by name.
@@ -47,6 +82,7 @@ pub(crate) struct History {
     pub commits: BTreeMap<String, Commit>,
     /// The built commit.
     pub head: String,
+    pub mrs: BTreeMap<u64, MergeRequest>,
 }
 
 /// Every commit HEAD and the refs reach, each once, by a walk over parents
@@ -70,7 +106,81 @@ pub(crate) fn read_history(git: &Git, head: &str, salt: &Salt, mailmap: &Mailmap
         queue.extend(commit.parents.iter().cloned());
         commits.insert(id, commit);
     }
-    Ok(History { refs, commits, head: head.to_string() })
+    let mrs = merge_requests(&commits);
+    Ok(History { refs, commits, head: head.to_string(), mrs })
+}
+
+/// The merge requests the commits' messages name, by number.
+fn merge_requests(commits: &BTreeMap<String, Commit>) -> BTreeMap<u64, MergeRequest> {
+    let mut mrs: BTreeMap<u64, MergeRequest> = BTreeMap::new();
+    for c in commits.values() {
+        let Some((number, form, title)) = c.text.as_deref().and_then(mr_of) else { continue };
+        let mr = mrs.entry(number).or_insert_with(|| MergeRequest { number, ..MergeRequest::default() });
+        mr.titles.extend((!title.is_empty()).then_some(title));
+        mr.forms.insert(form);
+        mr.merged_as.insert(c.id.clone());
+        if let ([first, second, ..], false) = (&c.parents[..], form == MrForm::SquashSubject) {
+            let before = ancestors(commits, first);
+            mr.includes.extend(ancestors(commits, second).into_iter().filter(|id| !before.contains(id)));
+        }
+    }
+    mrs
+}
+
+/// A commit and every commit read that it reaches through parents.
+fn ancestors(commits: &BTreeMap<String, Commit>, from: &str) -> BTreeSet<String> {
+    let mut seen = BTreeSet::new();
+    let mut queue = vec![from.to_string()];
+    while let Some(id) = queue.pop() {
+        if let Some(c) = commits.get(&id).filter(|_| !seen.contains(&id)) {
+            queue.extend(c.parents.iter().cloned());
+            seen.insert(id);
+        }
+    }
+    seen
+}
+
+/// The merge request a message names, its form and title. A merge commit's
+/// form (`Merge pull request #N from …`, or a line `See merge request
+/// <path>!N`) wins over a subject ending `(#N)`; a merge commit's title is
+/// the first non-empty line after its subject, unless that line is the
+/// request line. A number is at most 19 digits; whitespace is ASCII.
+pub(crate) fn mr_of(text: &str) -> Option<(u64, MrForm, String)> {
+    let subject = text.split('\n').next().unwrap_or_default();
+    let title = || {
+        let line = text.split('\n').skip(1).map(str::trim_ascii).find(|l| !l.is_empty()).unwrap_or_default();
+        if line.starts_with(GITLAB) { String::new() } else { line.to_string() }
+    };
+    if let Some(rest) = subject.strip_prefix("Merge pull request #") {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if let (Some(n), true) = (number(&rest[..digits]), rest[digits..].starts_with(" from ")) {
+            return Some((n, MrForm::MergePullRequest, title()));
+        }
+    }
+    if let Some(n) = text.split('\n').map(str::trim_ascii).find_map(gitlab_number) {
+        return Some((n, MrForm::GitLabMergeRequest, title()));
+    }
+    let body = subject.trim_ascii_end().strip_suffix(')')?;
+    let hash = body.rfind("(#")?;
+    Some((number(&body[hash + 2..])?, MrForm::SquashSubject, body[..hash].trim_ascii().to_string()))
+}
+
+/// What a GitLab request line starts with.
+const GITLAB: &str = "See merge request ";
+
+/// The number in a line `See merge request <path>!N`, the path not empty and
+/// with no whitespace.
+fn gitlab_number(line: &str) -> Option<u64> {
+    let (path, n) = line.strip_prefix(GITLAB)?.rsplit_once('!')?;
+    number(n).filter(|_| !path.is_empty() && !path.contains(|c: char| c.is_ascii_whitespace()))
+}
+
+/// 1 to 19 ASCII digits as a number.
+fn number(digits: &str) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 19 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// The commit a ref names, through any tags; None for a tree or a blob.
@@ -355,5 +465,61 @@ mod tests {
         let h = read(&r, "");
         assert_eq!((h.commits[&ids[0]].text.as_deref(), h.commits[&ids[0]].lossy), (Some("Café\n"), false));
         assert_eq!((h.commits[&ids[1]].text.as_deref(), h.commits[&ids[1]].lossy), (Some("\u{FFFD}\u{FFFD}\n"), true));
+    }
+
+    #[test]
+    fn the_three_forms_and_their_near_misses() {
+        use MrForm::*;
+        assert_eq!(mr_of("Add c (#12)"), Some((12, SquashSubject, "Add c".to_string())));
+        assert_eq!(mr_of("Add c (#12)  \n\nBody (#3)\n"), Some((12, SquashSubject, "Add c".to_string())));
+        assert_eq!(mr_of("Merge pull request #7 from ann/feat\n\nFeat title\n"), Some((7, MergePullRequest, "Feat title".to_string())));
+        assert_eq!(mr_of("Merge pull request #7 from ann/feat\n"), Some((7, MergePullRequest, String::new())));
+        assert_eq!(mr_of("Merge branch 'f' into 'main'\n\nTitle\n\nSee merge request grp/proj!34\n"), Some((34, GitLabMergeRequest, "Title".to_string())));
+        assert_eq!(mr_of("Merge pull request #7 from a/b (#9)\n\nT\n"), Some((7, MergePullRequest, "T".to_string())), "a merge-commit form wins");
+        assert_eq!(mr_of("Fix (#007)"), Some((7, SquashSubject, "Fix".to_string())));
+        assert_eq!(mr_of("Merge branch 'f'\n\nSee merge request g/p!3\n"), Some((3, GitLabMergeRequest, String::new())), "the request line is no title");
+        assert_eq!(mr_of("Fix\t(#4)\r\n"), Some((4, SquashSubject, "Fix".to_string())));
+        for miss in ["Fix (#12)\u{a0}", "Fix (#12) later", "Merge pull request from x", "Merge pull request #x from y", "T\n\nSee merge request !x\n", "T\n\nSee merge request a b!3\n", "(#12345678901234567890)", "Fix (#)", "Fix #12)", ""] {
+            assert_eq!(mr_of(miss), None, "{miss:?}");
+        }
+    }
+
+    #[test]
+    fn a_merge_commit_includes_what_its_second_parent_brings() {
+        let (r, [a, f1, f2, c, m]) = merged();
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", "Squashed (#5)"]);
+        let squash = out_of(&r, &["rev-parse", "HEAD"]);
+        let h = read(&r, "");
+        let seven = &h.mrs[&7];
+        assert_eq!((seven.merged_as.iter().collect::<Vec<_>>(), &seven.includes), (vec![&m], &[f1, f2].into()));
+        assert_eq!(seven.forms, [MrForm::MergePullRequest].into());
+        assert_eq!(seven.titles, ["Feat title".to_string()].into());
+        let five = &h.mrs[&5];
+        assert_eq!((five.merged_as.iter().collect::<Vec<_>>(), five.includes.len()), (vec![&squash], 0), "a squash request includes nothing");
+        assert_eq!(h.mrs.len(), 2, "{a} and {c} are no requests");
+    }
+
+    #[test]
+    fn a_number_on_two_commits_is_one_request() {
+        let r = repo(&[("a.txt", "a\n")]);
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", "A (#5)"]);
+        let first = out_of(&r, &["rev-parse", "HEAD"]);
+        git_in(&r, &["checkout", "-q", "-b", "release", "HEAD~1"]);
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", "A (#5)\n\n(cherry picked from commit x)"]);
+        let pick = out_of(&r, &["rev-parse", "HEAD"]);
+        git_in(&r, &["checkout", "-q", "main"]);
+        let h = read(&r, "");
+        assert_eq!(h.mrs.len(), 1);
+        assert_eq!(h.mrs[&5].merged_as, [first, pick].into());
+        assert_eq!(h.mrs[&5].titles, ["A".to_string()].into());
+    }
+
+    #[test]
+    fn a_shallow_merge_includes_only_what_was_read() {
+        let (src, [_, _, f2, _, m]) = merged();
+        let dst = clone_of(&src, &["--depth", "2"]);
+        let h = read(&dst, "");
+        assert_eq!(h.mrs[&7].merged_as, [m].into());
+        assert_eq!(h.mrs[&7].includes, [f2].into(), "f1 is past the boundary");
     }
 }

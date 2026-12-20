@@ -35,7 +35,8 @@ enum Fixture {
     Inputs,
     /// A build that reads the narratives too: every position, kind and
     /// reason, a person, a Go comment group, a text file, a submodule; and
-    /// its history, three commits of which the shallow file cuts the first.
+    /// its history, three commits of which the shallow file cuts the first,
+    /// then a merge in each merge form.
     Narratives,
 }
 use Fixture::*;
@@ -323,13 +324,17 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:FileChangedSinceCommit", Narratives, "a comment in a file the working tree has changed (src/changed.rs)"),
     ("code:FileHeader", Narratives, "a plain comment opening a file (`// Code generated ...`)"),
     ("code:Generated", Narratives, "a line `Code generated ... DO NOT EDIT`"),
+    ("code:GitLabMergeRequest", Narratives, "a merge commit with `See merge request grp/proj!34`"),
     ("code:InSyntaxError", Narratives, "a doc inside a syntax error (web/broken.ts)"),
     ("code:InsideBody", Narratives, "a comment inside a function's body"),
     ("code:Licence", Narratives, "a comment with `SPDX-License-Identifier`"),
+    ("code:MergePullRequest", Narratives, "a merge commit `Merge pull request #7 from ann/feat`"),
+    ("code:MergeRequest", Narratives, "every request a commit names (#7, #12, #34)"),
     ("code:NarrativesRead", Narratives, "every build that reads the narratives"),
     ("code:NotInGraph", Narratives, "a comment in a committed file the graph does not hold (src/ignored.rs)"),
     ("code:Person", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
     ("code:Ref", Narratives, "HEAD, a branch (main)"),
+    ("code:SquashSubject", Narratives, "a subject ending `(#12)`"),
     ("code:Task", Narratives, "a comment with `TODO`"),
     ("code:TextFile", Narratives, "a committed file the graph does not hold (src/ignored.rs)"),
     ("code:Trailing", Narratives, "a comment after code on its line (`// across`)"),
@@ -347,15 +352,20 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:committedBy", Narratives, "every commit"),
     ("code:documents", Narratives, "a doc comment, a docstring, a trailing comment on a member"),
     ("code:endByte", Narratives, "every comment"),
+    ("code:form", Narratives, "every merge request"),
     ("code:gitlink", Narratives, "a gitlink (vendor/lib)"),
+    ("code:includesCommit", Narratives, "a request merged by a merge commit (#7, #34)"),
     ("code:islands", Narratives, "every build that reads the narratives"),
     ("code:kind", Narratives, "a comment with a marker (`TODO`, `SAFETY:`)"),
     ("code:linksFailed", Narratives, "every build that reads the narratives"),
     ("code:lossyFiles", Narratives, "every build that reads the narratives"),
     ("code:lossyMessages", Narratives, "every build that reads the narratives"),
     ("code:mentionsPerson", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
+    ("code:mergeRequests", Narratives, "every build that reads the narratives"),
+    ("code:mergedAs", Narratives, "every merge request"),
+    ("code:number", Narratives, "every merge request"),
     ("code:ofBuild", Narratives, "every build that reads the narratives"),
-    ("code:parent", Narratives, "a commit with a parent read (`Third (#12).`)"),
+    ("code:parent", Narratives, "a commit with a parent read (`Third (#12)`)"),
     ("code:position", Narratives, "every comment"),
     ("code:precedes", Narratives, "a plain comment on the line above a declaration"),
     ("code:refName", Narratives, "every ref"),
@@ -368,6 +378,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:submoduleNotRead", Narratives, "a gitlink (vendor/lib)"),
     ("code:textsDiffering", Narratives, "every build that reads the narratives"),
     ("code:tip", Narratives, "a ref naming a commit"),
+    ("code:title", Narratives, "a request whose commit states a title (`Feat title`, `Third`)"),
     ("code:unlinkedBecause", Narratives, "a comment linked to nothing, with its reason"),
     ("code:unlinkedCount", Narratives, "every build that reads the narratives"),
 ];
@@ -396,6 +407,7 @@ const NEVER: &[(&str, Why)] = &[
     ("code:BoundClass", Closed),
     ("code:ClaimStatus", Closed),
     ("code:CommentPosition", Closed),
+    ("code:MergeRequestForm", Closed),
     ("code:FindingKind", Closed),
     ("code:GrowthClass", Closed),
     ("code:NarrativeKind", Closed),
@@ -658,8 +670,14 @@ fn narratives() -> PathBuf {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     git(&["commit", "-q", "--allow-empty", "-m", "Second."]);
-    git(&["commit", "-q", "--allow-empty", "-m", "Third (#12)."]);
+    git(&["commit", "-q", "--allow-empty", "-m", "Third (#12)"]);
     std::fs::write(repo.join(".git/shallow"), git(&["rev-parse", "HEAD~1"]) + "\n").unwrap();
+    for (branch, message) in [("feat", "Merge pull request #7 from ann/feat\n\nFeat title"), ("g", "Merge branch 'g' into 'main'\n\nG title\n\nSee merge request grp/proj!34")] {
+        git(&["checkout", "-q", "-b", branch]);
+        git(&["commit", "-q", "--allow-empty", "-m", "On a branch."]);
+        git(&["checkout", "-q", "-"]);
+        git(&["merge", "-q", "--no-ff", branch, "-m", message]);
+    }
     std::fs::write(repo.join("src/changed.rs"), "// edited\n/// Before.\npub fn c() {}\n").unwrap();
     std::fs::write(repo.join(".gitignore"), "src/ignored.rs\n.ontosys/\n").unwrap();
     common::ontosys(&data, &["build", "--narratives"]);

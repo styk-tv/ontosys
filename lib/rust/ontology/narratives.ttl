@@ -279,3 +279,53 @@ code:lossyMessages a owl:DatatypeProperty ;
     rdfs:label "lossy messages" ;
     rdfs:comment "Messages not read exactly: bytes that are not UTF-8, or an encoding other than UTF-8 and ISO-8859-1, read with each invalid sequence replaced by U+FFFD." ;
     rdfs:range xsd:integer .
+
+code:MergeRequest a owl:Class ;
+    rdfs:label "merge request" ;
+    rdfs:comment "A merge request a commit message names in a form git holds, by its number: every commit merged as it, its titles and forms, and for a merge commit the commits its second parent brings. Its IRI is mr/<number>. Read from git alone, never from a forge." .
+
+code:MergeRequestForm a owl:Class ;
+    rdfs:label "merge request form" ;
+    rdfs:comment "How a commit message names a merge request." .
+
+code:SquashSubject a owl:NamedIndividual, code:MergeRequestForm ;
+    rdfs:label "squash subject" ;
+    rdfs:comment "A subject ending (#N), as a squash or rebase merge writes it; the title is the subject before (#N)." .
+
+code:MergePullRequest a owl:NamedIndividual, code:MergeRequestForm ;
+    rdfs:label "merge pull request" ;
+    rdfs:comment "A merge commit whose subject starts Merge pull request #N from; the title is the first non-empty line after the subject." .
+
+code:GitLabMergeRequest a owl:NamedIndividual, code:MergeRequestForm ;
+    rdfs:label "GitLab merge request" ;
+    rdfs:comment "A merge commit with a line See merge request <path>!N; the title is the first non-empty line after the subject, unless it is that line." .
+
+code:mergedAs a owl:ObjectProperty ;
+    rdfs:label "merged as" ;
+    rdfs:comment "From a merge request to a commit whose message names it; one request may be merged as several commits, such as a cherry-pick." ;
+    rdfs:range code:Commit .
+
+code:includesCommit a owl:ObjectProperty ;
+    rdfs:label "includes commit" ;
+    rdfs:comment "From a merge request merged by a merge commit to a commit its second parent reaches and its first parent does not, among the commits read; none past a shallow boundary." ;
+    rdfs:range code:Commit .
+
+code:form a owl:ObjectProperty ;
+    rdfs:label "form" ;
+    rdfs:comment "From a merge request to each form its commits name it in." ;
+    rdfs:range code:MergeRequestForm .
+
+code:number a owl:DatatypeProperty ;
+    rdfs:label "number" ;
+    rdfs:comment "A merge request's number, as its commits name it." ;
+    rdfs:range xsd:integer .
+
+code:title a owl:DatatypeProperty ;
+    rdfs:label "title" ;
+    rdfs:comment "A merge request's title as its commits state it, people replaced by their tokens; absent when no commit states one." ;
+    rdfs:range xsd:string .
+
+code:mergeRequests a owl:DatatypeProperty ;
+    rdfs:label "merge requests" ;
+    rdfs:comment "Merge request nodes written: those whose commits git's messages agree on." ;
+    rdfs:range xsd:integer .

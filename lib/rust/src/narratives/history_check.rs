@@ -1,11 +1,12 @@
 //! The checker of history narratives: each fact the extractor read from raw
 //! objects, asked again of git's own commands (`rev-list --count`, `log`,
-//! `for-each-ref`). A fact the two disagree on is removed before anything
-//! is written, and counted.
+//! `for-each-ref`, `rev-list` of a merge's range). A fact the two disagree
+//! on is removed before anything is written, and counted. Merge requests
+//! are read again from git's messages by a scan of their own.
 
 
 use super::git::Git;
-use super::history::{decode, ident, History};
+use super::history::{decode, ident, History, MrForm};
 use super::people::{person_id, tokenize, Mailmap, Salt};
 use anyhow::ensure;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +103,7 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
     let (found, listed) = (t.found, logged.len());
     t.judge("commits", found == listed, || format!("rev-list counts {found}, log lists {listed}"));
     t.kept = h.commits.len();
+    let mut requests: Vec<(String, u64, MrForm, String)> = Vec::new();
     let id_of = |(name, address): &(String, String)| {
         let (name, address) = mailmap.map(name, address);
         person_id(salt, &name, &address)
@@ -115,6 +117,9 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
             t.texts_differing += 1;
             t.failures.push(format!("text {id}"));
             (c.text, c.persons) = (None, BTreeSet::new());
+        }
+        if let Some((n, form, title)) = scan_request(text.as_bytes()) {
+            requests.push((id.clone(), n, form, title));
         }
         if !t.judge("parent", c.parents == l.parents, || format!("{id}: read {:?}, git {:?}", c.parents, l.parents)) {
             c.parents.clear();
@@ -130,6 +135,7 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
             c.committed_at = None;
         }
     }
+    check_requests(git, h, &logged, requests, &mut t)?;
     t.judge("builtAs", h.commits.contains_key(&h.head), || format!("{} is not among the commits kept", h.head));
     let peeled = git.peeled_refs()?;
     for r in h.refs.iter_mut().filter(|r| r.name != "HEAD") {
@@ -141,9 +147,99 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
     Ok(t)
 }
 
+/// What git's messages say of one merge request.
+#[derive(Default)]
+struct Said {
+    commits: BTreeSet<String>,
+    forms: BTreeSet<MrForm>,
+    titles: BTreeSet<String>,
+    includes: BTreeSet<String>,
+}
+
+/// Checks every merge request against what git's messages say: each commit
+/// it is merged as, its forms and titles, and the commits a merge includes
+/// (`rev-list` of the second parent but not the first, among the commits
+/// kept). What disagrees is removed; a request left with no commit is
+/// dropped. What git says and the extractor did not read is counted.
+fn check_requests(git: &Git, h: &mut History, logged: &BTreeMap<String, Logged>, requests: Vec<(String, u64, MrForm, String)>, t: &mut HistoryTally) -> anyhow::Result<()> {
+    let mut said: BTreeMap<u64, Said> = BTreeMap::new();
+    for (id, n, form, title) in requests {
+        let s = said.entry(n).or_default();
+        if let ([first, second, ..], false) = (&logged[&id].parents[..], form == MrForm::SquashSubject) {
+            s.includes.extend(git.range(second, first)?.into_iter().filter(|c| h.commits.contains_key(c)));
+        }
+        s.forms.insert(form);
+        s.titles.extend((!title.is_empty()).then_some(title));
+        s.commits.insert(id);
+    }
+    let none = Said::default();
+    for (n, mr) in h.mrs.iter_mut() {
+        let s = said.get(n).unwrap_or(&none);
+        let merged_as = std::mem::take(&mut mr.merged_as);
+        for id in s.commits.difference(&merged_as) {
+            t.judge("mergedAs", false, || format!("request {n}: git names {id}, not read"));
+        }
+        for id in s.includes.difference(&mr.includes) {
+            t.judge("includesCommit", false, || format!("request {n}: git includes {id}, not read"));
+        }
+        mr.merged_as = merged_as.into_iter().filter(|id| t.judge("mergedAs", s.commits.contains(id), || format!("request {n}: {id}"))).collect();
+        mr.forms.retain(|f| t.judge("form", s.forms.contains(f), || format!("request {n}: {f:?}")));
+        mr.titles.retain(|x| t.judge("title", s.titles.contains(x), || format!("request {n}: {x:?}")));
+        mr.includes.retain(|id| t.judge("includesCommit", s.includes.contains(id), || format!("request {n}: {id}")));
+    }
+    for (n, s) in said.iter().filter(|(n, _)| !h.mrs.contains_key(n)) {
+        for id in &s.commits {
+            t.judge("mergedAs", false, || format!("request {n}: git names {id}, not read"));
+        }
+    }
+    h.mrs.retain(|_, mr| !mr.merged_as.is_empty());
+    Ok(())
+}
+
+/// The merge request a message names, read again byte by byte: a subject
+/// `Merge pull request #N from …`, else a line `See merge request <path>!N`
+/// (a path with no ASCII whitespace), else a subject ending `(#N)`. The
+/// title of a merge form is the first non-empty line after the subject,
+/// unless that is the request line; the title of a subject form is the
+/// subject before `(#`. Lines are trimmed of ASCII whitespace; a number is
+/// 1 to 19 digits.
+fn scan_request(text: &[u8]) -> Option<(u64, MrForm, String)> {
+    const PULL: &[u8] = b"Merge pull request #";
+    const SEE: &[u8] = b"See merge request ";
+    let lines: Vec<&[u8]> = text.split(|&b| b == b'\n').collect();
+    let digits = |b: &[u8]| -> Option<u64> {
+        let ok = (1..=19).contains(&b.len()) && b.iter().all(u8::is_ascii_digit);
+        ok.then(|| b.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0')))
+    };
+    let owned = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let title = || match lines.iter().skip(1).map(|l| l.trim_ascii()).find(|l| !l.is_empty()) {
+        Some(l) if !l.starts_with(SEE) => owned(l),
+        _ => String::new(),
+    };
+    if let Some(rest) = lines[0].strip_prefix(PULL) {
+        let end = rest.iter().position(|b| !b.is_ascii_digit()).unwrap_or(rest.len());
+        match digits(&rest[..end]) {
+            Some(n) if rest[end..].starts_with(b" from ") => return Some((n, MrForm::MergePullRequest, title())),
+            _ => {}
+        }
+    }
+    for line in lines.iter().map(|l| l.trim_ascii()) {
+        let Some(rest) = line.strip_prefix(SEE) else { continue };
+        let Some(bang) = rest.iter().rposition(|&b| b == b'!') else { continue };
+        let path = &rest[..bang];
+        match digits(&rest[bang + 1..]) {
+            Some(n) if !path.is_empty() && !path.iter().any(u8::is_ascii_whitespace) => return Some((n, MrForm::GitLabMergeRequest, title())),
+            _ => {}
+        }
+    }
+    let subject = lines[0].trim_ascii_end().strip_suffix(b")")?;
+    let open = subject.windows(2).rposition(|w| w == b"(#")?;
+    Some((digits(&subject[open + 2..])?, MrForm::SquashSubject, owned(subject[..open].trim_ascii())))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::history::{read_history, History};
+    use super::super::history::{mr_of, read_history, History, MergeRequest, MrForm};
     use super::super::people::{salt, Mailmap, Salt};
     use super::super::git::Git;
     use super::super::testrepo::*;
@@ -244,6 +340,97 @@ mod tests {
         let t = check(&g, &mut h);
         assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
         assert_eq!((t.found, t.kept), (1, 1));
+    }
+
+    /// [`merged`]'s request 7, a squash request 5 and a GitLab merge of
+    /// request 34.
+    fn requests() -> (Repo, [String; 5], String, String) {
+        let (r, ids) = merged();
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", "Squashed (#5)"]);
+        let squash = out_of(&r, &["rev-parse", "HEAD"]);
+        git_in(&r, &["checkout", "-q", "-b", "g", &ids[0]]);
+        git_in(&r, &["commit", "-q", "--allow-empty", "-m", "G"]);
+        git_in(&r, &["checkout", "-q", "main"]);
+        git_in(&r, &["merge", "-q", "--no-ff", "g", "-m", "Merge branch 'g' into 'main'\n\nG title\n\nSee merge request grp/proj!34"]);
+        let gitlab = out_of(&r, &["rev-parse", "HEAD"]);
+        (r, ids, squash, gitlab)
+    }
+
+    #[test]
+    fn requests_are_checked_against_git() {
+        let (r, ids, squash, gitlab) = requests();
+        let (g, mut h) = read(&r);
+        let before = h.mrs.clone();
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!(h.mrs, before);
+        for method in ["mergedAs", "form", "title", "includesCommit"] {
+            assert!(t.verified.get(method).is_some_and(|&n| n > 0), "{method}: {:?}", t.verified);
+        }
+        assert_eq!((h.mrs[&5].merged_as.iter().next(), h.mrs[&34].merged_as.iter().next()), (Some(&squash), Some(&gitlab)));
+        assert_eq!(h.mrs[&34].includes.len(), 1);
+
+        let (g, mut h) = read(&r);
+        let seven = h.mrs.get_mut(&7).unwrap();
+        seven.includes.remove(&ids[1]);
+        seven.includes.insert(ids[0].clone());
+        seven.titles.insert("Wrong".into());
+        seven.forms.insert(MrForm::SquashSubject);
+        h.mrs.insert(99, MergeRequest { number: 99, merged_as: [ids[3].clone()].into(), ..MergeRequest::default() });
+        h.mrs.remove(&5);
+        h.mrs.get_mut(&34).unwrap().merged_as.clear();
+        let t = check(&g, &mut h);
+        let failed: Vec<(&str, usize)> = t.failed.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(failed, [("form", 1), ("includesCommit", 2), ("mergedAs", 3), ("title", 1)], "{:?}", t.failures);
+        assert_eq!(h.mrs.keys().collect::<Vec<_>>(), [&7], "a request with no commit left is dropped");
+        assert_eq!(h.mrs[&7], MergeRequest { includes: [ids[2].clone()].into(), ..before[&7].clone() });
+    }
+
+    #[test]
+    fn the_scan_and_the_extractor_read_requests_alike() {
+        let cases = [
+            "Add c (#12)",
+            "Add c (#12)  \n\nBody (#3)\n",
+            "Fix\t(#4)\r\n",
+            "Fix (#007)",
+            "(#5)",
+            "x (#1) (#2)",
+            "Caf\u{e9} (#3)",
+            "Merge pull request #7 from ann/feat\n\nFeat title\n",
+            "Merge pull request #7 from ann/feat\n",
+            "Merge pull request #7 from a/b (#9)\n\nT\n",
+            "Merge pull request #7 from b\n\nSee merge request a/b!5\n",
+            "Merge pull request #7 fromage (#8)",
+            "Merge pull request #12345678901234567890 from x",
+            "Merge branch 'f' into 'main'\n\nTitle\n\nSee merge request grp/proj!34\n",
+            "Merge branch 'f'\n\nSee merge request g/p!3\n",
+            "T\n  See merge request a/b!5  \n",
+            "T\n\nSee merge request a/b!\n",
+            "T\nSee merge request a/b!5x\n",
+            "T\n\nSee merge request !x\n",
+            "T\n\nSee merge request a b!3\n",
+            "Fix (#12)\u{a0}",
+            "Fix (#12) later",
+            "Merge pull request from x",
+            "Merge pull request #x from y",
+            "(#12345678901234567890)",
+            "Fix (#)",
+            "Fix #12)",
+            "",
+        ];
+        for text in cases {
+            assert_eq!(scan_request(text.as_bytes()), mr_of(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_shallow_merge_is_what_git_says() {
+        let (src, [_, _, f2, _, _]) = merged();
+        let dst = clone_of(&src, &["--depth", "2"]);
+        let (g, mut h) = read(&dst);
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!(h.mrs[&7].includes, [f2].into());
     }
 
     #[test]

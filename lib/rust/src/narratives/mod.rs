@@ -71,6 +71,8 @@ pub struct Meta {
     pub commits_found: usize,
     pub commits_kept: usize,
     pub lossy_messages: usize,
+    /// The merge requests written, after their checks.
+    pub merge_requests: usize,
     pub islands: usize,
     /// The first failures, at most [`FIRST_FAILURES`].
     pub first_failures: Vec<String>,
@@ -88,7 +90,24 @@ pub struct Output {
 
 /// The methods whose failures are links (or reasons, or history's facts)
 /// not written.
-const LINK_METHODS: [&str; 12] = ["documents", "precedes", "commentsInside", "unlinkedBecause", "reverse", "commits", "parent", "authoredBy", "committedBy", "committedAt", "tip", "builtAs"];
+const LINK_METHODS: [&str; 16] = [
+    "documents",
+    "precedes",
+    "commentsInside",
+    "unlinkedBecause",
+    "reverse",
+    "commits",
+    "parent",
+    "authoredBy",
+    "committedBy",
+    "committedAt",
+    "tip",
+    "builtAs",
+    "mergedAs",
+    "form",
+    "title",
+    "includesCommit",
+];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
 /// written as JSON-LD lines; `None` when HEAD is unborn. The lines are
@@ -115,6 +134,7 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
             ("commitsFound", meta.commits_found),
             ("commitsKept", meta.commits_kept),
             ("lossyMessages", meta.lossy_messages),
+            ("mergeRequests", meta.merge_requests),
         ]
     };
     let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
@@ -214,7 +234,7 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let clock = std::time::Instant::now();
     let mut history = history::read_history(&git, &head, &salt, &mailmap, &facts.decorators)?;
     let tally = history_check::check_history(&git, &mut history, &salt, &mailmap, &facts.decorators)?;
-    (meta.commits_found, meta.commits_kept, meta.lossy_messages) = (tally.found, tally.kept, tally.lossy);
+    (meta.commits_found, meta.commits_kept, meta.lossy_messages, meta.merge_requests) = (tally.found, tally.kept, tally.lossy, history.mrs.len());
     meta.texts_checked += tally.texts_checked;
     meta.texts_differing += tally.texts_differing;
     for (into, from) in [(&mut meta.verified, tally.verified), (&mut meta.failed, tally.failed)] {
@@ -321,7 +341,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30"}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"]}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -357,6 +377,10 @@ mod tests {
             format!("{s} <{c}refOf> <{i}project> ."),
             format!("{s} <{c}builtAs> <{i}build/1> ."),
             format!("{s} <{c}committedAt> \"2026-12-20T20:36:25+01:30\"^^<{xsd}dateTime> ."),
+            format!("{s} <{c}title> \"t\" ."),
+            format!("{s} <{c}form> <{c}SquashSubject> ."),
+            format!("{s} <{c}mergedAs> <{i}commit/3> ."),
+            format!("{s} <{c}includesCommit> <{i}commit/4> ."),
         ]
         .into_iter()
         .collect();
@@ -411,19 +435,21 @@ mod tests {
         let dir = tempfile::Builder::new().prefix("ontosys-narratives-history-").tempdir().unwrap();
         repo(dir.path(), "/// A.\nfn f() {}\n", 2);
         git_in(dir.path(), &["tag", "v1", "HEAD~1"]);
+        git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "Add b (#3)"]);
         let graph = graph_of("A.");
         let build = "<https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
         let input = Input { build_iri: "https://ontosys.io/id/p/build/7", build_nt: build, ..input(dir.path(), &graph) };
         let out = read(&input).unwrap().unwrap();
         let types: Vec<String> = out.jsonl.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
-        assert_eq!(types.iter().filter(|t| *t == "Commit").count(), 2);
+        assert_eq!(types.iter().filter(|t| *t == "Commit").count(), 3);
+        assert_eq!(types.iter().filter(|t| *t == "MergeRequest").count(), 1);
         assert_eq!(types.iter().filter(|t| *t == "Ref").count(), 3, "HEAD, main and v1");
         let m = &out.meta;
-        assert_eq!((m.commits_found, m.commits_kept, m.islands, m.failed.values().sum::<usize>()), (2, 2, 0, 0), "{:?}", m.first_failures);
-        assert!(m.verified.get("parent") == Some(&2) && m.verified.get("tip") == Some(&2), "{:?}", m.verified);
+        assert_eq!((m.commits_found, m.commits_kept, m.islands, m.failed.values().sum::<usize>()), (3, 3, 0, 0), "{:?}", m.first_failures);
+        assert!(m.verified.get("parent") == Some(&3) && m.verified.get("tip") == Some(&2) && m.verified.get("mergedAs") == Some(&1), "{:?}", m.verified);
         assert!(m.timings_ms.contains_key("history"));
         let read_node = out.jsonl.lines().last().unwrap();
-        for total in ["\"commitsFound\":2", "\"commitsKept\":2", "\"lossyMessages\":0", "\"linksFailed\":0"] {
+        for total in ["\"commitsFound\":3", "\"commitsKept\":3", "\"lossyMessages\":0", "\"mergeRequests\":1", "\"linksFailed\":0"] {
             assert!(read_node.contains(total), "{total}: {read_node}");
         }
         assert!(!out.jsonl.contains("ann@example.org") && !out.jsonl.contains("Ann Example"), "no person is written as text");

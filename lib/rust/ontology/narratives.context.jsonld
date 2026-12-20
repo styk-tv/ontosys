@@ -24,6 +24,10 @@
     "tip": { "@type": "@id" },
     "refOf": { "@type": "@id" },
     "builtAs": { "@type": "@id" },
-    "committedAt": { "@type": "http://www.w3.org/2001/XMLSchema#dateTime" }
+    "committedAt": { "@type": "http://www.w3.org/2001/XMLSchema#dateTime" },
+    "title": { "@container": "@set" },
+    "form": { "@type": "@vocab", "@container": "@set" },
+    "mergedAs": { "@type": "@id", "@container": "@set" },
+    "includesCommit": { "@type": "@id", "@container": "@set" }
   }
 }

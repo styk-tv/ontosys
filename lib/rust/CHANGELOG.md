@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.20.4 — narratives: merge requests in the forms git holds
+
+- Narratives also hold the merge requests that commit messages name: a
+  subject ending `(#N)`, a merge commit `Merge pull request #N from …`, or
+  a line `See merge request <path>!N`. Each request is one node by its
+  number, with its titles, the commits it was merged as and, for a merge
+  commit, the commits it brought in. Every fact is read again from git's
+  own messages and ranges before it is written. Nothing is asked of a
+  forge.
+
 ## 0.20.3 — narratives: the repository's commits
 
 - Narratives also hold every commit that HEAD, the local and remote

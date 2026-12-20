@@ -364,7 +364,7 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 |---|---|
 | `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
 | `-j, --jobs N` | Parallel workers (default 4) |
-| `--narratives` | Off by default. Also read the commit's comments, docs and texts, and the history of HEAD, every local and remote branch and every tag (commits with their whole messages, parents and hashed people, and the refs), into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
+| `--narratives` | Off by default. Also read the commit's comments, docs and texts, and the history of HEAD, every local and remote branch and every tag (commits with their whole messages, parents and hashed people, the refs, and the merge requests the messages name), into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
 
 **`ontosys query SPARQL`**: ask the graph a question.
 

@@ -363,6 +363,13 @@ impl Git {
         Ok(String::from_utf8(out.stdout)?.trim().parse()?)
     }
 
+    /// The commits `include` reaches that `exclude` does not (`exclude..include`).
+    pub fn range(&self, include: &str, exclude: &str) -> anyhow::Result<Vec<String>> {
+        let input = format!("{}\n^{}\n", object_id(include)?, object_id(exclude)?);
+        let out = self.run_stdin(Sub::RevList, &["--stdin"], input)?;
+        Ok(String::from_utf8(out.stdout)?.lines().map(str::to_string).collect())
+    }
+
     /// `git log` over every commit the tips reach, each in `format`, with
     /// [`log_args`]' fixed options; with `name_status`, the paths each
     /// commit changed against its first parent.
@@ -747,6 +754,17 @@ mod tests {
         assert_eq!(g.log_verbatim("%B", "UTF-8", &[]).unwrap(), b"", "no ids run no git");
         assert_eq!(peeled_line(&format!("refs/tags/t tag {0} tree {0}", "a".repeat(40))).unwrap(), ("refs/tags/t".to_string(), None));
         assert!(peeled_line("refs/heads/x commit").is_err());
+    }
+
+    #[test]
+    fn a_range_is_what_the_second_parent_brings() {
+        let (r, [_, f1, f2, c, _]) = merged();
+        let mut got = Git::open(&r).range(&f2, &c).unwrap();
+        got.sort();
+        let mut want = vec![f1, f2];
+        want.sort();
+        assert_eq!(got, want);
+        assert!(Git::open(&r).range("HEAD", &c).is_err());
     }
 
     #[test]

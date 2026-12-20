@@ -37,7 +37,8 @@ pub(crate) struct ReadNode {
 
 /// The lines of a build's narratives: text files by path, comments by file
 /// and start byte (a file's sequence), people by id, unread submodules by
-/// path, refs (HEAD first, then by name), commits by id, and what was read
+/// path, refs (HEAD first, then by name), commits by id, merge requests by
+/// number, and what was read
 /// last. Each line is one JSON object whose keys
 /// start with `@context`, `type` and `id`, the rest in a fixed order.
 pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
@@ -75,6 +76,18 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
         for c in h.commits.values() {
             let built = (c.id == h.head).then_some(read.build_iri.as_str());
             out += &line("Commit", &commit_iri(&c.id), commit(c, p, built));
+        }
+        for mr in h.mrs.values() {
+            let mut fields: Vec<(&str, Value)> = vec![("number", mr.number.into())];
+            if !mr.titles.is_empty() {
+                fields.push(("title", mr.titles.iter().map(String::as_str).collect()));
+            }
+            fields.push(("form", mr.forms.iter().map(|f| f.local()).collect()));
+            fields.push(("mergedAs", mr.merged_as.iter().map(|id| commit_iri(id)).collect()));
+            if !mr.includes.is_empty() {
+                fields.push(("includesCommit", mr.includes.iter().map(|id| commit_iri(id)).collect()));
+            }
+            out += &line("MergeRequest", instance_iri(p, "mr", &mr.number.to_string()).as_str(), fields);
         }
     }
     let mut fields: Vec<(&str, Value)> = vec![("ofBuild", read.build_iri.as_str().into()), ("shallow", read.shallow.into())];
@@ -254,7 +267,7 @@ impl<'de> serde::Deserialize<'de> for LineContext {
 mod tests {
     use super::super::kinds::Kind;
     use super::super::link::Reason;
-    use super::super::history::{Commit, History, Ref};
+    use super::super::history::{Commit, History, MergeRequest, MrForm, Ref};
     use super::super::runs::{Family, Lang, Position, Run};
     use super::*;
 
@@ -405,6 +418,7 @@ mod tests {
             ],
             commits: [(c1.clone(), stripped), (c2.clone(), commit(&c2, vec![c1.clone()]))].into(),
             head: c2,
+            mrs: Default::default(),
         }
     }
 
@@ -432,6 +446,40 @@ mod tests {
             "<https://ontosys.io/id/p/ref/refs/heads/main> <https://ontosys.io/ns/code#refName> \"refs/heads/main\" .".to_string(),
             "<https://ontosys.io/id/p/ref/refs/tags/t> <https://ontosys.io/ns/code#refOf> <http://example.org/data/project/p> .".to_string(),
             format!("<{c2}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Commit> ."),
+        ] {
+            assert!(nt.contains(&want), "{want}\n{nt}");
+        }
+    }
+
+    #[test]
+    fn merge_requests_follow_the_commits_by_number() {
+        let mut h = history();
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let request = |number, form, title: &str, includes: &[&String]| MergeRequest {
+            number,
+            titles: [title.to_string()].into_iter().filter(|t| !t.is_empty()).collect(),
+            forms: [form].into(),
+            merged_as: [c2.clone()].into(),
+            includes: includes.iter().map(|id| id.to_string()).collect(),
+        };
+        h.mrs = [(12, request(12, MrForm::SquashSubject, "Add c", &[])), (7, request(7, MrForm::MergePullRequest, "", &[&c1]))].into();
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(h), ..extra() });
+        let lines: Vec<&str> = out.lines().collect();
+        let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types[5..], ["Commit", "Commit", "MergeRequest", "MergeRequest", "NarrativesRead"]);
+        assert_eq!(keys(lines[7]).unwrap()[3..], ["number", "form", "mergedAs", "includesCommit"], "no title: {}", lines[7]);
+        assert_eq!(keys(lines[8]).unwrap()[3..], ["number", "title", "form", "mergedAs"]);
+        let nt = to_ntriples(&out).unwrap();
+        let (mr7, mr12) = ("<https://ontosys.io/id/p/mr/7>", "<https://ontosys.io/id/p/mr/12>");
+        let (c1, c2) = ("https://ontosys.io/id/p/commit/".to_string() + &c1, "https://ontosys.io/id/p/commit/".to_string() + &c2);
+        for want in [
+            format!("{mr7} <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#MergeRequest> ."),
+            format!("{mr7} <https://ontosys.io/ns/code#number> \"7\"^^<http://www.w3.org/2001/XMLSchema#integer> ."),
+            format!("{mr7} <https://ontosys.io/ns/code#form> <https://ontosys.io/ns/code#MergePullRequest> ."),
+            format!("{mr7} <https://ontosys.io/ns/code#mergedAs> <{c2}> ."),
+            format!("{mr7} <https://ontosys.io/ns/code#includesCommit> <{c1}> ."),
+            format!("{mr12} <https://ontosys.io/ns/code#title> \"Add c\" ."),
+            format!("{mr12} <https://ontosys.io/ns/code#form> <https://ontosys.io/ns/code#SquashSubject> ."),
         ] {
             assert!(nt.contains(&want), "{want}\n{nt}");
         }
