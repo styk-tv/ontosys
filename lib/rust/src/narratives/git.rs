@@ -1,15 +1,17 @@
 //! The only place narratives runs git: a reader of the committed state.
 //!
 //! Reading must never change the repository it reads: people may have
-//! uncommitted, staged or untracked work there. So only four read-only
-//! commands run ([`Sub`]: `rev-parse`, `rev-list`, `cat-file --batch`, and in
-//! a partial clone `cat-file --batch-check --batch-all-objects`), each with
-//! `--no-optional-locks`, no fsmonitor and no transport, without fetching,
-//! without prompting, and with no inherited `GIT_*` variable able to point
-//! git elsewhere. In a partial clone only the objects it holds are asked for.
+//! uncommitted, staged or untracked work there. So only six read-only
+//! commands run ([`Sub`]: `rev-parse`, `rev-list`, `cat-file --batch`, in a
+//! partial clone `cat-file --batch-check --batch-all-objects`,
+//! `for-each-ref` and `log`), each with `--no-optional-locks`,
+//! no fsmonitor and no transport, without fetching, without prompting, and
+//! with no inherited `GIT_*` variable able to point git elsewhere. Revisions
+//! reach git only as full object ids. In a partial clone only the objects it
+//! holds are asked for.
 
 use anyhow::{bail, ensure, Context};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,11 +38,15 @@ pub(crate) enum Sub {
     CatFile,
     /// The ids of every object the repository holds (a partial clone only).
     HeldObjects,
+    /// The refs and the objects they name.
+    ForEachRef,
+    /// Commits' messages, identities, dates, trailers and changed paths.
+    Log,
 }
 
 impl Sub {
     #[cfg(test)]
-    pub(crate) const ALL: [Sub; 4] = [Sub::RevParse, Sub::RevList, Sub::CatFile, Sub::HeldObjects];
+    pub(crate) const ALL: [Sub; 6] = [Sub::RevParse, Sub::RevList, Sub::CatFile, Sub::HeldObjects, Sub::ForEachRef, Sub::Log];
 
     /// The subcommand and its fixed options.
     pub(crate) fn args(self) -> &'static [&'static str] {
@@ -49,6 +55,8 @@ impl Sub {
             Sub::RevList => &["rev-list"],
             Sub::CatFile => &["cat-file", "--batch"],
             Sub::HeldObjects => &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects", "--unordered"],
+            Sub::ForEachRef => &["for-each-ref"],
+            Sub::Log => &["log"],
         }
     }
 }
@@ -66,7 +74,53 @@ pub(crate) struct TreeEntry {
 }
 
 /// An object's kind (`blob`, `tree`, `commit`, `tag`) and bytes.
-type Object = (String, Vec<u8>);
+pub(crate) type Object = (String, Vec<u8>);
+
+/// One ref narratives read: its name, the object it names and that object's
+/// kind (`commit`, `tag`, `tree` or `blob`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefEntry {
+    pub name: String,
+    pub oid: String,
+    pub kind: String,
+}
+
+/// The refs narratives read: local and remote branches, tags, and notes
+/// (for their text only). Backups, stashes, replacements, prefetches and
+/// bisection refs are not among them.
+const REF_PATTERNS: [&str; 4] = ["refs/heads", "refs/remotes", "refs/tags", "refs/notes"];
+
+/// An interactive `cat-file --batch`: one object asked, one answered, in
+/// turn, so a walk can ask for what the last answer named.
+pub(crate) struct Session<'g> {
+    /// In a partial clone, the objects it holds; only those are asked for.
+    held: Option<&'g HashSet<String>>,
+    child: std::process::Child,
+    /// Closed before the child is waited for, so git sees the end of its input.
+    input: Option<BufWriter<std::process::ChildStdin>>,
+    output: BufReader<std::process::ChildStdout>,
+}
+
+impl Session<'_> {
+    /// The object's kind and bytes; None when the repository does not hold it.
+    pub fn get(&mut self, oid: &str) -> anyhow::Result<Option<Object>> {
+        let oid = object_id(oid)?;
+        if self.held.is_some_and(|h| !h.contains(&oid.to_ascii_lowercase())) {
+            return Ok(None);
+        }
+        let input = self.input.as_mut().context("the cat-file session is closed")?;
+        writeln!(input, "{oid}")?;
+        input.flush()?;
+        Ok(read_batch(&mut self.output, &[oid.to_string()])?.pop().flatten())
+    }
+}
+
+impl Drop for Session<'_> {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        let _ = self.child.wait();
+    }
+}
 
 /// Whether a variable is one of git's own (`GIT_*`, in any case: Windows
 /// reads names without case).
@@ -99,12 +153,19 @@ impl Git {
 
     /// Runs git; a non-zero exit is an error carrying git's stderr.
     fn run(&self, sub: Sub, args: &[&str]) -> anyhow::Result<Output> {
-        let line = || [sub.args(), args].concat().join(" ");
-        let out = self.cmd(sub, args).output().with_context(|| format!("running git {}", line()))?;
-        if !out.status.success() {
-            bail!("git {} failed ({}): {}", line(), out.status, String::from_utf8_lossy(&out.stderr).trim());
-        }
-        Ok(out)
+        let out = self.cmd(sub, args).output().with_context(|| format!("running git {}", line(sub, args)))?;
+        succeeded(sub, args, out)
+    }
+
+    /// Runs git with `input` on its stdin, written while its output is read.
+    fn run_stdin(&self, sub: Sub, args: &[&str], input: String) -> anyhow::Result<Output> {
+        let mut child = self.cmd(sub, args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("running git {}", line(sub, args)))?;
+        let mut stdin = child.stdin.take().context("git's input")?;
+        let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let out = child.wait_with_output().with_context(|| format!("waiting for git {}", line(sub, args)))?;
+        // a git that stops early closes its input; its exit says more
+        let _ = writer.join();
+        succeeded(sub, args, out)
     }
 
     /// HEAD's commit; None when HEAD is unborn (no commit yet).
@@ -265,6 +326,136 @@ impl Git {
     pub fn is_shallow(&self) -> anyhow::Result<bool> {
         shallow_answer(&self.run(Sub::RevParse, &["--is-shallow-repository"])?.stdout)
     }
+
+    /// The refs narratives read, by name; a symbolic ref is left out, for
+    /// the ref it names is read itself.
+    pub fn refs(&self) -> anyhow::Result<Vec<RefEntry>> {
+        let args = [&["--format=%(objectname) %(objecttype) %(refname) %(symref)"][..], &REF_PATTERNS].concat();
+        let mut refs = parse_refs(&String::from_utf8(self.run(Sub::ForEachRef, &args)?.stdout)?)?;
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(refs)
+    }
+
+    /// The commits a shallow clone holds without their parents: the ids in
+    /// its `shallow` file, read as a plain file. Empty in a full clone.
+    pub fn shallow_commits(&self) -> anyhow::Result<BTreeSet<String>> {
+        let out = self.run(Sub::RevParse, &["--git-path", "shallow"])?;
+        let path = self.root.join(String::from_utf8(out.stdout)?.trim_end_matches('\n'));
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines().map(|l| object_id(l).map(str::to_string)).collect()
+    }
+
+    /// An interactive `cat-file --batch` on this repository.
+    pub fn session(&self) -> anyhow::Result<Session<'_>> {
+        let held = self.held()?;
+        let mut child = self.cmd(Sub::CatFile, &[]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("running git cat-file --batch")?;
+        let input = BufWriter::new(child.stdin.take().context("cat-file's input")?);
+        let output = BufReader::new(child.stdout.take().context("cat-file's output")?);
+        Ok(Session { held, child, input: Some(input), output })
+    }
+
+    /// How many commits the tips reach, by git's own walk.
+    pub fn rev_count(&self, tips: &[String]) -> anyhow::Result<usize> {
+        if tips.is_empty() {
+            return Ok(0);
+        }
+        let out = self.run_stdin(Sub::RevList, &["--count", "--stdin"], id_lines(tips)?)?;
+        Ok(String::from_utf8(out.stdout)?.trim().parse()?)
+    }
+
+    /// `git log` over every commit the tips reach, each in `format`, with
+    /// [`log_args`]' fixed options; with `name_status`, the paths each
+    /// commit changed against its first parent.
+    pub fn log(&self, format: &'static str, name_status: bool, tips: &[String]) -> anyhow::Result<Vec<u8>> {
+        if tips.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = log_args(format, name_status, None);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(self.run_stdin(Sub::Log, &args, id_lines(tips)?)?.stdout)
+    }
+
+    /// `git log` over exactly these commits, each in `format`, their text in
+    /// `encoding`: for commits that declare it, their bytes as written.
+    pub fn log_verbatim(&self, format: &'static str, encoding: &str, ids: &[String]) -> anyhow::Result<Vec<u8>> {
+        ensure!(!encoding.is_empty() && encoding.len() <= 40 && encoding.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)), "not an encoding name: {encoding:?}");
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let args = log_args(format, false, Some(encoding));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        Ok(self.run_stdin(Sub::Log, &args, id_lines(ids)?)?.stdout)
+    }
+
+    /// Each branch's, remote branch's and tag's name, and the commit it
+    /// names by git's own peeling of tags (`%(*objectname)`); None for a
+    /// tree or a blob.
+    pub fn peeled_refs(&self) -> anyhow::Result<BTreeMap<String, Option<String>>> {
+        let out = self.run(Sub::ForEachRef, &["--format=%(refname) %(objecttype) %(objectname) %(*objecttype) %(*objectname)", "refs/heads", "refs/remotes", "refs/tags"])?;
+        String::from_utf8(out.stdout)?.lines().map(peeled_line).collect()
+    }
+
+}
+
+/// A git command as one line, for messages.
+fn line(sub: Sub, args: &[&str]) -> String {
+    [sub.args(), args].concat().join(" ")
+}
+
+/// git's output when it exited zero; otherwise an error carrying its stderr.
+fn succeeded(sub: Sub, args: &[&str], out: Output) -> anyhow::Result<Output> {
+    if !out.status.success() {
+        bail!("git {} failed ({}): {}", line(sub, args), out.status, String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out)
+}
+
+/// The ids, one per line, each a full object id.
+fn id_lines(ids: &[String]) -> anyhow::Result<String> {
+    ids.iter().map(|id| object_id(id).map(|id| format!("{id}\n"))).collect()
+}
+
+/// `log`'s options: ids on stdin, NUL between commits, no colour, no
+/// signature check, no mailmap, no notes, UTF-8 (or, `verbatim`, only the
+/// commits given, in that encoding: git writes a commit that declares it as
+/// written), raw dates, the format;
+/// with `name_status`, every path a commit changed against its first parent
+/// (a root's against nothing), without renames, external diffs or text
+/// conversion. None of them depends on the caller's configuration.
+pub(crate) fn log_args(format: &str, name_status: bool, verbatim: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["--stdin", "-z", "--no-color", "--no-show-signature", "--no-use-mailmap", "--no-notes"].map(String::from).into();
+    match verbatim {
+        Some(encoding) => args.extend(["--no-walk=unsorted".to_string(), format!("--encoding={encoding}")]),
+        None => args.push("--encoding=UTF-8".to_string()),
+    }
+    args.extend(["--date=raw".to_string(), format!("--format={format}")]);
+    if name_status {
+        args.extend(["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv"].map(String::from));
+    }
+    args
+}
+
+/// `for-each-ref`'s lines, `<id> <kind> <name> <symbolic target>`; a
+/// symbolic ref is left out.
+fn parse_refs(text: &str) -> anyhow::Result<Vec<RefEntry>> {
+    let mut refs = Vec::new();
+    for line in text.lines() {
+        let [oid, kind, name, symref] = line.splitn(4, ' ').collect::<Vec<_>>()[..] else { bail!("git for-each-ref printed {line:?}") };
+        if symref.is_empty() {
+            refs.push(RefEntry { name: name.to_string(), oid: object_id(oid)?.to_string(), kind: kind.to_string() });
+        }
+    }
+    Ok(refs)
+}
+
+/// A `for-each-ref` line `<name> <kind> <id> <peeled kind> <peeled id>`:
+/// the name and the commit it names, if any.
+fn peeled_line(line: &str) -> anyhow::Result<(String, Option<String>)> {
+    match line.split(' ').collect::<Vec<_>>()[..] {
+        [name, "commit", id, "", ""] | [name, "tag", _, "commit", id] => Ok((name.to_string(), Some(object_id(id)?.to_string()))),
+        [name, _, _, _, _] => Ok((name.to_string(), None)),
+        _ => bail!("git for-each-ref printed {line:?}"),
+    }
 }
 
 /// `rev-parse --git-path <a> --git-path <b>`'s answer: two paths, each from
@@ -357,99 +548,9 @@ fn read_batch(mut rd: impl BufRead, oids: &[String]) -> anyhow::Result<Vec<Optio
 
 #[cfg(test)]
 mod tests {
+    use super::super::testrepo::*;
     use super::*;
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::time::SystemTime;
-
-    /// A repository in a fresh folder under the system's temp folder, removed
-    /// when dropped; it reads as the folder's path.
-    struct Repo(tempfile::TempDir);
-
-    impl std::ops::Deref for Repo {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            self.0.path()
-        }
-    }
-
-    /// git for the test fixtures, at a fixed date, untouched by the caller's
-    /// environment and hooks.
-    fn git_in(dir: &Path, args: &[&str]) {
-        let mut c = std::process::Command::new("git");
-        for (k, _) in std::env::vars_os().filter(|(k, _)| is_git_variable(k)) {
-            c.env_remove(k);
-        }
-        c.arg("-C").arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"])
-            .args(args)
-            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
-            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
-        let out = c.output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
-
-    fn init() -> Repo {
-        let r = Repo(tempfile::Builder::new().prefix("ontosys-git-").tempdir_in(std::env::temp_dir()).unwrap());
-        git_in(&r, &["init", "-q"]);
-        git_in(&r, &["config", "maintenance.auto", "false"]);
-        git_in(&r, &["config", "gc.auto", "0"]);
-        r
-    }
-
-    fn commit(r: &Path) {
-        git_in(r, &["add", "-A"]);
-        git_in(r, &["commit", "-q", "--no-verify", "-m", "fixture"]);
-    }
-
-    /// A repository holding these files in one commit.
-    fn repo(files: &[(&str, &str)]) -> Repo {
-        let r = init();
-        for (path, text) in files {
-            std::fs::write(r.join(path), text).unwrap();
-        }
-        commit(&r);
-        r
-    }
-
-    /// Every path under `dir`, folders included, with its length and mtime.
-    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u64, SystemTime)> {
-        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (u64, SystemTime)>) {
-            for e in std::fs::read_dir(dir).unwrap() {
-                let p = e.unwrap().path();
-                let m = std::fs::symlink_metadata(&p).unwrap();
-                out.insert(p.strip_prefix(root).unwrap().to_path_buf(), (m.len(), m.modified().unwrap()));
-                if m.is_dir() {
-                    walk(root, &p, out);
-                }
-            }
-        }
-        let mut out = BTreeMap::new();
-        walk(dir, dir, &mut out);
-        out
-    }
-
-    /// git's answer, trimmed, for the test fixtures.
-    fn out_of(dir: &Path, args: &[&str]) -> String {
-        let mut c = std::process::Command::new("git");
-        for (k, _) in std::env::vars_os().filter(|(k, _)| is_git_variable(k)) {
-            c.env_remove(k);
-        }
-        let out = c.arg("-C").arg(dir).args(args).output().unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
-    }
-
-    /// A partial clone of `src` with this filter, nothing checked out.
-    fn partial_clone(src: &Path, filter: &str) -> Repo {
-        let dst = Repo(tempfile::Builder::new().prefix("ontosys-git-partial-").tempdir_in(std::env::temp_dir()).unwrap());
-        git_in(src, &["config", "uploadpack.allowFilter", "true"]);
-        let url = format!("file://{}", src.display());
-        git_in(&dst, &["clone", "-q", "--no-checkout", &format!("--filter={filter}"), &url, "."]);
-        git_in(&dst, &["config", "maintenance.auto", "false"]);
-        git_in(&dst, &["config", "gc.auto", "0"]);
-        dst
-    }
+    use std::path::Path;
 
     /// In a blobless clone the reader reads the blobs the clone holds and
     /// reports the others missing. It never fetches: nothing under `.git`
@@ -547,21 +648,138 @@ mod tests {
         assert!(c.get_envs().any(|(k, v)| k == "ONTOSYS_KEPT" && v == Some(std::ffi::OsStr::new("1"))), "other variables are kept");
     }
 
-    /// The reader runs four git commands and no other: each named by its
-    /// own variant, never by a free string.
+    /// The reader runs six git commands and no other, each named by its
+    /// own variant, never by a free string, and none of them writes.
     #[test]
-    fn the_reader_runs_only_its_four_commands() {
+    fn the_closed_set_is_six_read_only_commands() {
         let table: Vec<(Sub, &[&str])> = Sub::ALL.iter().map(|s| (*s, s.args())).collect();
-        let want: [(Sub, &[&str]); 4] = [
+        let want: [(Sub, &[&str]); 6] = [
             (Sub::RevParse, &["rev-parse"]),
             (Sub::RevList, &["rev-list"]),
             (Sub::CatFile, &["cat-file", "--batch"]),
             (Sub::HeldObjects, &["cat-file", "--batch-check=%(objectname)", "--batch-all-objects", "--unordered"]),
+            (Sub::ForEachRef, &["for-each-ref"]),
+            (Sub::Log, &["log"]),
         ];
         assert_eq!(table, want);
+        for s in Sub::ALL {
+            assert!(!s.args().iter().any(|a| ["--write", "fetch", "gc", "update", "add", "-w"].contains(a)), "{s:?}");
+        }
         let c = Git::open(Path::new("/r")).cmd(Sub::RevList, &["x"]);
         let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never", "-C", "/r", "rev-list", "x"]);
+    }
+
+    #[test]
+    fn refs_leave_out_symbolic_backup_and_stash_refs() {
+        let (r, main, feat) = refs_fixture();
+        let refs = Git::open(&r).refs().unwrap();
+        let names: Vec<&str> = refs.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["refs/heads/feat", "refs/heads/main", "refs/notes/commits", "refs/remotes/origin/main", "refs/tags/a", "refs/tags/l"]);
+        let kind = |n: &str| refs.iter().find(|e| e.name == n).map(|e| (e.kind.as_str(), e.oid.clone())).unwrap();
+        assert_eq!(kind("refs/tags/l"), ("commit", main[0].clone()));
+        assert_eq!(kind("refs/heads/feat"), ("commit", feat));
+        assert_eq!(kind("refs/tags/a").0, "tag");
+    }
+
+    #[test]
+    fn a_ref_line_git_did_not_write_is_refused() {
+        assert_eq!(parse_refs("").unwrap(), []);
+        assert!(parse_refs("abc commit").is_err());
+        assert!(parse_refs(&format!("{} commit refs/heads/x ", "z".repeat(40))).is_err());
+    }
+
+    #[test]
+    fn a_session_answers_each_object_in_turn() {
+        let r = repo(&[("a.txt", "a\n")]);
+        let head = out_of(&r, &["rev-parse", "HEAD"]);
+        let tree = out_of(&r, &["rev-parse", "HEAD^{tree}"]);
+        let g = Git::open(&r);
+        let mut s = g.session().unwrap();
+        let first = s.get(&head).unwrap();
+        assert_eq!(first.as_ref().map(|o| o.0.as_str()), Some("commit"));
+        assert_eq!(s.get(&tree).unwrap().map(|o| o.0), Some("tree".to_string()));
+        assert_eq!(s.get(&"0".repeat(40)).unwrap(), None);
+        assert_eq!(s.get(&head).unwrap(), first, "the same bytes the second time");
+        assert!(s.get("HEAD").is_err(), "only a full id reaches git");
+    }
+
+    #[test]
+    fn a_session_in_a_partial_clone_asks_only_for_what_it_holds() {
+        let src = repo(&[("a.rs", "// a\n")]);
+        let dst = partial_clone(&src, "blob:none");
+        let blob = out_of(&src, &["rev-parse", "HEAD:a.rs"]);
+        let before = snapshot(&dst.join(".git"));
+        let g = Git::open(&dst);
+        let mut s = g.session().unwrap();
+        assert_eq!(s.get(&blob).unwrap(), None);
+        assert!(s.get(&g.head().unwrap().unwrap()).unwrap().is_some());
+        drop(s);
+        assert_eq!(snapshot(&dst.join(".git")), before, "nothing fetched");
+    }
+
+    #[test]
+    fn many_tips_go_on_stdin() {
+        let (r, ids) = chain();
+        let lines: String = (0..3000).map(|n| format!("create refs/heads/b{n} {}\n", ids[n % 3])).collect();
+        git_stdin(&r, &["update-ref", "--stdin"], &lines);
+        let g = Git::open(&r);
+        let tips: Vec<String> = g.refs().unwrap().into_iter().map(|e| e.oid).collect();
+        assert_eq!(tips.len(), 3001);
+        assert_eq!(g.rev_count(&tips).unwrap(), 3);
+        assert_eq!(g.rev_count(&[]).unwrap(), 0);
+        assert!(g.rev_count(&["HEAD".to_string()]).is_err(), "only full ids reach git");
+        let log = g.log("%H", false, &tips).unwrap();
+        assert_eq!(log.split(|&b| b == 0).filter(|c| !c.is_empty()).count(), 3);
+        assert_eq!(g.log("%H", false, &[]).unwrap(), b"");
+    }
+
+    #[test]
+    fn log_args_carry_the_fixed_options() {
+        assert_eq!(log_args("%H", false, None), ["--stdin", "-z", "--no-color", "--no-show-signature", "--no-use-mailmap", "--no-notes", "--encoding=UTF-8", "--date=raw", "--format=%H"]);
+        let with = log_args("@%H", true, None);
+        assert_eq!(with[9..], ["--name-status", "--no-renames", "--no-relative", "--root", "--diff-merges=first-parent", "--no-ext-diff", "--no-textconv"]);
+        assert_eq!(log_args("%B", false, Some("Shift_JIS"))[6..], ["--no-walk=unsorted", "--encoding=Shift_JIS", "--date=raw", "--format=%B"]);
+        let g = Git::open(Path::new("/r"));
+        for bad in ["", "a b", "--x=1;", &"x".repeat(41)] {
+            assert!(g.log_verbatim("%B", bad, &[]).is_err(), "{bad:?}");
+        }
+        assert_eq!(g.log_verbatim("%B", "UTF-8", &[]).unwrap(), b"", "no ids run no git");
+        assert_eq!(peeled_line(&format!("refs/tags/t tag {0} tree {0}", "a".repeat(40))).unwrap(), ("refs/tags/t".to_string(), None));
+        assert!(peeled_line("refs/heads/x commit").is_err());
+    }
+
+    #[test]
+    fn log_reads_messages_and_name_status() {
+        let (r, [a, _, _, _, m]) = merged();
+        let g = Git::open(&r);
+        let bodies = g.log("%H%x00%B", false, std::slice::from_ref(&m)).unwrap();
+        let text = String::from_utf8(bodies).unwrap();
+        assert!(text.contains(&format!("{m}\0Merge pull request #7 from ann/feat\n\nFeat title\n")), "{text:?}");
+        let names = String::from_utf8(g.log("@%H", true, std::slice::from_ref(&m)).unwrap()).unwrap();
+        let after = |id: &str| names.split('@').find(|c| c.starts_with(id)).unwrap().to_string();
+        assert_eq!(after(&m), format!("{m}\0\nA\0f1.txt\0A\0f2.txt\0"), "a merge lists what its first parent lacks");
+        assert_eq!(after(&a), format!("{a}\0\nA\0a.txt\0"), "a root lists its files as added");
+    }
+
+    #[test]
+    fn a_signed_commits_bytes_come_back_as_written() {
+        let r = repo(&[("a.txt", "a\n")]);
+        let tree = out_of(&r, &["rev-parse", "HEAD^{tree}"]);
+        let bytes = format!("tree {tree}\nauthor Ann Example <ann@example.org> 1797793585 +0130\ncommitter Ann Example <ann@example.org> 1797793585 +0130\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n iQEz\n -----END PGP SIGNATURE-----\n\nSigned.\n");
+        let id = raw_commit(&r, &bytes);
+        let g = Git::open(&r);
+        assert_eq!(g.session().unwrap().get(&id).unwrap(), Some(("commit".to_string(), bytes.into_bytes())));
+    }
+
+    #[test]
+    fn the_shallow_file_is_read_not_written() {
+        let (src, ids) = chain();
+        let dst = clone_of(&src, &["--depth", "1"]);
+        let before = (snapshot(&src.join(".git")), snapshot(&dst.join(".git")));
+        assert_eq!(Git::open(&dst).shallow_commits().unwrap(), [ids[2].clone()].into());
+        assert_eq!(Git::open(&src).shallow_commits().unwrap(), Default::default());
+        assert_eq!((snapshot(&src.join(".git")), snapshot(&dst.join(".git"))), before);
     }
 
     #[test]

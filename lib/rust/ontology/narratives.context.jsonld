@@ -17,6 +17,13 @@
     "mentionsPerson": { "@type": "@id", "@container": "@set" },
     "sameRunAs": { "@type": "@id" },
     "ofBuild": { "@type": "@id" },
-    "submoduleNotRead": { "@type": "@id" }
+    "submoduleNotRead": { "@type": "@id" },
+    "parent": { "@type": "@id", "@container": "@set" },
+    "authoredBy": { "@type": "@id" },
+    "committedBy": { "@type": "@id" },
+    "tip": { "@type": "@id" },
+    "refOf": { "@type": "@id" },
+    "builtAs": { "@type": "@id" },
+    "committedAt": { "@type": "http://www.w3.org/2001/XMLSchema#dateTime" }
   }
 }

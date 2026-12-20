@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.3 — narratives: the repository's commits
+
+- Narratives also hold every commit that HEAD, the local and remote
+  branches and the tags reach, each with its whole message, its parents,
+  its committer date and its author and committer (hashed, like every
+  person), and the refs that name them. Each fact is checked against git's
+  own answer before it is written. Stashes, backups and replaced objects
+  are not read.
+
 ## 0.20.2 — narratives: a decorator the code applies is no person
 
 - In narratives, an `@` word naming a decorator the repository's own code

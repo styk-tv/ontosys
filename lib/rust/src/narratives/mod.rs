@@ -7,12 +7,16 @@ mod count;
 mod delimiter;
 mod facts;
 mod git;
+mod history;
+mod history_check;
 mod jsonld;
 mod kinds;
 mod link;
 mod people;
 mod runs;
 mod syntax;
+#[cfg(test)]
+mod testrepo;
 
 #[doc(hidden)]
 pub use facts::graph_facts_summary;
@@ -62,6 +66,11 @@ pub struct Meta {
     pub unlinked: BTreeMap<String, usize>,
     pub texts_checked: usize,
     pub texts_differing: usize,
+    /// The commits git's own walk reaches from HEAD and the refs read, and
+    /// those written.
+    pub commits_found: usize,
+    pub commits_kept: usize,
+    pub lossy_messages: usize,
     pub islands: usize,
     /// The first failures, at most [`FIRST_FAILURES`].
     pub first_failures: Vec<String>,
@@ -77,17 +86,21 @@ pub struct Output {
     pub meta: Meta,
 }
 
-/// The methods whose failures are links (or reasons) not written.
-const LINK_METHODS: [&str; 5] = ["documents", "precedes", "commentsInside", "unlinkedBecause", "reverse"];
+/// The methods whose failures are links (or reasons, or history's facts)
+/// not written.
+const LINK_METHODS: [&str; 12] = ["documents", "precedes", "commentsInside", "unlinkedBecause", "reverse", "commits", "parent", "authoredBy", "committedBy", "committedAt", "tip", "builtAs"];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
 /// written as JSON-LD lines; `None` when HEAD is unborn. The lines are
 /// checked to join the project with the build's other records (V4), and the
 /// node of what was read carries every total, zeros included.
 pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
-    let Some(Checked { narratives, text_files, submodules, project_iri, mut meta }) = read_checked(input)? else { return Ok(None) };
+    let Some(Checked { narratives, text_files, submodules, project_iri, history, mut meta }) = read_checked(input)? else { return Ok(None) };
     let clock = std::time::Instant::now();
-    let persons = narratives.iter().flat_map(|n| n.persons.iter().cloned()).collect();
+    let mut persons: std::collections::BTreeSet<String> = narratives.iter().flat_map(|n| n.persons.iter().cloned()).collect();
+    for c in history.commits.values() {
+        persons.extend(c.persons.iter().chain(&c.author).chain(&c.committer).cloned());
+    }
     let failed_links: usize = LINK_METHODS.iter().filter_map(|m| meta.failed.get(*m)).sum();
     let totals = |meta: &Meta| {
         vec![
@@ -99,10 +112,13 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
             ("islands", meta.islands),
             ("blobsMissing", meta.blobs_missing),
             ("lossyFiles", meta.lossy_files),
+            ("commitsFound", meta.commits_found),
+            ("commitsKept", meta.commits_kept),
+            ("lossyMessages", meta.lossy_messages),
         ]
     };
     let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
-    let mut extra = jsonld::Extra { project_id: input.project_id.to_string(), project_iri, text_files, persons, submodules, read };
+    let mut extra = jsonld::Extra { project_id: input.project_id.to_string(), project_iri, text_files, persons, submodules, read, history: Some(history) };
     let lines = jsonld::write_lines(&narratives, &extra);
     meta.timings_ms.insert("write", clock.elapsed().as_millis());
     let clock = std::time::Instant::now();
@@ -120,6 +136,8 @@ struct Checked {
     text_files: Vec<String>,
     submodules: Vec<(String, String)>,
     project_iri: String,
+    /// The commits and refs, after their checks.
+    history: history::History,
     meta: Meta,
 }
 
@@ -193,8 +211,20 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
         meta.notes.push(format!("{} blobs are not in the local repository; they were not read", meta.blobs_missing));
     }
     meta.timings_ms.insert("files", clock.elapsed().as_millis());
+    let clock = std::time::Instant::now();
+    let mut history = history::read_history(&git, &head, &salt, &mailmap, &facts.decorators)?;
+    let tally = history_check::check_history(&git, &mut history, &salt, &mailmap, &facts.decorators)?;
+    (meta.commits_found, meta.commits_kept, meta.lossy_messages) = (tally.found, tally.kept, tally.lossy);
+    meta.texts_checked += tally.texts_checked;
+    meta.texts_differing += tally.texts_differing;
+    for (into, from) in [(&mut meta.verified, tally.verified), (&mut meta.failed, tally.failed)] {
+        from.into_iter().for_each(|(k, v)| *into.entry(k.to_string()).or_default() += v);
+    }
+    let room = FIRST_FAILURES.saturating_sub(meta.first_failures.len());
+    meta.first_failures.extend(tally.failures.into_iter().take(room));
+    meta.timings_ms.insert("history", clock.elapsed().as_millis());
     let text_files = narratives.iter().filter(|n| !facts.files.contains_key(&n.path)).map(|n| n.path.clone()).collect();
-    Ok(Some(Checked { narratives, text_files, submodules, project_iri: facts.project_iri, meta }))
+    Ok(Some(Checked { narratives, text_files, submodules, project_iri: facts.project_iri, history, meta }))
 }
 
 /// Whether a working file holds its blob's lines: the bytes are the same
@@ -291,7 +321,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub"}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30"}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -320,6 +350,13 @@ mod tests {
             format!("{s} <{c}sameRunAs> <{i}narrative/a.rs/2> ."),
             format!("{s} <{c}ofBuild> <{i}build/1> ."),
             format!("{s} <{c}submoduleNotRead> <{i}file/sub> ."),
+            format!("{s} <{c}parent> <{i}commit/1> ."),
+            format!("{s} <{c}authoredBy> <{i}person/a> ."),
+            format!("{s} <{c}committedBy> <{i}person/b> ."),
+            format!("{s} <{c}tip> <{i}commit/2> ."),
+            format!("{s} <{c}refOf> <{i}project> ."),
+            format!("{s} <{c}builtAs> <{i}build/1> ."),
+            format!("{s} <{c}committedAt> \"2026-12-20T20:36:25+01:30\"^^<{xsd}dateTime> ."),
         ]
         .into_iter()
         .collect();
@@ -355,6 +392,42 @@ mod tests {
         let err = read(&input(&dir, "")).err().map(|e| e.to_string());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(err.as_deref(), Some("the graph names no project; narratives link to one"));
+    }
+
+    /// The project's graph for `a.rs` holding `f`, documented `doc`.
+    fn graph_of(doc: &str) -> String {
+        let (p, int) = ("http://example.org/data/project/p", "^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let f = format!("{p}/file/a.rs");
+        format!(
+            "<{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://usefulinc.com/ns/doap#Project> .\n\
+             <{p}> <http://example.org/code/hasFile> <{f}> .\n<{f}> <http://example.org/code/filePath> \"a.rs\" .\n\
+             <{f}/fn/f> <https://ontosys.io/ns/code#inFile> <{f}> .\n<{f}/fn/f> <http://example.org/code/startLine> \"2\"{int} .\n\
+             <{f}/fn/f> <http://example.org/code/endLine> \"2\"{int} .\n<{f}/fn/f> <http://example.org/code/documentation> \"{doc}\" .\n"
+        )
+    }
+
+    #[test]
+    fn history_lines_join_the_project() {
+        let dir = tempfile::Builder::new().prefix("ontosys-narratives-history-").tempdir().unwrap();
+        repo(dir.path(), "/// A.\nfn f() {}\n", 2);
+        git_in(dir.path(), &["tag", "v1", "HEAD~1"]);
+        let graph = graph_of("A.");
+        let build = "<https://ontosys.io/id/p/build/7> <http://example.org/code/ofProject> <http://example.org/data/project/p> .\n";
+        let input = Input { build_iri: "https://ontosys.io/id/p/build/7", build_nt: build, ..input(dir.path(), &graph) };
+        let out = read(&input).unwrap().unwrap();
+        let types: Vec<String> = out.jsonl.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types.iter().filter(|t| *t == "Commit").count(), 2);
+        assert_eq!(types.iter().filter(|t| *t == "Ref").count(), 3, "HEAD, main and v1");
+        let m = &out.meta;
+        assert_eq!((m.commits_found, m.commits_kept, m.islands, m.failed.values().sum::<usize>()), (2, 2, 0, 0), "{:?}", m.first_failures);
+        assert!(m.verified.get("parent") == Some(&2) && m.verified.get("tip") == Some(&2), "{:?}", m.verified);
+        assert!(m.timings_ms.contains_key("history"));
+        let read_node = out.jsonl.lines().last().unwrap();
+        for total in ["\"commitsFound\":2", "\"commitsKept\":2", "\"lossyMessages\":0", "\"linksFailed\":0"] {
+            assert!(read_node.contains(total), "{total}: {read_node}");
+        }
+        assert!(!out.jsonl.contains("ann@example.org") && !out.jsonl.contains("Ann Example"), "no person is written as text");
+        assert_eq!(read(&input).unwrap().unwrap().jsonl, out.jsonl, "the same state, the same bytes");
     }
 
     #[test]

@@ -206,3 +206,76 @@ code:lossyFiles a owl:DatatypeProperty ;
     rdfs:label "lossy files" ;
     rdfs:comment "Files whose bytes are not all UTF-8; their texts were read with each invalid sequence replaced by U+FFFD." ;
     rdfs:range xsd:integer .
+
+# ---- History ----------------------------------------------------------------
+
+code:Commit a owl:Class ;
+    rdfs:label "commit" ;
+    rdfs:comment "A commit on a ref narratives read (HEAD, a local or remote branch, a tag): its whole message as code:text, its first line as code:subject, its parents, people and committer date. Its IRI is commit/<id>. Not the build's code:commit, which states HEAD's id on the build node." .
+
+code:Ref a owl:Class ;
+    rdfs:label "ref" ;
+    rdfs:comment "HEAD, a local or remote branch or a tag: its name and the commit it names after tags are peeled. Its IRI is ref/<name>. Symbolic refs, backups, stashes, replacements, prefetches and bisection refs are not read." .
+
+code:parent a owl:ObjectProperty ;
+    rdfs:label "parent" ;
+    rdfs:comment "From a commit to a parent it names, in the commit's order; none for a shallow boundary, whose parents the clone does not hold." ;
+    rdfs:range code:Commit .
+
+code:authoredBy a owl:ObjectProperty ;
+    rdfs:label "authored by" ;
+    rdfs:comment "From a commit to its author, hashed after the repository's .mailmap." ;
+    rdfs:range code:Person .
+
+code:committedBy a owl:ObjectProperty ;
+    rdfs:label "committed by" ;
+    rdfs:comment "From a commit to its committer, hashed after the repository's .mailmap." ;
+    rdfs:range code:Person .
+
+code:tip a owl:ObjectProperty ;
+    rdfs:label "tip" ;
+    rdfs:comment "From a ref to the commit it names, through any tags; absent when it names a tree or a blob." ;
+    rdfs:range code:Commit .
+
+code:refOf a owl:ObjectProperty ;
+    rdfs:label "ref of" ;
+    rdfs:comment "From a ref to the project whose repository holds it." .
+
+code:builtAs a owl:ObjectProperty ;
+    rdfs:label "built as" ;
+    rdfs:comment "From the commit whose tree the build read (HEAD) to the build." .
+
+code:subject a owl:DatatypeProperty ;
+    rdfs:label "subject" ;
+    rdfs:comment "A commit message's first line, people replaced by their tokens as in code:text." ;
+    rdfs:range xsd:string .
+
+code:committedAt a owl:DatatypeProperty ;
+    rdfs:label "committed at" ;
+    rdfs:comment "The committer's date, with the offset the commit records (+00:00 for UTC)." ;
+    rdfs:range xsd:dateTime .
+
+code:refName a owl:DatatypeProperty ;
+    rdfs:label "ref name" ;
+    rdfs:comment "A ref's full name, such as refs/heads/main, or HEAD." ;
+    rdfs:range xsd:string .
+
+code:shallowBoundary a owl:DatatypeProperty ;
+    rdfs:label "shallow boundary" ;
+    rdfs:comment "True on a commit whose parents a shallow clone does not hold; stated only when true." ;
+    rdfs:range xsd:boolean .
+
+code:commitsFound a owl:DatatypeProperty ;
+    rdfs:label "commits found" ;
+    rdfs:comment "Commits git's own walk (rev-list --count) reaches from HEAD and the refs read." ;
+    rdfs:range xsd:integer .
+
+code:commitsKept a owl:DatatypeProperty ;
+    rdfs:label "commits kept" ;
+    rdfs:comment "Commit nodes written: those read and listed by git." ;
+    rdfs:range xsd:integer .
+
+code:lossyMessages a owl:DatatypeProperty ;
+    rdfs:label "lossy messages" ;
+    rdfs:comment "Messages not read exactly: bytes that are not UTF-8, or an encoding other than UTF-8 and ISO-8859-1, read with each invalid sequence replaced by U+FFFD." ;
+    rdfs:range xsd:integer .

@@ -34,7 +34,8 @@ enum Fixture {
     /// A second build that reads a claims file and a cost overlay.
     Inputs,
     /// A build that reads the narratives too: every position, kind and
-    /// reason, a person, a Go comment group, a text file, a submodule.
+    /// reason, a person, a Go comment group, a text file, a submodule; and
+    /// its history, three commits of which the shallow file cuts the first.
     Narratives,
 }
 use Fixture::*;
@@ -315,6 +316,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     // Written to narratives.jsonl by a build that reads the narratives (`Narratives`).
     ("code:AboveDeclaration", Narratives, "a plain comment on the line above a declaration (`// Above a function.`)"),
     ("code:Caution", Narratives, "a comment with `SAFETY:`"),
+    ("code:Commit", Narratives, "every commit HEAD and the refs reach"),
     ("code:Deprecated", Narratives, "a doc with `@deprecated`"),
     ("code:Doc", Narratives, "a doc comment or docstring"),
     ("code:Elsewhere", Narratives, "a comment apart from any declaration (`// TODO: alone.`)"),
@@ -327,15 +329,22 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:NarrativesRead", Narratives, "every build that reads the narratives"),
     ("code:NotInGraph", Narratives, "a comment in a committed file the graph does not hold (src/ignored.rs)"),
     ("code:Person", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
+    ("code:Ref", Narratives, "HEAD, a branch (main)"),
     ("code:Task", Narratives, "a comment with `TODO`"),
     ("code:TextFile", Narratives, "a committed file the graph does not hold (src/ignored.rs)"),
     ("code:Trailing", Narratives, "a comment after code on its line (`// across`)"),
     ("code:UnreadSubmodule", Narratives, "a gitlink (vendor/lib)"),
+    ("code:authoredBy", Narratives, "every commit (`Ann Example <ann@example.org>` after the first)"),
     ("code:blob", Narratives, "every comment"),
     ("code:blobsMissing", Narratives, "every build that reads the narratives"),
+    ("code:builtAs", Narratives, "HEAD's commit"),
     ("code:commentsFound", Narratives, "every build that reads the narratives"),
     ("code:commentsInside", Narratives, "a comment inside a declaration"),
     ("code:commentsKept", Narratives, "every build that reads the narratives"),
+    ("code:commitsFound", Narratives, "every build that reads the narratives"),
+    ("code:commitsKept", Narratives, "every build that reads the narratives"),
+    ("code:committedAt", Narratives, "every commit"),
+    ("code:committedBy", Narratives, "every commit"),
     ("code:documents", Narratives, "a doc comment, a docstring, a trailing comment on a member"),
     ("code:endByte", Narratives, "every comment"),
     ("code:gitlink", Narratives, "a gitlink (vendor/lib)"),
@@ -343,15 +352,22 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:kind", Narratives, "a comment with a marker (`TODO`, `SAFETY:`)"),
     ("code:linksFailed", Narratives, "every build that reads the narratives"),
     ("code:lossyFiles", Narratives, "every build that reads the narratives"),
+    ("code:lossyMessages", Narratives, "every build that reads the narratives"),
     ("code:mentionsPerson", Narratives, "a name and address in a text (`Ann Example <ann@example.org>`)"),
     ("code:ofBuild", Narratives, "every build that reads the narratives"),
+    ("code:parent", Narratives, "a commit with a parent read (`Third (#12).`)"),
     ("code:position", Narratives, "every comment"),
     ("code:precedes", Narratives, "a plain comment on the line above a declaration"),
+    ("code:refName", Narratives, "every ref"),
+    ("code:refOf", Narratives, "every ref"),
     ("code:sameRunAs", Narratives, "a Go comment group the graph keeps (above `T`)"),
     ("code:shallow", Narratives, "every build that reads the narratives"),
+    ("code:shallowBoundary", Narratives, "a commit the shallow file lists, its parent not read (`Second.`)"),
     ("code:startByte", Narratives, "every comment"),
+    ("code:subject", Narratives, "every commit"),
     ("code:submoduleNotRead", Narratives, "a gitlink (vendor/lib)"),
     ("code:textsDiffering", Narratives, "every build that reads the narratives"),
+    ("code:tip", Narratives, "a ref naming a commit"),
     ("code:unlinkedBecause", Narratives, "a comment linked to nothing, with its reason"),
     ("code:unlinkedCount", Narratives, "every build that reads the narratives"),
 ];
@@ -630,11 +646,20 @@ const NARRATIVE_FILES: &[(&str, &str)] = &[
     ("web/broken.ts", "class X {\n  m(: void {\n    /** In error. */\n    n() {}\n  }\n}\n"),
 ];
 
-/// The repository of `NARRATIVE_FILES` with a gitlink; its working tree then
+/// The repository of `NARRATIVE_FILES` with a gitlink and two more commits,
+/// the shallow file listing the first of them; its working tree then
 /// changes one file and ignores another, and a build reads the narratives.
 fn narratives() -> PathBuf {
     let data = common::build_with_gitlink("narratives", NARRATIVE_FILES, "vendor/lib", "0123456789abcdef0123456789abcdef01234567");
     let repo = data.parent().and_then(Path::parent).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").args(["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org"]).args(args).current_dir(repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["commit", "-q", "--allow-empty", "-m", "Second."]);
+    git(&["commit", "-q", "--allow-empty", "-m", "Third (#12)."]);
+    std::fs::write(repo.join(".git/shallow"), git(&["rev-parse", "HEAD~1"]) + "\n").unwrap();
     std::fs::write(repo.join("src/changed.rs"), "// edited\n/// Before.\npub fn c() {}\n").unwrap();
     std::fs::write(repo.join(".gitignore"), "src/ignored.rs\n.ontosys/\n").unwrap();
     common::ontosys(&data, &["build", "--narratives"]);

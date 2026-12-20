@@ -1,6 +1,7 @@
 //! Narratives as JSON-LD lines: one object per node, each naming the
 //! context ontosys ships, read back to triples one line at a time.
 
+use super::history::{Commit, History};
 use super::link::{LinkKind, Narrative};
 use super::{CONTEXT, CONTEXT_IRI};
 use crate::ontology::instance_iri;
@@ -22,6 +23,8 @@ pub(crate) struct Extra {
     /// The submodules not read: path and gitlink commit.
     pub submodules: Vec<(String, String)>,
     pub read: ReadNode,
+    /// The commits and refs read, after their checks.
+    pub history: Option<History>,
 }
 
 /// What a build read, the node `<build>/narratives`.
@@ -34,7 +37,8 @@ pub(crate) struct ReadNode {
 
 /// The lines of a build's narratives: text files by path, comments by file
 /// and start byte (a file's sequence), people by id, unread submodules by
-/// path, and what was read last. Each line is one JSON object whose keys
+/// path, refs (HEAD first, then by name), commits by id, and what was read
+/// last. Each line is one JSON object whose keys
 /// start with `@context`, `type` and `id`, the rest in a fixed order.
 pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
     let p = extra.project_id.as_str();
@@ -60,6 +64,19 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
         out += &line("UnreadSubmodule", &submodule_iri(path), vec![("path", path.as_str().into()), ("gitlink", gitlink.as_str().into())]);
     }
     let read = &extra.read;
+    if let Some(h) = &extra.history {
+        let commit_iri = |id: &str| instance_iri(p, "commit", id).as_str().to_string();
+        for r in &h.refs {
+            let mut fields: Vec<(&str, Value)> = vec![("refName", r.name.as_str().into())];
+            fields.extend(r.tip.as_deref().map(|tip| ("tip", commit_iri(tip).into())));
+            fields.push(("refOf", extra.project_iri.as_str().into()));
+            out += &line("Ref", instance_iri(p, "ref", &r.name).as_str(), fields);
+        }
+        for c in h.commits.values() {
+            let built = (c.id == h.head).then_some(read.build_iri.as_str());
+            out += &line("Commit", &commit_iri(&c.id), commit(c, p, built));
+        }
+    }
     let mut fields: Vec<(&str, Value)> = vec![("ofBuild", read.build_iri.as_str().into()), ("shallow", read.shallow.into())];
     fields.extend(read.totals.iter().map(|&(k, v)| (k, v.into())));
     if !submodules.is_empty() {
@@ -103,6 +120,32 @@ fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
     if let Some(group) = &n.same_run_as {
         fields.push(("sameRunAs", group.as_str().into()));
     }
+    fields
+}
+
+/// A commit's fields after its id: its text and subject, date, parents,
+/// people, whether it is a shallow boundary, and the build it was built as.
+/// A fact its checks removed is absent.
+fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static str, Value)> {
+    let person = |id: &str| Value::from(instance_iri(project_id, "person", id).as_str());
+    let mut fields: Vec<(&str, Value)> = Vec::new();
+    if let Some(text) = &c.text {
+        fields.push(("text", text.as_str().into()));
+        fields.push(("subject", text.split('\n').next().unwrap_or_default().into()));
+    }
+    fields.extend(c.committed_at.as_deref().map(|at| ("committedAt", at.into())));
+    if !c.parents.is_empty() {
+        fields.push(("parent", c.parents.iter().map(|id| instance_iri(project_id, "commit", id).as_str().to_string()).collect()));
+    }
+    fields.extend(c.author.as_deref().map(|id| ("authoredBy", person(id))));
+    fields.extend(c.committer.as_deref().map(|id| ("committedBy", person(id))));
+    if !c.persons.is_empty() {
+        fields.push(("mentionsPerson", c.persons.iter().map(|id| person(id)).collect()));
+    }
+    if c.boundary {
+        fields.push(("shallowBoundary", true.into()));
+    }
+    fields.extend(built_as.map(|build| ("builtAs", build.into())));
     fields
 }
 
@@ -211,6 +254,7 @@ impl<'de> serde::Deserialize<'de> for LineContext {
 mod tests {
     use super::super::kinds::Kind;
     use super::super::link::Reason;
+    use super::super::history::{Commit, History, Ref};
     use super::super::runs::{Family, Lang, Position, Run};
     use super::*;
 
@@ -332,6 +376,64 @@ mod tests {
             persons: ["abcd", "00ff"].map(String::from).into(),
             submodules: vec![("vendor/z".to_string(), "c2".to_string()), ("vendor/a".to_string(), "c1".to_string())],
             read: ReadNode { build_iri: "https://ontosys.io/id/p/build/7".to_string(), shallow: false, totals: vec![("commentsFound", 3), ("commentsKept", 2)] },
+            history: None,
+        }
+    }
+
+    /// Two commits, the second a shallow boundary-free merge of nothing: a
+    /// root C1 and its child C2 (HEAD), one with every fact, one stripped
+    /// of what failed its checks; refs HEAD, a branch and a tag of a tree.
+    fn history() -> History {
+        let (c1, c2) = ("1".repeat(40), "2".repeat(40));
+        let commit = |id: &str, parents: Vec<String>| Commit {
+            id: id.to_string(),
+            parents,
+            author: Some("aaaa".to_string()),
+            committer: Some("bbbb".to_string()),
+            committed_at: Some("2026-12-20T20:36:25+01:30".to_string()),
+            text: Some("Subject [person:cccc].\n\nBody.\n".to_string()),
+            lossy: false,
+            boundary: false,
+            persons: ["cccc".to_string()].into(),
+        };
+        let stripped = Commit { author: None, committer: None, committed_at: None, text: None, persons: BTreeSet::new(), boundary: true, ..commit(&c1, Vec::new()) };
+        History {
+            refs: vec![
+                Ref { name: "HEAD".to_string(), tip: Some(c2.clone()) },
+                Ref { name: "refs/heads/main".to_string(), tip: Some(c2.clone()) },
+                Ref { name: "refs/tags/t".to_string(), tip: None },
+            ],
+            commits: [(c1.clone(), stripped), (c2.clone(), commit(&c2, vec![c1.clone()]))].into(),
+            head: c2,
+        }
+    }
+
+    #[test]
+    fn a_history_is_refs_then_commits_each_with_what_passed() {
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(history()), ..extra() });
+        let types: Vec<String> = out.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types, ["Person", "Person", "Ref", "Ref", "Ref", "Commit", "Commit", "NarrativesRead"]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(keys(lines[5]).unwrap()[3..], ["shallowBoundary"], "a stripped boundary commit: {}", lines[5]);
+        assert_eq!(keys(lines[6]).unwrap()[3..], ["text", "subject", "committedAt", "parent", "authoredBy", "committedBy", "mentionsPerson", "builtAs"]);
+        assert_eq!(keys(lines[4]).unwrap()[3..], ["refName", "refOf"], "a tag of a tree names no commit");
+        let nt = to_ntriples(&out).unwrap();
+        let (c1, c2) = ("https://ontosys.io/id/p/commit/".to_string() + &"1".repeat(40), "https://ontosys.io/id/p/commit/".to_string() + &"2".repeat(40));
+        for want in [
+            format!("<{c2}> <https://ontosys.io/ns/code#parent> <{c1}> ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#authoredBy> <https://ontosys.io/id/p/person/aaaa> ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#committedBy> <https://ontosys.io/id/p/person/bbbb> ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#subject> \"Subject [person:cccc].\" ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#committedAt> \"2026-12-20T20:36:25+01:30\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#builtAs> <https://ontosys.io/id/p/build/7> ."),
+            format!("<{c2}> <https://ontosys.io/ns/code#mentionsPerson> <https://ontosys.io/id/p/person/cccc> ."),
+            format!("<{c1}> <https://ontosys.io/ns/code#shallowBoundary> \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> ."),
+            format!("<https://ontosys.io/id/p/ref/HEAD> <https://ontosys.io/ns/code#tip> <{c2}> ."),
+            "<https://ontosys.io/id/p/ref/refs/heads/main> <https://ontosys.io/ns/code#refName> \"refs/heads/main\" .".to_string(),
+            "<https://ontosys.io/id/p/ref/refs/tags/t> <https://ontosys.io/ns/code#refOf> <http://example.org/data/project/p> .".to_string(),
+            format!("<{c2}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Commit> ."),
+        ] {
+            assert!(nt.contains(&want), "{want}\n{nt}");
         }
     }
 
