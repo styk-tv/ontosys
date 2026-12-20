@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.19.28 — comment runs and where they sit
+
+- Narratives (not yet a stable API): one tree-sitter parse of each file gives
+  its comment runs. A run is consecutive comments of one family, each on its
+  own line and on the line after the one before; a trailing comment, a
+  docstring and (except in Go and C) a block comment are runs of one. The
+  families are plain, outer doc, inner doc and docstring.
+- Each run has one position, the first that holds: Doc, Trailing,
+  InsideBody, AboveDeclaration, FileHeader or Elsewhere, and for Doc,
+  AboveDeclaration and a C field's or member's trailing comment, the
+  declaration it points at, by its start line and name. Rust docs reach
+  their item across plain comments and attributes; Python docstrings follow
+  Python's rule; C docs allow one blank line and look through opening
+  `#if` lines.
+- Spans are the blob's bytes and lines; a byte order mark shifts no line,
+  and a file that is not UTF-8 is read lossily and said to be.
+
 ## 0.19.27 — people as hashes
 
 - Narratives (not yet a stable API): every identity in a text becomes

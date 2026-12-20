@@ -10,6 +10,10 @@ mod git;
 mod kinds;
 #[allow(dead_code)] // used once the build reads narratives
 mod people;
+#[allow(dead_code)] // used once the build reads narratives
+mod runs;
+#[allow(dead_code)] // used once the build reads narratives
+mod syntax;
 
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
 
