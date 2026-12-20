@@ -250,7 +250,7 @@ impl Git {
 
     /// Each object asked, in order, or None for one the repository does not
     /// hold. In a partial clone git is asked only for what it holds.
-    fn objects(&self, oids: &[String]) -> anyhow::Result<Vec<Option<Object>>> {
+    pub(crate) fn objects(&self, oids: &[String]) -> anyhow::Result<Vec<Option<Object>>> {
         if oids.is_empty() {
             return Ok(Vec::new());
         }

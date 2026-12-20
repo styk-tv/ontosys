@@ -155,6 +155,41 @@ pub(crate) fn chain() -> (Repo, Vec<String>) {
     (r, ids)
 }
 
+/// Commits that change paths every way `log --name-status` lists them:
+/// (the repository, the six commits from the first). The root adds a.txt,
+/// x, gone.txt, d/e/f.txt and d/kept.txt; the second changes a.txt and
+/// d/e/f.txt and makes x executable; the third deletes gone.txt and turns
+/// x into a folder x/y; the fourth adds a gitlink sub, the fifth changes
+/// it; the sixth changes nothing.
+pub(crate) fn changes() -> (Repo, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+    let r = init();
+    let write = |path: &str, text: &str| {
+        let p = r.join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    };
+    for (path, text) in [("a.txt", "a\n"), ("x", "x\n"), ("gone.txt", "g\n"), ("d/e/f.txt", "f\n"), ("d/kept.txt", "k\n")] {
+        write(path, text);
+    }
+    commit(&r);
+    write("a.txt", "a2\n");
+    write("d/e/f.txt", "f2\n");
+    std::fs::set_permissions(r.join("x"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    commit(&r);
+    std::fs::remove_file(r.join("gone.txt")).unwrap();
+    std::fs::remove_file(r.join("x")).unwrap();
+    write("x/y", "y\n");
+    commit(&r);
+    for (message, id) in [("Add a gitlink.", "01".repeat(20)), ("Change it.", "23".repeat(20))] {
+        git_in(&r, &["update-index", "--add", "--cacheinfo", &format!("160000,{id},sub")]);
+        git_in(&r, &["commit", "-q", "-m", message]);
+    }
+    git_in(&r, &["commit", "-q", "--allow-empty", "-m", "Nothing."]);
+    let ids = (0..6).rev().map(|n| out_of(&r, &["rev-parse", &format!("HEAD~{n}")])).collect();
+    (r, ids)
+}
+
 /// main: A, then C; feat (from A): F1, F2; then M merges feat into main.
 /// (the repository, [A, F1, F2, C, M]).
 pub(crate) fn merged() -> (Repo, [String; 5]) {

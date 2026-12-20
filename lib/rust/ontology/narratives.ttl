@@ -449,3 +449,12 @@ code:notesKept a owl:DatatypeProperty ;
     rdfs:label "notes kept" ;
     rdfs:comment "Note nodes written: those git lists with the same blob." ;
     rdfs:range xsd:integer .
+
+code:touched a owl:ObjectProperty ;
+    rdfs:label "touched" ;
+    rdfs:comment "From a commit to a file of the built commit it changed, against its first parent (a root against nothing), as git log --name-status --no-renames lists the paths: the graph's File, or a TextFile when the graph holds none. A path the built commit does not hold as a file is no link. None from a shallow boundary." .
+
+code:touchedUnread a owl:DatatypeProperty ;
+    rdfs:label "touched unread" ;
+    rdfs:comment "Commits written whose touched paths were not read: shallow boundaries, or every commit when a partial clone lacks trees." ;
+    rdfs:range xsd:integer .

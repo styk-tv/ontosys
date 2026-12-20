@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.8 — narratives: the files each commit touched
+
+- A commit links each file it changed that the built commit still holds:
+  the graph's File node, or a text file node for a file the graph does not
+  hold. The paths are its tree against its first parent's (a root's
+  against nothing), read from the trees and checked against git's own
+  `log --name-status`. A shallow boundary reads none, and a partial clone
+  that lacks trees reads none, counted; nothing is fetched.
+
 ## 0.20.7 — narratives: tag messages and notes
 
 - An annotated tag is a node of its own, with its whole message, its

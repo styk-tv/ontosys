@@ -1,9 +1,9 @@
 //! History narratives: every commit on the refs narratives read (HEAD, local
 //! and remote branches, tags), its whole message, its parents and people,
 //! the refs themselves, the merge requests the messages name in the
-//! forms git holds, every annotated tag's message and every note. Read from
-//! raw objects through one cat-file session, walking parents and notes
-//! trees here; the checker (`history_check.rs`) asks git's own commands for
+//! forms git holds, every annotated tag's message and every note, and the
+//! paths each commit changed. Read from raw objects through one cat-file
+//! session, walking parents, trees and notes trees here; the checker (`history_check.rs`) asks git's own commands for
 //! the same facts.
 
 use super::git::{parse_tree, Git, RefEntry, Session};
@@ -37,6 +37,10 @@ pub(crate) struct Commit {
     pub trailer_links: Vec<(&'static str, String)>,
     /// Each other trailer whose key ends `-by` and that names someone.
     pub other_trailers: Vec<Trailer>,
+    /// The paths the commit changed against its first parent (a root's
+    /// against nothing); None for a shallow boundary, or when the clone
+    /// lacks a tree.
+    pub touched: Option<BTreeSet<String>>,
 }
 
 /// A trailer of a key ending `-by` that is not one of [`TRAILER_LINKS`]:
@@ -149,6 +153,8 @@ pub(crate) struct History {
     pub notes: BTreeMap<(String, String), Note>,
     /// The notes refs a partial clone lacks a tree of: none of their notes is read.
     pub notes_unread: BTreeSet<String>,
+    /// A partial clone lacks a tree a commit's changes need: no commit's are read.
+    pub trees_missing: bool,
 }
 
 /// Every commit HEAD and the refs reach, each once, by a walk over parents
@@ -177,19 +183,136 @@ pub(crate) fn read_history(git: &Git, head: &str, salt: &Salt, mailmap: &Mailmap
         refs.push(Ref { tip, name: r.name });
     }
     let mut queue: VecDeque<String> = refs.iter().filter_map(|r| r.tip.clone()).collect();
-    let mut commits = BTreeMap::new();
+    let (mut commits, mut trees) = (BTreeMap::new(), BTreeMap::new());
     while let Some(id) = queue.pop_front() {
         if commits.contains_key(&id) {
             continue;
         }
         let (kind, bytes) = session.get(&id)?.with_context(|| format!("the repository holds no commit {id}"))?;
         ensure!(kind == "commit", "{id} is a {kind}, not a commit");
+        trees.insert(id.clone(), header(&split_object(&bytes).0, "tree").with_context(|| format!("{id} names no tree"))?);
         let commit = parse_commit(&id, &bytes, shallow.contains(&id), salt, mailmap, decorators);
         queue.extend(commit.parents.iter().cloned());
         commits.insert(id, commit);
     }
+    let trees_missing = read_touched(git, &mut commits, &trees)?;
     let mrs = merge_requests(&commits);
-    Ok(History { refs, commits, head: head.to_string(), mrs, tags, notes, notes_unread })
+    Ok(History { refs, commits, head: head.to_string(), mrs, tags, notes, notes_unread, trees_missing })
+}
+
+/// Each commit's touched paths: its tree against its first parent's (a
+/// root's against nothing), none for a shallow boundary. When the clone
+/// lacks a tree, no commit's are read and the answer is true.
+fn read_touched(git: &Git, commits: &mut BTreeMap<String, Commit>, trees: &BTreeMap<String, String>) -> anyhow::Result<bool> {
+    let mut pairs = Vec::with_capacity(commits.len());
+    for c in commits.values().filter(|c| !c.boundary) {
+        let old = c.parents.first().map(|p| trees.get(p).with_context(|| format!("{p} was not read"))).transpose()?;
+        pairs.push((old.cloned(), trees[&c.id].clone()));
+    }
+    let Some(sets) = tree_diffs(git, &pairs)? else { return Ok(true) };
+    for (c, paths) in commits.values_mut().filter(|c| !c.boundary).zip(sets) {
+        c.touched = Some(paths);
+    }
+    Ok(false)
+}
+
+/// For each pair of trees (old, new), the paths whose mode or object
+/// differ, or that one side lacks, as `log --name-status --no-renames`
+/// lists them: only trees that differ are read, a tree on one side lists
+/// every path under it, a file that becomes a folder lists both, and a
+/// gitlink is a path. The trees are read level by level, all of a level's
+/// in one batch, each once; two trees are walked side by side in git's
+/// order of their entries. None when the repository does not hold a tree
+/// read.
+pub(crate) fn tree_diffs(git: &Git, pairs: &[(Option<String>, String)]) -> anyhow::Result<Option<Vec<BTreeSet<String>>>> {
+    use std::cmp::Ordering;
+    let mut out = vec![BTreeSet::new(); pairs.len()];
+    // (the pair's place, the old and new tree at this path, the path)
+    let mut level: Vec<(usize, Option<String>, Option<String>, String)> = pairs.iter().enumerate().map(|(i, (a, b))| (i, a.clone(), Some(b.clone()), String::new())).collect();
+    while !level.is_empty() {
+        let ids: Vec<String> = level.iter().flat_map(|(_, a, b, _)| a.iter().chain(b)).cloned().collect::<std::collections::HashSet<_>>().into_iter().collect();
+        let mut read = std::collections::HashMap::with_capacity(ids.len());
+        for (id, object) in ids.iter().zip(git.objects(&ids)?) {
+            let Some((kind, bytes)) = object else { return Ok(None) };
+            ensure!(kind == "tree", "{id} is a {kind}, not a tree");
+            read.insert(id.as_str(), bytes);
+        }
+        let entries = |tree: &Option<String>| match tree {
+            Some(tree) => tree_entries(&read[tree.as_str()], tree.len() / 2),
+            None => Ok(Vec::new()),
+        };
+        let mut next = Vec::new();
+        for (i, a, b, prefix) in &level {
+            let (a, b) = (entries(a)?, entries(b)?);
+            let (mut ai, mut bi) = (a.iter().peekable(), b.iter().peekable());
+            loop {
+                let order = match (ai.peek(), bi.peek()) {
+                    (None, None) => break,
+                    (Some(x), Some(y)) => x.key().cmp(y.key()),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                };
+                let (x, y) = match order {
+                    Ordering::Less => (ai.next(), None),
+                    Ordering::Greater => (None, bi.next()),
+                    Ordering::Equal => (ai.next(), bi.next()),
+                };
+                if x.zip(y).is_some_and(|(x, y)| x.mode == y.mode && x.id == y.id) {
+                    continue;
+                }
+                let name = x.or(y).map_or(&[][..], |e| e.name);
+                let path = format!("{prefix}{}", String::from_utf8_lossy(name));
+                if x.or(y).is_some_and(|e| !e.tree) {
+                    out[*i].insert(path.clone());
+                }
+                let subtree = |e: Option<&TreeItem>| e.filter(|e| e.tree).map(|e| hex(e.id));
+                let (tx, ty) = (subtree(x), subtree(y));
+                if tx.is_some() || ty.is_some() {
+                    next.push((*i, tx, ty, format!("{path}/")));
+                }
+            }
+        }
+        level = next;
+    }
+    Ok(Some(out))
+}
+
+/// One entry of a tree object, borrowed from its bytes.
+struct TreeItem<'a> {
+    mode: &'a [u8],
+    name: &'a [u8],
+    id: &'a [u8],
+    tree: bool,
+}
+
+impl TreeItem<'_> {
+    /// git's order of a tree's entries: by name, a tree's as if it ended `/`.
+    fn key(&self) -> impl Iterator<Item = u8> + '_ {
+        self.name.iter().copied().chain(self.tree.then_some(b'/'))
+    }
+}
+
+/// A tree object's entries, `<mode> SP <name> NUL <id>` each, the id
+/// `width` raw bytes, in the object's order.
+fn tree_entries(bytes: &[u8], width: usize) -> anyhow::Result<Vec<TreeItem<'_>>> {
+    let mut entries = Vec::new();
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let space = rest.iter().position(|&b| b == b' ').context("a tree entry without a mode")?;
+        let nul = space + 1 + rest[space + 1..].iter().position(|&b| b == 0).context("a tree entry without the end of its name")?;
+        let id = rest.get(nul + 1..nul + 1 + width).context("a tree entry cut short")?;
+        let mode = &rest[..space];
+        let tree = mode.iter().skip_while(|&&b| b == b'0').eq(b"40000".iter());
+        entries.push(TreeItem { mode, name: &rest[space + 1..nul], id, tree });
+        rest = &rest[nul + 1 + width..];
+    }
+    Ok(entries)
+}
+
+/// Bytes as lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes.iter().flat_map(|b| [DIGITS[usize::from(b >> 4)] as char, DIGITS[usize::from(b & 15)] as char]).collect()
 }
 
 /// The merge requests the commits' messages name, by number.
@@ -354,6 +477,7 @@ fn parse_commit(id: &str, bytes: &[u8], shallow: bool, salt: &Salt, mailmap: &Ma
         persons,
         trailer_links,
         other_trailers,
+        touched: None,
     }
 }
 
@@ -856,8 +980,73 @@ mod tests {
         assert_eq!(h.commits.keys().collect::<Vec<_>>(), [&ids[2]]);
         let c = &h.commits[&ids[2]];
         assert!(c.parents.is_empty() && c.boundary);
+        assert_eq!(c.touched, None, "a boundary's parent is not held: what it changed is not read");
         let root = read(&src, "");
         assert!(!root.commits[&ids[0]].boundary, "a root has no parents to cut");
+        assert_eq!(root.commits[&ids[0]].touched, Some(["a.txt".to_string()].into()), "a root against nothing");
+    }
+
+    /// git's own `log --name-status` (first parent, a root against
+    /// nothing): the paths of each commit.
+    fn name_status(r: &std::path::Path) -> BTreeMap<String, BTreeSet<String>> {
+        let text = out_of(r, &["log", "--all", "--format=@%H", "--name-status", "--no-renames", "--root", "--diff-merges=first-parent"]);
+        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut at = String::new();
+        for line in text.lines() {
+            if let Some(id) = line.strip_prefix('@') {
+                at = id.to_string();
+                out.entry(at.clone()).or_default();
+            } else if let Some((_, path)) = line.split_once('\t') {
+                out.get_mut(&at).unwrap().insert(path.to_string());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tree_diff_matches_name_status() {
+        let (r, ids) = changes();
+        let h = read(&r, "");
+        let git = name_status(&r);
+        for id in &ids {
+            assert_eq!(h.commits[id].touched.as_ref(), Some(&git[id]), "{id}");
+        }
+        let set = |paths: &[&str]| paths.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(git[&ids[0]], set(&["a.txt", "d/e/f.txt", "d/kept.txt", "gone.txt", "x"]));
+        assert_eq!(git[&ids[1]], set(&["a.txt", "d/e/f.txt", "x"]), "a mode change is a change");
+        assert_eq!(git[&ids[2]], set(&["gone.txt", "x", "x/y"]), "a file becoming a folder lists both");
+        assert_eq!((&git[&ids[3]], &git[&ids[4]], git[&ids[5]].len()), (&set(&["sub"]), &set(&["sub"]), 0), "a gitlink is a path");
+        let g = Git::open(&r);
+        let tree = |c: &str| out_of(&r, &["rev-parse", &format!("{c}^{{tree}}")]);
+        let pairs = [(Some(tree(&ids[3])), tree(&ids[4])), (None, tree(&ids[0])), (Some(tree(&ids[4])), tree(&ids[5]))];
+        assert_eq!(tree_diffs(&g, &pairs).unwrap(), Some(vec![set(&["sub"]), git[&ids[0]].clone(), BTreeSet::new()]), "pairs read in one batch per level");
+        let back: BTreeSet<String> = out_of(&r, &["diff-tree", "-r", "--no-renames", "--name-only", &ids[2], &ids[0]]).lines().map(str::to_string).collect();
+        assert_eq!(back, set(&["a.txt", "d/e/f.txt", "gone.txt", "x", "x/y"]));
+        assert_eq!(tree_diffs(&g, &[(Some(tree(&ids[2])), tree(&ids[0]))]).unwrap(), Some(vec![back]), "the old tree's last entries the new one lacks");
+        assert_eq!(tree_diffs(&g, &[(Some(tree(&ids[0])), "0".repeat(40))]).unwrap(), None, "a tree the repository does not hold");
+        assert!(tree_diffs(&g, &[(None, ids[0].clone())]).is_err(), "a commit is not a tree");
+    }
+
+    #[test]
+    fn a_merge_touches_what_its_first_parent_lacks() {
+        let (r, [_, _, _, c, m]) = merged();
+        let h = read(&r, "");
+        assert_eq!(h.commits[&m].touched, Some(["f1.txt".to_string(), "f2.txt".to_string()].into()));
+        assert_eq!(h.commits[&c].touched, Some(["c.txt".to_string()].into()));
+    }
+
+    #[test]
+    fn a_clone_missing_trees_reads_no_touched() {
+        let (src, ids) = changes();
+        let treeless = clone_of(&src, &["--filter=tree:0", "--no-checkout"]);
+        let before = out_of(&treeless, &["count-objects", "-v"]);
+        let h = read(&treeless, "");
+        assert!(h.trees_missing && h.commits.values().all(|c| c.touched.is_none()));
+        assert_eq!(out_of(&treeless, &["count-objects", "-v"]), before, "nothing fetched");
+        let blobless = read(&clone_of(&src, &["--filter=blob:none", "--no-checkout"]), "");
+        let full = read(&src, "");
+        assert!(!blobless.trees_missing && !full.trees_missing);
+        assert_eq!(blobless.commits[&ids[1]].touched, full.commits[&ids[1]].touched, "trees are enough; no blob is read");
     }
 
     #[test]

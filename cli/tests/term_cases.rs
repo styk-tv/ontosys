@@ -403,6 +403,8 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:textsDiffering", Narratives, "every build that reads the narratives"),
     ("code:tip", Narratives, "a ref naming a commit"),
     ("code:title", Narratives, "a request whose commit states a title (`Feat title`, `Third`)"),
+    ("code:touched", Narratives, "a commit adding a file the built commit holds (feat.txt)"),
+    ("code:touchedUnread", Narratives, "every build that reads the narratives"),
     ("code:trailerKey", Narratives, "a trailer `Approved-by: Bo Example <bo@example.org>` (`Third (#12)`)"),
     ("code:trailerPerson", Narratives, "a trailer `Approved-by: Bo Example <bo@example.org>` (`Third (#12)`)"),
     ("code:unlinkedBecause", Narratives, "a comment linked to nothing, with its reason"),
@@ -704,7 +706,9 @@ fn narratives() -> PathBuf {
     std::fs::write(repo.join(".git/shallow"), git(&["rev-parse", "HEAD~1"]) + "\n").unwrap();
     for (branch, message) in [("feat", "Merge pull request #7 from ann/feat\n\nFeat title"), ("g", "Merge branch 'g' into 'main'\n\nG title\n\nSee merge request grp/proj!34")] {
         git(&["checkout", "-q", "-b", branch]);
-        git(&["commit", "-q", "--allow-empty", "-m", "On a branch."]);
+        std::fs::write(repo.join(format!("{branch}.txt")), "On a branch.\n").unwrap();
+        git(&["add", &format!("{branch}.txt")]);
+        git(&["commit", "-q", "-m", "On a branch."]);
         git(&["checkout", "-q", "-"]);
         git(&["merge", "-q", "--no-ff", branch, "-m", message]);
     }

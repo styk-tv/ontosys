@@ -9,7 +9,7 @@ use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSeria
 use oxigraph::model::Quad;
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The data of the lines that are not comments.
 pub(crate) struct Extra {
@@ -25,6 +25,9 @@ pub(crate) struct Extra {
     pub read: ReadNode,
     /// The commits and refs read, after their checks.
     pub history: Option<History>,
+    /// Each file of the built commit a commit touched, and its node: the
+    /// graph's File, or a TextFile.
+    pub file_iris: BTreeMap<String, String>,
 }
 
 /// What a build read, the node `<build>/narratives`.
@@ -82,7 +85,7 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
         }
         for c in h.commits.values() {
             let built = (c.id == h.head).then_some(read.build_iri.as_str());
-            out += &line("Commit", &commit_iri(&c.id), commit(c, p, built));
+            out += &line("Commit", &commit_iri(&c.id), commit(c, p, built, &extra.file_iris));
             for t in &c.other_trailers {
                 let persons: Vec<String> = t.persons.iter().map(|id| instance_iri(p, "person", id).as_str().to_string()).collect();
                 out += &line("Trailer", &trailer_iri(p, &c.id, t.n), vec![("trailerKey", t.key.as_str().into()), ("person", persons.into())]);
@@ -173,10 +176,11 @@ fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
 
 /// A commit's fields after its id: its text and subject, date, parents,
 /// author and committer, the people its trailers name (each known key's
-/// link, then the nodes of the other `-by` trailers), the people its text
-/// names, whether it is a shallow boundary, and the build it was built as.
-/// A fact its checks removed is absent.
-fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static str, Value)> {
+/// link, then the nodes of the other `-by` trailers), the files of the
+/// built commit it touched (by path), the people its text names, whether it
+/// is a shallow boundary, and the build it was built as. A fact its checks
+/// removed is absent.
+fn commit(c: &Commit, project_id: &str, built_as: Option<&str>, file_iris: &BTreeMap<String, String>) -> Vec<(&'static str, Value)> {
     let person = |id: &str| Value::from(instance_iri(project_id, "person", id).as_str());
     let mut fields: Vec<(&str, Value)> = Vec::new();
     if let Some(text) = &c.text {
@@ -197,6 +201,10 @@ fn commit(c: &Commit, project_id: &str, built_as: Option<&str>) -> Vec<(&'static
     }
     if !c.other_trailers.is_empty() {
         fields.push(("trailerPerson", c.other_trailers.iter().map(|t| trailer_iri(project_id, &c.id, t.n)).collect()));
+    }
+    let touched: Vec<&str> = c.touched.iter().flatten().filter_map(|path| file_iris.get(path)).map(String::as_str).collect();
+    if !touched.is_empty() {
+        fields.push(("touched", touched.into()));
     }
     if !c.persons.is_empty() {
         fields.push(("mentionsPerson", c.persons.iter().map(|id| person(id)).collect()));
@@ -441,6 +449,7 @@ mod tests {
             submodules: vec![("vendor/z".to_string(), "c2".to_string()), ("vendor/a".to_string(), "c1".to_string())],
             read: ReadNode { build_iri: "https://ontosys.io/id/p/build/7".to_string(), shallow: false, totals: vec![("commentsFound", 3), ("commentsKept", 2)] },
             history: None,
+            file_iris: BTreeMap::new(),
         }
     }
 
@@ -461,6 +470,7 @@ mod tests {
             persons: ["cccc".to_string()].into(),
             trailer_links: Vec::new(),
             other_trailers: Vec::new(),
+            touched: None,
         };
         let stripped = Commit { author: None, committer: None, committed_at: None, text: None, persons: BTreeSet::new(), boundary: true, ..commit(&c1, Vec::new()) };
         History {
@@ -475,6 +485,7 @@ mod tests {
             tags: Default::default(),
             notes: Default::default(),
             notes_unread: Default::default(),
+            trees_missing: false,
         }
     }
 
@@ -567,6 +578,22 @@ mod tests {
         ] {
             assert!(nt.contains(&want), "{want}\n{nt}");
         }
+    }
+
+    #[test]
+    fn a_commit_links_the_files_it_touched_that_the_built_commit_holds() {
+        let mut h = history();
+        let c2 = "2".repeat(40);
+        h.commits.get_mut(&c2).unwrap().touched = Some(["notes.md", "gone.rs", "a.rs"].map(String::from).into());
+        let file_iris: BTreeMap<String, String> = [("a.rs", "http://example.org/data/project/p/file/a.rs"), ("notes.md", "https://ontosys.io/id/p/file/notes.md")].map(|(p, i)| (p.to_string(), i.to_string())).into();
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(h), file_iris, ..extra() });
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(keys(lines[6]).unwrap()[3..], ["text", "subject", "committedAt", "parent", "authoredBy", "committedBy", "touched", "mentionsPerson", "builtAs"]);
+        let commit: Value = serde_json::from_str(lines[6]).unwrap();
+        assert_eq!(commit["touched"], serde_json::json!(["http://example.org/data/project/p/file/a.rs", "https://ontosys.io/id/p/file/notes.md"]), "by path; a path the built commit lacks is no link");
+        let nt = to_ntriples(&out).unwrap();
+        assert!(nt.contains(&format!("<https://ontosys.io/id/p/commit/{c2}> <https://ontosys.io/ns/code#touched> <http://example.org/data/project/p/file/a.rs> .")), "{nt}");
+        assert_eq!(keys(lines[5]).unwrap()[3..], ["shallowBoundary"], "a commit with no set read links none");
     }
 
     #[test]

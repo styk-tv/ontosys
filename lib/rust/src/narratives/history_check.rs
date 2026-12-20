@@ -1,6 +1,7 @@
 //! The checker of history narratives: each fact the extractor read from raw
 //! objects, asked again of git's own commands (`rev-list --count`, `log`,
-//! `for-each-ref`, `rev-list` of a merge's range, `notes list`, and
+//! `log --name-status`, `for-each-ref`, `rev-list` of a merge's range,
+//! `notes list`, and
 //! `cat-file` for the blobs `notes list` names). A fact the two disagree on
 //! is removed before anything is written, and counted. Merge requests are
 //! read again from git's messages by a scan of their own.
@@ -9,7 +10,7 @@
 use super::git::{Git, TagRef};
 use super::history::{decode, ident, trailer_people, History, MrForm};
 use super::people::{person_id, tokenize, Mailmap, Salt};
-use anyhow::ensure;
+use anyhow::{bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the checker found: commits git counts and those kept, texts and
@@ -27,6 +28,9 @@ pub(crate) struct HistoryTally {
     pub tags_found: usize,
     /// The notes git lists for the notes refs read.
     pub notes_found: usize,
+    /// The commits kept whose touched paths were not read: shallow
+    /// boundaries, or every commit of a clone that lacks trees.
+    pub touched_unread: usize,
     pub verified: BTreeMap<&'static str, usize>,
     pub failed: BTreeMap<&'static str, usize>,
     /// What failed, for `build-meta.json`.
@@ -158,6 +162,7 @@ pub(crate) fn check_history(git: &Git, h: &mut History, salt: &Salt, mailmap: &M
         }
     }
     check_requests(git, h, &logged, requests, &mut t)?;
+    check_touched(git, h, &tips, &mut t)?;
     t.judge("builtAs", h.commits.contains_key(&h.head), || format!("{} is not among the commits kept", h.head));
     let peeled = git.peeled_refs()?;
     for r in h.refs.iter_mut().filter(|r| r.name != "HEAD" && !r.name.starts_with("refs/notes/")) {
@@ -234,6 +239,52 @@ fn check_notes(git: &Git, h: &mut History, text_of: &dyn Fn(&[u8]) -> String, t:
         }
     }
     Ok(())
+}
+
+/// Checks each commit's touched paths against `log --name-status` (first
+/// parent, a root against nothing): a set git does not list is dropped. A
+/// shallow boundary's is not read, and git's is not compared. When the
+/// clone lacks trees none is read, and git must fail to list them too.
+fn check_touched(git: &Git, h: &mut History, tips: &[String], t: &mut HistoryTally) -> anyhow::Result<()> {
+    t.touched_unread = h.commits.values().filter(|c| c.touched.is_none()).count();
+    if h.trees_missing {
+        t.judge("touched", git.log("@%H", true, tips).is_err(), || "trees read as missing, while git lists the changes".to_string());
+        return Ok(());
+    }
+    let listed = parse_name_status(&git.log("@%H", true, tips)?)?;
+    for (id, c) in h.commits.iter_mut().filter(|(_, c)| c.touched.is_some()) {
+        if !t.judge("touched", c.touched.as_ref() == listed.get(id), || id.clone()) {
+            c.touched = None;
+        }
+    }
+    Ok(())
+}
+
+/// `log -z --name-status`'s records in `@%H`: each commit's id, then its
+/// status and path pairs, the first status after a line break. A status is
+/// one capital letter; the token after it is a path, whatever it holds.
+pub(crate) fn parse_name_status(bytes: &[u8]) -> anyhow::Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut at: Option<String> = None;
+    let mut tokens = bytes.split(|&b| b == 0);
+    while let Some(token) = tokens.next() {
+        match token.strip_prefix(b"\n").unwrap_or(token) {
+            [] => {}
+            [b'@', id @ ..] => {
+                let id = String::from_utf8_lossy(id).into_owned();
+                out.entry(id.clone()).or_default();
+                at = Some(id);
+            }
+            [status] if status.is_ascii_uppercase() => match (&at, tokens.next()) {
+                (Some(id), Some(path)) if !path.is_empty() => {
+                    out.entry(id.clone()).or_default().insert(String::from_utf8_lossy(path).into_owned());
+                }
+                _ => bail!("git log's changes do not parse: a status without its commit or its path"),
+            },
+            other => bail!("git log's changes do not parse at {:?}", String::from_utf8_lossy(other)),
+        }
+    }
+    Ok(out)
 }
 
 /// What git's messages say of one merge request.
@@ -625,5 +676,53 @@ mod tests {
         h.notes_unread.insert("refs/notes/commits".into());
         let t = check(&g, &mut h);
         assert_eq!(t.failed.get("annotates"), Some(&1), "said unread, while git lists its notes: {:?}", t.failures);
+    }
+
+    #[test]
+    fn touched_is_what_git_lists() {
+        let (r, ids) = changes();
+        let (g, mut h) = read(&r);
+        let before = h.commits.clone();
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!(h.commits, before, "nothing removed");
+        assert_eq!((t.verified.get("touched"), t.touched_unread), (Some(&6), 0));
+        let (g, mut h) = read(&r);
+        h.commits.get_mut(&ids[1]).unwrap().touched.as_mut().unwrap().insert("b.txt".into());
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed.get("touched"), Some(&1), "{:?}", t.failures);
+        assert_eq!(h.commits[&ids[1]].touched, None, "a set git does not list is dropped");
+    }
+
+    #[test]
+    fn touched_a_clone_cannot_read_is_what_git_cannot_list() {
+        let (src, _) = changes();
+        let shallow = clone_of(&src, &["--depth", "2"]);
+        let (g, mut h) = read(&shallow);
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!((t.verified.get("touched"), t.touched_unread), (Some(&1), 1), "the boundary's set is not read, and git's is not compared");
+        let treeless = clone_of(&src, &["--filter=tree:0", "--no-checkout"]);
+        let (g, mut h) = read(&treeless);
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed, BTreeMap::new(), "{:?}", t.failures);
+        assert_eq!((t.verified.get("touched"), t.touched_unread), (Some(&1), 6), "git cannot list them either");
+        let (g, mut h) = read(&src);
+        h.trees_missing = true;
+        h.commits.values_mut().for_each(|c| c.touched = None);
+        let t = check(&g, &mut h);
+        assert_eq!(t.failed.get("touched"), Some(&1), "trees said missing, while git lists the changes: {:?}", t.failures);
+    }
+
+    #[test]
+    fn a_name_status_log_that_does_not_parse_is_refused() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let got = parse_name_status(format!("@{a}\0\nA\0x\0M\0@y\0@{b}\0").as_bytes()).unwrap();
+        let want: BTreeMap<String, BTreeSet<String>> = [(a.clone(), ["x".to_string(), "@y".to_string()].into()), (b, BTreeSet::new())].into();
+        assert_eq!(got, want, "a path may start with @");
+        assert_eq!(parse_name_status(b"").unwrap(), BTreeMap::new());
+        for bad in ["A\0x\0".to_string(), format!("@{a}\0\nA\0"), format!("@{a}\0\nA"), format!("@{a}\0xy\0z\0")] {
+            assert!(parse_name_status(bad.as_bytes()).is_err(), "{bad:?}");
+        }
     }
 }
