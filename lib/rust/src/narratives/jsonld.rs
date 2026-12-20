@@ -1,0 +1,512 @@
+//! Narratives as JSON-LD lines: one object per node, each naming the
+//! context ontosys ships, read back to triples one line at a time.
+
+use super::link::{LinkKind, Narrative};
+use super::{CONTEXT, CONTEXT_IRI};
+use crate::ontology::instance_iri;
+use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
+use oxigraph::model::Quad;
+use rayon::prelude::*;
+use serde_json::Value;
+use std::collections::BTreeSet;
+
+/// The data of the lines that are not comments.
+pub(crate) struct Extra {
+    pub project_id: String,
+    /// The graph's project node.
+    pub project_iri: String,
+    /// The paths of the files read that the graph holds no File node for.
+    pub text_files: Vec<String>,
+    /// The ids of the people the texts name.
+    pub persons: BTreeSet<String>,
+    /// The submodules not read: path and gitlink commit.
+    pub submodules: Vec<(String, String)>,
+    pub read: ReadNode,
+}
+
+/// What a build read, the node `<build>/narratives`.
+pub(crate) struct ReadNode {
+    pub build_iri: String,
+    pub shallow: bool,
+    /// Totals by their term's local name, in the order written.
+    pub totals: Vec<(&'static str, usize)>,
+}
+
+/// The lines of a build's narratives: text files by path, comments by file
+/// and start byte (a file's sequence), people by id, unread submodules by
+/// path, and what was read last. Each line is one JSON object whose keys
+/// start with `@context`, `type` and `id`, the rest in a fixed order.
+pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
+    let p = extra.project_id.as_str();
+    let mut out = String::new();
+    let mut files: Vec<&str> = extra.text_files.iter().map(String::as_str).collect();
+    files.sort_unstable();
+    files.dedup();
+    for path in files {
+        out += &line("TextFile", instance_iri(p, "file", path).as_str(), vec![("path", path.into()), ("fileOf", extra.project_iri.as_str().into())]);
+    }
+    let mut comments: Vec<&Narrative> = narratives.iter().collect();
+    comments.sort_by(|a, b| (&a.path, a.run.start_byte).cmp(&(&b.path, b.run.start_byte)));
+    for n in comments {
+        out += &line("Comment", &n.iri, comment(n, p));
+    }
+    for id in &extra.persons {
+        out += &line("Person", instance_iri(p, "person", id).as_str(), Vec::new());
+    }
+    let mut submodules: Vec<&(String, String)> = extra.submodules.iter().collect();
+    submodules.sort();
+    let submodule_iri = |path: &str| instance_iri(p, "submodule", path).as_str().to_string();
+    for (path, gitlink) in &submodules {
+        out += &line("UnreadSubmodule", &submodule_iri(path), vec![("path", path.as_str().into()), ("gitlink", gitlink.as_str().into())]);
+    }
+    let read = &extra.read;
+    let mut fields: Vec<(&str, Value)> = vec![("ofBuild", read.build_iri.as_str().into()), ("shallow", read.shallow.into())];
+    fields.extend(read.totals.iter().map(|&(k, v)| (k, v.into())));
+    if !submodules.is_empty() {
+        fields.push(("submoduleNotRead", submodules.iter().map(|(path, _)| submodule_iri(path)).collect()));
+    }
+    out += &line("NarrativesRead", &format!("{}/narratives", read.build_iri), fields);
+    out
+}
+
+/// A comment's fields after its id: its text, position and kinds, its exact
+/// place, its anchor, its links or why it has none, the people it names and
+/// the Go comment group it is.
+fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
+    let mut fields: Vec<(&str, Value)> = vec![("text", n.text.as_str().into()), ("position", n.run.position.local().into())];
+    if !n.kinds.is_empty() {
+        fields.push(("kind", n.kinds.iter().map(|k| k.local()).collect()));
+    }
+    fields.extend([
+        ("blob", n.blob.as_str().into()),
+        ("startLine", n.run.start_line.into()),
+        ("endLine", n.run.end_line.into()),
+        ("startByte", n.run.start_byte.into()),
+        ("endByte", n.run.end_byte.into()),
+        ("inFile", n.in_file.as_str().into()),
+    ]);
+    for (kind, key) in [(LinkKind::Documents, "documents"), (LinkKind::Precedes, "precedes"), (LinkKind::CommentsInside, "commentsInside")] {
+        if let Some((_, iri)) = n.links.iter().find(|l| l.0 == kind) {
+            fields.push((key, iri.as_str().into()));
+        }
+    }
+    if let Some(why) = n.unlinked {
+        fields.push(("unlinkedBecause", why.local().into()));
+    }
+    if !n.persons.is_empty() {
+        fields.push(("mentionsPerson", n.persons.iter().map(|id| instance_iri(project_id, "person", id).as_str().to_string()).collect()));
+    }
+    if let Some(group) = &n.same_run_as {
+        fields.push(("sameRunAs", group.as_str().into()));
+    }
+    fields
+}
+
+/// One JSON object on one line: `@context`, `type`, `id`, then `fields` in
+/// their order.
+fn line(kind: &str, id: &str, fields: Vec<(&str, Value)>) -> String {
+    let string = |s: &str| Value::from(s).to_string();
+    let mut out = format!("{{\"@context\":{},\"type\":{},\"id\":{}", string(CONTEXT_IRI), string(kind), string(id));
+    for (key, value) in fields {
+        out.push(',');
+        out += &string(key);
+        out.push(':');
+        out += &value.to_string();
+    }
+    out + "}\n"
+}
+
+/// The document for a context IRI: [`CONTEXT`] for [`CONTEXT_IRI`], an error
+/// naming any other IRI. Nothing is fetched.
+pub(crate) fn load_document(iri: &str) -> Result<LoadedDocument, Box<dyn std::error::Error + Send + Sync>> {
+    if iri != CONTEXT_IRI {
+        return Err(format!("narratives lines use only the context {CONTEXT_IRI}, not {iri}").into());
+    }
+    Ok(LoadedDocument {
+        url: CONTEXT_IRI.to_string(),
+        content: CONTEXT.as_bytes().to_vec(),
+        format: RdfFormat::JsonLd { profile: JsonLdProfile::Context.into() },
+    })
+}
+
+/// The triples of narratives lines (one JSON-LD object per line), as
+/// N-Triples in line order. Blank lines are skipped. Lines are read in
+/// parallel, each on its own. A line that does not parse, or whose
+/// `@context` is anything but the string [`CONTEXT_IRI`] given once
+/// (another IRI, an inline object, an array, none at all), is an error that
+/// names the line, the first such line if there are several.
+pub fn to_ntriples(jsonl: &str) -> anyhow::Result<String> {
+    let lines: Vec<(usize, &str)> = jsonl.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()).collect();
+    let parts: Vec<anyhow::Result<Vec<u8>>> = lines
+        .par_iter()
+        .map(|&(n, line)| {
+            let quads = parse_line(line).map_err(|e| anyhow::anyhow!("narratives line {}: {e}", n + 1))?;
+            let mut out = RdfSerializer::from_format(RdfFormat::NTriples).for_writer(Vec::new());
+            for quad in &quads {
+                out.serialize_quad(quad)?;
+            }
+            Ok(out.finish()?)
+        })
+        .collect();
+    let mut all = Vec::new();
+    for part in parts {
+        all.extend(part?);
+    }
+    Ok(String::from_utf8(all)?)
+}
+
+/// The quads of one narratives line, its `@context` checked first.
+pub(crate) fn parse_line(line: &str) -> anyhow::Result<Vec<Quad>> {
+    shipped_context(line).map_err(anyhow::Error::msg)?;
+    let parser = RdfParser::from_format(RdfFormat::JsonLd { profile: JsonLdProfile::Streaming.into() })
+        .for_slice(line)
+        .with_document_loader(load_document);
+    Ok(parser.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Whether a line is a JSON object whose `@context` is the string
+/// [`CONTEXT_IRI`], given once; if not, what is wrong.
+fn shipped_context(line: &str) -> Result<(), String> {
+    match serde_json::from_str::<LineContext>(line) {
+        Ok(LineContext(Some(c))) if c == CONTEXT_IRI => Ok(()),
+        Ok(LineContext(Some(c))) => Err(format!("the @context is {c}, not \"{CONTEXT_IRI}\"")),
+        Ok(LineContext(None)) => Err(format!("no @context; every line names \"{CONTEXT_IRI}\"")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// A line's `@context`, read without building the rest of the line. Only a
+/// JSON object deserializes into it.
+struct LineContext(Option<serde_json::Value>);
+
+impl<'de> serde::Deserialize<'de> for LineContext {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = LineContext;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<LineContext, A::Error> {
+                let mut context = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key != "@context" {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else if context.replace(map.next_value()?).is_some() {
+                        return Err(serde::de::Error::duplicate_field("@context"));
+                    }
+                }
+                Ok(LineContext(context))
+            }
+        }
+        d.deserialize_map(Object)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::kinds::Kind;
+    use super::super::link::Reason;
+    use super::super::runs::{Family, Lang, Position, Run};
+    use super::*;
+
+    #[test]
+    fn a_line_expands_to_its_triples() {
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/0123456789ab","text":"x","position":"Doc","startLine":3,"documents":"https://ontosys.io/id/p/e"}"#;
+        let nt = to_ntriples(line).unwrap();
+        assert!(nt.contains("<https://ontosys.io/id/p/narrative/a.rs/0123456789ab> <https://ontosys.io/ns/code#position> <https://ontosys.io/ns/code#Doc> ."), "{nt}");
+        assert!(nt.contains("<http://example.org/code/startLine> \"3\"^^<http://www.w3.org/2001/XMLSchema#integer> ."), "{nt}");
+    }
+
+    #[test]
+    fn a_reverse_term_states_the_projects_file() {
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"TextFile","id":"https://ontosys.io/id/p/file/a.md","fileOf":"http://example.org/data/project/p"}"#;
+        let nt = to_ntriples(line).unwrap();
+        assert!(nt.contains("<http://example.org/data/project/p> <http://example.org/code/hasFile> <https://ontosys.io/id/p/file/a.md> ."), "{nt}");
+    }
+
+    #[test]
+    fn any_other_context_is_refused() {
+        let line = r#"{"@context":"https://example.com/ctx.jsonld","type":"Comment","id":"https://x/y"}"#;
+        let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.contains("https://example.com/ctx.jsonld"), "{err}");
+    }
+
+    const LINE: &str = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x"}"#;
+
+    #[test]
+    fn a_blank_line_between_lines_is_skipped() {
+        let other = LINE.replace("a.rs/1", "a.rs/2");
+        let both = to_ntriples(&format!("{LINE}\n  \n{other}\n")).unwrap();
+        assert_eq!(both, to_ntriples(LINE).unwrap() + &to_ntriples(&other).unwrap());
+    }
+
+    /// The streaming profile wants `type` right after `@context`, so this
+    /// third line (blank lines count) fails in the JSON-LD parser itself.
+    #[test]
+    fn an_error_names_its_line_blank_lines_counted() {
+        let bad = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","id":"https://x/y","type":"Comment"}"#;
+        let err = to_ntriples(&format!("{LINE}\n\n{bad}\n")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 3: "), "{err}");
+    }
+
+    #[test]
+    fn an_inline_context_is_refused() {
+        let line = r#"{"@context":{"@vocab":"http://other.example/"},"type":"Comment","id":"https://x/y"}"#;
+        let err = to_ntriples(&format!("{LINE}\n{line}")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 2: the @context is {"), "{err}");
+    }
+
+    #[test]
+    fn an_array_context_is_refused() {
+        let line = r#"{"@context":["https://ontosys.io/ns/narratives.jsonld",{"text":"http://other.example/t"}],"type":"Comment","id":"https://x/y","text":"x"}"#;
+        let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: the @context is ["), "{err}");
+    }
+
+    #[test]
+    fn a_line_with_no_context_is_refused() {
+        let err = to_ntriples(r#"{"type":"Comment","id":"https://x/y","text":"x"}"#).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: no @context"), "{err}");
+    }
+
+    #[test]
+    fn a_context_given_twice_is_refused() {
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","@context":{"text":"http://other.example/t"},"type":"Comment","id":"https://x/y"}"#;
+        let err = to_ntriples(line).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: ") && err.contains("duplicate field `@context`"), "{err}");
+    }
+
+    #[test]
+    fn a_line_that_is_not_an_object_is_refused() {
+        let err = to_ntriples(&format!("[{LINE}]")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 1: invalid type: sequence"), "{err}");
+    }
+
+    #[test]
+    fn the_loader_serves_only_the_shipped_context() {
+        assert_eq!(load_document(CONTEXT_IRI).unwrap().content, CONTEXT.as_bytes());
+        let err = load_document("https://example.com/ctx.jsonld").err().unwrap().to_string();
+        assert!(err.contains("https://example.com/ctx.jsonld"), "{err}");
+    }
+
+    fn narrative(path: &str, bytes: (usize, usize), lines: (usize, usize), position: Position) -> Narrative {
+        Narrative {
+            iri: format!("https://ontosys.io/id/p/narrative/{path}/{}", bytes.0),
+            path: path.to_string(),
+            lang: Lang::Rust,
+            blob: "b1".to_string(),
+            run: Run {
+                family: Family::Plain,
+                position,
+                start_byte: bytes.0,
+                end_byte: bytes.1,
+                start_line: lines.0,
+                end_line: lines.1,
+                tokens: vec![bytes],
+                text: "t".to_string(),
+                target: None,
+                inner_of_mod: false,
+                in_error: false,
+            },
+            text: "t".to_string(),
+            persons: BTreeSet::new(),
+            kinds: Vec::new(),
+            in_file: format!("http://example.org/data/project/p/file/{path}"),
+            links: Vec::new(),
+            unlinked: None,
+            same_run_as: None,
+        }
+    }
+
+    fn extra() -> Extra {
+        Extra {
+            project_id: "p".to_string(),
+            project_iri: "http://example.org/data/project/p".to_string(),
+            text_files: ["z.md", "a.md", "a.md"].map(String::from).to_vec(),
+            persons: ["abcd", "00ff"].map(String::from).into(),
+            submodules: vec![("vendor/z".to_string(), "c2".to_string()), ("vendor/a".to_string(), "c1".to_string())],
+            read: ReadNode { build_iri: "https://ontosys.io/id/p/build/7".to_string(), shallow: false, totals: vec![("commentsFound", 3), ("commentsKept", 2)] },
+        }
+    }
+
+    /// A narrative with every field set.
+    fn full() -> Narrative {
+        let mut n = narrative("a.rs", (10, 20), (2, 3), Position::Doc);
+        n.kinds = vec![Kind::Caution, Kind::Task];
+        n.persons = ["abcd".to_string()].into();
+        n.links = vec![
+            (LinkKind::Documents, "http://example.org/data/project/p/file/a.rs/fn/f".to_string()),
+            (LinkKind::Precedes, "http://example.org/data/project/p/file/a.rs/fn/g".to_string()),
+            (LinkKind::CommentsInside, "http://example.org/data/project/p/file/a.rs/mod/m".to_string()),
+        ];
+        n.unlinked = Some(Reason::NotInGraph);
+        n.same_run_as = Some("https://ontosys.io/id/p/narrative/a.rs/go".to_string());
+        n
+    }
+
+    /// A line's keys in the order they are written.
+    fn keys(line: &str) -> Result<Vec<String>, serde_json::Error> {
+        struct Keys;
+        impl<'de> serde::de::Visitor<'de> for Keys {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Vec<String>, A::Error> {
+                let mut keys = Vec::new();
+                while let Some(k) = map.next_key::<String>()? {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                    keys.push(k);
+                }
+                Ok(keys)
+            }
+        }
+        serde::Deserializer::deserialize_map(&mut serde_json::Deserializer::from_str(line), Keys)
+    }
+
+    #[test]
+    fn keys_start_with_context_type_id() {
+        assert!(keys("[1]").is_err(), "only an object has keys");
+        let out = write_lines(&[full()], &extra());
+        let lines: Vec<&str> = out.lines().collect();
+        let all: Vec<Vec<String>> = lines.iter().map(|l| keys(l).unwrap()).collect();
+        let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types, ["TextFile", "TextFile", "Comment", "Person", "Person", "UnreadSubmodule", "UnreadSubmodule", "NarrativesRead"]);
+        for k in &all {
+            assert_eq!(k[..3], ["@context", "type", "id"]);
+        }
+        let rest = |i: usize| all[i][3..].to_vec();
+        assert_eq!(rest(0), ["path", "fileOf"]);
+        assert_eq!(
+            rest(2),
+            ["text", "position", "kind", "blob", "startLine", "endLine", "startByte", "endByte", "inFile", "documents", "precedes", "commentsInside", "unlinkedBecause", "mentionsPerson", "sameRunAs"]
+        );
+        assert!(rest(3).is_empty(), "a person has nothing but its links");
+        assert_eq!(rest(5), ["path", "gitlink"]);
+        assert_eq!(rest(7), ["ofBuild", "shallow", "commentsFound", "commentsKept", "submoduleNotRead"]);
+        assert!(out.ends_with("}\n") && lines.iter().all(|l| l.starts_with(&format!("{{\"@context\":\"{CONTEXT_IRI}\",\"type\":"))));
+    }
+
+    #[test]
+    fn a_line_round_trips_to_its_triples() {
+        let nt = to_ntriples(&write_lines(&[full()], &extra())).unwrap();
+        let got: Vec<&str> = nt.lines().collect();
+        let (c, x, xsd) = ("https://ontosys.io/ns/code#", "http://example.org/code/", "http://www.w3.org/2001/XMLSchema#");
+        let ty = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>";
+        let (id, data) = ("https://ontosys.io/id/p", "http://example.org/data/project/p");
+        let int = |n: usize| format!("\"{n}\"^^<{xsd}integer>");
+        let s = format!("<{id}/narrative/a.rs/10>");
+        let read = format!("<{id}/build/7/narratives>");
+        let want: BTreeSet<String> = [
+            format!("<{id}/file/a.md> {ty} <{c}TextFile> ."),
+            format!("<{id}/file/a.md> <{x}filePath> \"a.md\" ."),
+            format!("<{data}> <{x}hasFile> <{id}/file/a.md> ."),
+            format!("<{id}/file/z.md> {ty} <{c}TextFile> ."),
+            format!("<{id}/file/z.md> <{x}filePath> \"z.md\" ."),
+            format!("<{data}> <{x}hasFile> <{id}/file/z.md> ."),
+            format!("{s} {ty} <{c}Comment> ."),
+            format!("{s} <{c}text> \"t\" ."),
+            format!("{s} <{c}position> <{c}Doc> ."),
+            format!("{s} <{c}kind> <{c}Caution> ."),
+            format!("{s} <{c}kind> <{c}Task> ."),
+            format!("{s} <{c}blob> \"b1\" ."),
+            format!("{s} <{x}startLine> {} .", int(2)),
+            format!("{s} <{x}endLine> {} .", int(3)),
+            format!("{s} <{c}startByte> {} .", int(10)),
+            format!("{s} <{c}endByte> {} .", int(20)),
+            format!("{s} <{c}inFile> <{data}/file/a.rs> ."),
+            format!("{s} <{c}documents> <{data}/file/a.rs/fn/f> ."),
+            format!("{s} <{c}precedes> <{data}/file/a.rs/fn/g> ."),
+            format!("{s} <{c}commentsInside> <{data}/file/a.rs/mod/m> ."),
+            format!("{s} <{c}unlinkedBecause> <{c}NotInGraph> ."),
+            format!("{s} <{c}mentionsPerson> <{id}/person/abcd> ."),
+            format!("{s} <{c}sameRunAs> <{id}/narrative/a.rs/go> ."),
+            format!("<{id}/person/00ff> {ty} <{c}Person> ."),
+            format!("<{id}/person/abcd> {ty} <{c}Person> ."),
+            format!("<{id}/submodule/vendor/a> {ty} <{c}UnreadSubmodule> ."),
+            format!("<{id}/submodule/vendor/a> <{x}filePath> \"vendor/a\" ."),
+            format!("<{id}/submodule/vendor/a> <{c}gitlink> \"c1\" ."),
+            format!("<{id}/submodule/vendor/z> {ty} <{c}UnreadSubmodule> ."),
+            format!("<{id}/submodule/vendor/z> <{x}filePath> \"vendor/z\" ."),
+            format!("<{id}/submodule/vendor/z> <{c}gitlink> \"c2\" ."),
+            format!("{read} {ty} <{c}NarrativesRead> ."),
+            format!("{read} <{c}ofBuild> <{id}/build/7> ."),
+            format!("{read} <{c}shallow> \"false\"^^<{xsd}boolean> ."),
+            format!("{read} <{c}commentsFound> {} .", int(3)),
+            format!("{read} <{c}commentsKept> {} .", int(2)),
+            format!("{read} <{c}submoduleNotRead> <{id}/submodule/vendor/a> ."),
+            format!("{read} <{c}submoduleNotRead> <{id}/submodule/vendor/z> ."),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got.iter().map(|l| l.to_string()).collect::<BTreeSet<_>>(), want);
+        assert_eq!(got.len(), want.len(), "each fact once:\n{nt}");
+    }
+
+    #[test]
+    fn texts_with_quotes_newlines_and_unicode_survive() {
+        let text = "say \"hi\" \\ back\nline two\ttab é 字 🦀 \u{1} \u{2028} [person:abcd]";
+        let mut n = narrative("a.rs", (0, 9), (1, 2), Position::FileHeader);
+        n.text = text.to_string();
+        let out = write_lines(&[n], &extra());
+        let comment = out.lines().find(|l| l.contains("\"type\":\"Comment\"")).unwrap();
+        assert_eq!(out.lines().count(), 8, "a text stays on its line");
+        let quads = parse_line(comment).unwrap();
+        let held: Vec<&str> = quads.iter().filter(|q| q.predicate.as_str() == "https://ontosys.io/ns/code#text").filter_map(|q| if let oxigraph::model::Term::Literal(l) = &q.object { Some(l.value()) } else { None }).collect();
+        assert_eq!(held, [text]);
+    }
+
+    /// Within a file, comments come in their file's order, each with its
+    /// exact place, linked or not.
+    #[test]
+    fn comments_follow_their_file_sequence() {
+        let mut linked = narrative("a.rs", (40, 50), (4, 4), Position::InsideBody);
+        linked.links = vec![(LinkKind::CommentsInside, "http://example.org/data/project/p/file/a.rs/fn/f".to_string())];
+        let mut refused = narrative("b.rs", (50, 60), (6, 6), Position::Doc);
+        refused.unlinked = Some(Reason::FileChangedSinceCommit);
+        let given = [refused, narrative("a.rs", (90, 99), (9, 9), Position::Elsewhere), narrative("a.rs", (10, 20), (1, 2), Position::FileHeader), narrative("b.rs", (5, 9), (1, 1), Position::Trailing), linked];
+        let out = write_lines(&given, &extra());
+        let comments: Vec<Value> = out.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).filter(|v| v["type"] == "Comment").collect();
+        let order: Vec<(String, u64)> = comments.iter().map(|v| (v["inFile"].as_str().unwrap().rsplit('/').next().unwrap().to_string(), v["startByte"].as_u64().unwrap())).collect();
+        assert_eq!(order, [("a.rs", 10), ("a.rs", 40), ("a.rs", 90), ("b.rs", 5), ("b.rs", 50)].map(|(f, b)| (f.to_string(), b)));
+        for v in &comments {
+            for key in ["blob", "startByte", "endByte", "startLine", "endLine", "position"] {
+                assert!(v.get(key).is_some(), "{key} in {v}");
+            }
+        }
+        let empty = Extra { text_files: Vec::new(), persons: BTreeSet::new(), submodules: Vec::new(), ..extra() };
+        let none = write_lines(&[], &empty);
+        assert_eq!(keys(none.trim_end()).unwrap()[3..], ["ofBuild", "shallow", "commentsFound", "commentsKept"], "no submodule, no list: {none}");
+    }
+
+    #[test]
+    fn each_position_and_reason_names_its_term() {
+        let ttl = include_str!("../../ontology/narratives.ttl");
+        use Position::*;
+        let positions: Vec<&str> = [Doc, Trailing, InsideBody, AboveDeclaration, FileHeader, Elsewhere].iter().map(|p| p.local()).collect();
+        assert_eq!(positions, ["Doc", "Trailing", "InsideBody", "AboveDeclaration", "FileHeader", "Elsewhere"]);
+        for n in positions {
+            assert!(ttl.contains(&format!("code:{n} a owl:NamedIndividual, code:CommentPosition")), "{n}");
+        }
+        let reasons: Vec<&str> = [Reason::InSyntaxError, Reason::FileChangedSinceCommit, Reason::NotInGraph].iter().map(|r| r.local()).collect();
+        assert_eq!(reasons, ["InSyntaxError", "FileChangedSinceCommit", "NotInGraph"]);
+        for n in reasons {
+            assert!(ttl.contains(&format!("code:{n} a owl:NamedIndividual, code:UnlinkedReason")), "{n}");
+        }
+    }
+
+    /// Lines are read in parallel and joined in line order; of two bad
+    /// lines, the first is named.
+    #[test]
+    fn many_lines_join_in_line_order() {
+        let lines: Vec<String> = (0..400).map(|i| LINE.replace("a.rs/1", &format!("a.rs/{i}"))).collect();
+        let each: String = lines.iter().map(|l| to_ntriples(l).unwrap()).collect();
+        assert_eq!(to_ntriples(&lines.join("\n")).unwrap(), each);
+        let mut bad = lines.clone();
+        bad[3] = "{}".to_string();
+        bad[300] = "[]".to_string();
+        let err = to_ntriples(&bad.join("\n")).unwrap_err().to_string();
+        assert!(err.starts_with("narratives line 4: no @context"), "{err}");
+    }
+}

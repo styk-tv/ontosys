@@ -36,6 +36,20 @@ pub(crate) enum Position {
     Elsewhere,
 }
 
+impl Position {
+    /// The term's local name in the narratives vocabulary (`code:<name>`).
+    pub(crate) fn local(self) -> &'static str {
+        match self {
+            Position::Doc => "Doc",
+            Position::Trailing => "Trailing",
+            Position::InsideBody => "InsideBody",
+            Position::AboveDeclaration => "AboveDeclaration",
+            Position::FileHeader => "FileHeader",
+            Position::Elsewhere => "Elsewhere",
+        }
+    }
+}
+
 /// The declaration a run's position points at: its start line as the graph
 /// states it, and its name.
 #[derive(Clone, PartialEq, Eq, Debug)]

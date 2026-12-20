@@ -26,6 +26,17 @@ pub(crate) enum Reason {
     NotInGraph,
 }
 
+impl Reason {
+    /// The term's local name in the narratives vocabulary (`code:<name>`).
+    pub(crate) fn local(self) -> &'static str {
+        match self {
+            Reason::InSyntaxError => "InSyntaxError",
+            Reason::FileChangedSinceCommit => "FileChangedSinceCommit",
+            Reason::NotInGraph => "NotInGraph",
+        }
+    }
+}
+
 /// One narrative.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) struct Narrative {

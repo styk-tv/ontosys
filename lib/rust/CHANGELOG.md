@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.19.31 — narratives as JSON-LD lines
+
+- Narratives (not yet a stable API): written one JSON-LD object per line,
+  each naming the shipped context. First come the text files the graph holds
+  no node for, then each file's comments in their order in the file, then
+  the people they name, the submodules not read, and what the build read.
+  Every comment keeps its blob, bytes, lines and position, linked or not.
+  Keys come in one fixed order, starting with `@context`, `type` and `id`.
+- `narratives::to_ntriples` reads the lines in parallel and joins them in
+  line order; of several bad lines it names the first.
+
 ## 0.19.30 — narratives linked by fixed rules
 
 - Narratives (not yet a stable API): each comment run becomes a narrative
