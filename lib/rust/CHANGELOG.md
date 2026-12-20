@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.20.1 — narratives: an `@` word is a person only where one is meant
+
+- In narratives, an `@` word is hashed as a person only when it follows a
+  space, an opening bracket, a comma or an opening quote. Doc commands and
+  tags written mid-line (`@ref`, `@param`, `@minLength`), decorators named
+  in prose (`@staticmethod`), operators and directives (`+@all`,
+  `(a@b)@c`, `:@YES`), paths and members (`@types/node`,
+  `@torch._dynamo`) and numbers (`@1`) now stay as written.
+
 ## 0.20.0 — narratives: every doc reaches its declaration
 
 - Narratives (`ontosys build --narratives`, not yet a stable API): on the

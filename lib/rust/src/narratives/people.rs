@@ -207,12 +207,55 @@ fn author_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> Strin
     format!("{}{}{}", &line[..start], token(person_id(salt, arg, ""), ids), &line[start + arg.len()..])
 }
 
+/// Words an `@` makes a command, a tag, an annotation or a directive of a
+/// documentation tool or a language, never a person, wherever they stand:
+/// JSDoc, TSDoc, Javadoc and Java's own annotations, Doxygen, Python's
+/// standard decorators, JSON Schema annotations written in JSDoc,
+/// Objective-C directives, CSS at-rules, and generated-code and lint markers.
+/// Lower case and sorted; a handle is looked up lower-cased.
+const NOT_PEOPLE: &[&str] = &[
+    "a", "abstract", "abstractclassmethod", "abstractmethod", "abstractproperty", "abstractstaticmethod", "access",
+    "addtogroup", "alias", "alpha", "anchor", "arg", "argument", "async", "asynccontextmanager", "attention",
+    "augments", "author", "autoreleasepool", "available", "b", "beta", "borrows", "brief", "bug", "c", "cache",
+    "callback", "callergraph", "callgraph", "catch", "charset", "cite", "class", "classdesc", "classmethod",
+    "code", "cond", "const", "constant", "constructor", "constructs", "container", "contentencoding",
+    "contentmediatype", "contextmanager", "copybrief", "copydetails", "copydoc", "copyright", "dataclass", "date",
+    "decorator", "def", "default", "defaultvalue", "defgroup", "deprecated", "desc", "description", "details",
+    "dir", "discriminator", "docroot", "dot", "dynamic", "e", "else", "elseif", "em", "emits", "encode", "end",
+    "endcode", "endcond", "endif", "endlink", "endverbatim", "enum", "event", "eventproperty", "example",
+    "examples", "exception", "exclusivemaximum", "exclusiveminimum", "expectedfailure", "experimental", "exports",
+    "extends", "external", "f", "file", "fileoverview", "final", "finally", "fires", "fixture", "flow", "fn",
+    "font-face", "format", "func", "function", "functionalinterface", "generated", "generator", "global",
+    "headerfile", "hidden", "hideconstructor", "hideinitializer", "host", "htmlinclude", "htmlonly", "if", "ifnot",
+    "ignore", "image", "implementation", "implements", "import", "include", "includelineno", "index", "ingroup",
+    "inheritdoc", "inner", "instance", "interface", "internal", "invariant", "jsx", "keyframes", "kind", "label",
+    "layer", "lends", "li", "license", "line", "link", "linkcode", "linkplain", "lint-ignore", "listens",
+    "literal", "mainpage", "maximum", "maxitems", "maxlength", "maxproperties", "media", "member", "memberof",
+    "method", "minimum", "minitems", "minlength", "minproperties", "mixes", "mixin", "module", "multipleof", "n",
+    "name", "namespace", "nocommit", "noflow", "noformat", "nolint", "nosubgrouping", "note", "nullable",
+    "optional", "overload", "override", "overview", "p", "package", "packagedocumentation", "page", "par",
+    "paragraph", "param", "patch", "pattern", "post", "pre", "preserve", "private", "privateremarks",
+    "privatesection", "prop", "property", "protected", "protectedsection", "protocol", "public", "publicsection",
+    "pure", "readonly", "ref", "refitem", "related", "relatedalso", "relates", "relatesalso", "remark", "remarks",
+    "required", "requires", "result", "return", "returns", "retval", "rtfonly", "sa", "safevarargs", "sealed",
+    "section", "see", "selector", "serial", "serialdata", "serialfield", "short", "showinitializer", "since",
+    "singledispatch", "singledispatchmethod", "skip", "skipif", "skipline", "skipunless", "snippet", "static",
+    "staticmethod", "struct", "subpage", "subsection", "subsubsection", "summary", "supports", "suppresswarnings",
+    "synchronized", "synthesize", "systemproperty", "test", "this", "throw", "throws", "title", "todo", "tparam",
+    "try", "ts-check", "ts-expect-error", "ts-ignore", "ts-nocheck", "tutorial", "type", "typedef", "typeparam",
+    "union", "unique", "uniqueitems", "until", "value", "var", "variation", "verbatim", "version", "virtual",
+    "warning", "weakgroup", "wraps", "xmlonly", "xrefitem", "yield", "yields",
+];
+
 /// Each @handle replaced by its token where a person is meant: `@` and 1 to
-/// 39 of `[A-Za-z0-9-]`, the first a letter or digit, with no word character
-/// right after (else it is part of an identifier); not starting the line, not
-/// after a word character, `.`, `/`, `{` or a backtick, nor after a quote that
-/// ends a literal (`"hello"@en`, a language tag), not before `(` or `.` and a
-/// letter, not in a backtick span, and not the `@author` tag.
+/// 39 of `[A-Za-z0-9-]`, the first a letter or digit, not digits alone, with
+/// no word character right after (else it is part of an identifier); not
+/// starting the line; after whitespace, `(`, `[`, `<`, `,` or a quote that
+/// opens, never after one that ends a literal (`"hello"@en`, a language tag)
+/// or after anything else (`+@all`, `(a@b)@c`, `:@YES`); not before `(`, `/`,
+/// `[`, `=`, or `.` and a word character (a call, a path or a member); not
+/// in a backtick span; and not a word of `NOT_PEOPLE` (`@ref`, `@param`,
+/// `@staticmethod`) nor the `@author` tag.
 fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let mut out = String::with_capacity(line.len());
@@ -227,13 +270,15 @@ fn handles_replaced(line: &str, salt: &Salt, ids: &mut BTreeSet<String>) -> Stri
         let person = (1..=39).contains(&run)
             && !closes
             && handle.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && !handle.bytes().all(|b| b.is_ascii_digit())
             && !after.starts_with(is_word)
             && handle != "author"
             && !line[..at].trim().is_empty()
-            && !before.is_some_and(|c| is_word(c) || matches!(c, '.' | '/' | '{' | '`'))
-            && !after.starts_with('(')
-            && !(after.starts_with('.') && after[1..].chars().next().is_some_and(|c| c.is_alphabetic()))
-            && line[..at].matches('`').count().is_multiple_of(2);
+            && before.is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '<' | ',' | '"' | '\''))
+            && !after.starts_with(['(', '/', '[', '='])
+            && !(after.starts_with('.') && after[1..].chars().next().is_some_and(is_word))
+            && line[..at].matches('`').count().is_multiple_of(2)
+            && NOT_PEOPLE.binary_search(&handle.to_ascii_lowercase().as_str()).is_err();
         if person {
             out.push_str(&line[last..at]);
             out.push_str(&token(person_id(salt, "", &format!("@{}", handle.to_lowercase())), ids));
@@ -339,6 +384,48 @@ mod tests {
         assert_eq!(tokenize("cc @Octo", &s, &none()).0, tokenize("cc @octo", &s, &none()).0, "a handle is case-blind");
         assert_eq!(tokenize("TODO(@hubot7): x", &s, &none()).0, format!("TODO([person:{}]): x", person_id(&s, "", "@hubot7")));
         assert_eq!(tokenize("say \"@octo\"", &s, &none()).0, format!("say \"[person:{}]\"", person_id(&s, "", "@octo")), "a quote that opens is no literal's end");
+    }
+
+    /// Found on the corpora, each hashed as a person before: a doc command or
+    /// a decorator written mid-line, a handle after an operator or a colon,
+    /// one a path or a member follows, and a number.
+    #[test]
+    fn doc_commands_operators_paths_and_numbers_are_not_people() {
+        let s = Salt("ab".into());
+        for keep in [
+            "the families: 1. @ref XXH32_family",
+            "| XXH3_64bits() | @b AVX2 | 64 |",
+            "forces @p var into a register",
+            "When @c WEBVIEW_API is not defined",
+            "The name of the thing. @minLength 1",
+            "< @private Bit 5 of EBX",
+            "through the function due to its @staticmethod forward",
+            "Case A: It is a @property",
+            "inside a @generated file",
+            "it's not the case  # @lint-ignore",
+            "fix this @TODO later",
+            "When +@all or allcommands is given",
+            "the +@all or -@all rule",
+            "rand [0,1) -> (a@b)@c has elements",
+            "setValue:@YES forKey:@\"x\"",
+            "Global SKIP (from @torch._dynamo.skip",
+            "xs: ~2px @16px/rem",
+            "install @types/node first",
+            "see @x[0] and @y=1",
+            "copies (e.g. @1, @2) into a wrapper",
+            "base + @3",
+        ] {
+            assert_eq!(tokenize(keep, &s, &none()).0, keep, "{keep}");
+        }
+        let id = |h: &str| format!("[person:{}]", person_id(&s, "", h));
+        assert_eq!(tokenize("cc @octo, [@hubot7] <@ann-b>,@zed9", &s, &none()).0, format!("cc {}, [{}] <{}>,{}", id("@octo"), id("@hubot7"), id("@ann-b"), id("@zed9")), "after a space, an opening bracket or a comma, a handle is a person");
+    }
+
+    /// The vocabulary is sorted and lower case, as the lookup needs.
+    #[test]
+    fn the_vocabulary_is_sorted_and_lower_case() {
+        assert!(NOT_PEOPLE.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+        assert!(NOT_PEOPLE.iter().all(|w| *w == w.to_lowercase() && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')), "lower case, as a handle is read");
     }
 
     #[test]
