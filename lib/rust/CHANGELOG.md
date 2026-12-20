@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.19.30 — narratives linked by fixed rules
+
+- Narratives (not yet a stable API): each comment run becomes a narrative
+  with a content-addressed IRI (its file and the hash of its text, so it
+  stays put when lines move) and at most one primary link, chosen by its
+  position: a doc `documents` its declaration, a comment above one
+  `precedes` it, a comment in a body is `commentsInside` the innermost
+  entity whose span holds it, and a C field's or member's same-line comment
+  documents it when nothing else does. Any run may also be
+  `commentsInside` its enclosing entity.
+- A run in a syntax error, in a file whose working lines differ from the
+  commit's, or pointing at something the graph does not hold, gets no
+  link and says why. Line endings alone do not make a file changed.
+
 ## 0.19.29 — facts read back from the graph
 
 - Narratives (not yet a stable API): one pass over `graph.nt` reads what
