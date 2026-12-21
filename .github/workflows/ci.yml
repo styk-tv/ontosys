@@ -110,6 +110,9 @@ jobs:
       - name: The same answers as the command line
         run: bash tests/parity.sh target/debug/ontosys "lib/js/dist/ontosys-$(node -p "require('./lib/js/package.json').version").tgz"
 
+      - name: The live example on the package (examples/live)
+        run: node --test examples/live/test/live.test.mjs
+
   # The PyPI package `ontosys`: lib/python built by maturin into a wheel, installed in a fresh virtual environment and
   # tested there as a user installs it, then held to the command line on the same build (tests/parity.sh).
   python:

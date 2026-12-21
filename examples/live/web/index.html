@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ontosys live</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>ontosys live</h1>
+    <p>A repository's graph, built in this browser. The relay streams a commit's archive as git writes it; a Worker runs
+      ontosys's WebAssembly on the stream and keeps the build in this browser's private storage, each file named by its
+      SHA-256. Nothing is written to the server's disk, and no checkout is touched.</p>
+  </header>
+
+  <section id="source">
+    <h2>Source</h2>
+    <form id="form">
+      <fieldset>
+        <label><input type="radio" name="kind" value="local" checked> Relayed repository</label>
+        <select id="repo" aria-label="Repository"></select>
+        <input id="ref" value="HEAD" aria-label="Ref" title="A branch, tag or commit">
+        <input id="folder" placeholder="folder (optional)" aria-label="Folder">
+      </fieldset>
+      <fieldset id="github" hidden>
+        <label><input type="radio" name="kind" value="github"> GitHub</label>
+        <input id="gh" placeholder="owner/repository" aria-label="GitHub repository">
+        <input id="ghref" value="HEAD" aria-label="GitHub ref">
+      </fieldset>
+      <button id="build" type="submit">Build</button>
+      <span id="status" role="status"></span>
+    </form>
+  </section>
+
+  <section id="tiles" aria-label="Measures">
+    <div><span id="received">–</span><small>received</small></div>
+    <div><span id="read">–</span><small>archive read</small></div>
+    <div><span id="files">–</span><small>files</small></div>
+    <div><span id="source-bytes">–</span><small>source</small></div>
+    <div><span id="core">–</span><small>inside ontosys</small></div>
+    <div><span id="memory">–</span><small>module memory</small></div>
+    <div><span id="stored">–</span><small>kept in this browser</small></div>
+  </section>
+
+  <section id="built" hidden>
+    <h2>Build</h2>
+    <p id="about"></p>
+    <table>
+      <thead><tr><th>File</th><th>Size</th><th>SHA-256</th><th></th></tr></thead>
+      <tbody id="outputs"></tbody>
+    </table>
+    <p class="explorer">
+      <label>Explorer <input id="explorer" placeholder="http://127.0.0.1:18090" aria-label="Explorer address"></label>
+      <a id="explorer-link" target="_blank" rel="noopener" hidden>Open the explorer</a>
+      <small>The explorer (<code>ontosys serve</code>) serves its own build; this page sends it nothing.</small>
+    </p>
+  </section>
+
+  <section id="ask" hidden>
+    <h2>Ask</h2>
+    <select id="preset" aria-label="A question"></select>
+    <textarea id="sparql" rows="7" spellcheck="false" aria-label="SPARQL"></textarea>
+    <button id="run">Ask</button>
+    <span id="answered" role="status"></span>
+    <div class="answer"><table id="answer"></table></div>
+  </section>
+
+  <section id="kept" hidden>
+    <h2>Kept in this browser</h2>
+    <ul id="kept-list"></ul>
+  </section>
+</body>
+</html>

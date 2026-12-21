@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.22.4 — a repository built in a browser Worker
+
+- `examples/live`: a page and a small relay. The relay streams a commit's
+  `git archive` as git writes it, writing nothing to disk and never touching a
+  checkout; a Worker runs the npm package on the stream and keeps the build in
+  the browser's private storage, each file named by its SHA-256. CI checks
+  that the streamed build is the package's build of the same files.
+
 ## 0.22.3 — ontosys in Python
 
 - The PyPI package `ontosys` (from `lib/python`): `build(files)` and

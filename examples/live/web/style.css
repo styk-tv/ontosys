@@ -1,0 +1,37 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1d1f23;
+  --muted: #5d6470;
+  --line: #d9dce1;
+  --tile: #f4f5f7;
+  --accent: #2d5fd3;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --fg: #e6e7ea; --muted: #a0a6b1; --line: #343841; --tile: #1f2228; --accent: #7aa2ff; }
+}
+[hidden] { display: none !important; }
+body { max-width: 72rem; margin: 2rem auto; padding: 0 1.25rem; color: var(--fg); }
+h1 { margin: 0 0 .25rem; font-size: 1.6rem; }
+h2 { font-size: 1.1rem; margin: 1.75rem 0 .5rem; }
+header p, small, #about, #answered, #status { color: var(--muted); }
+form { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; }
+fieldset { border: 0; padding: 0; margin: 0; display: flex; gap: .5rem; align-items: center; }
+input, select, textarea, button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line);
+  border-radius: 6px; padding: .3rem .5rem; }
+#ref, #ghref { width: 8rem; }
+button { background: var(--accent); color: white; border-color: var(--accent); cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+#tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); gap: .5rem; margin-top: 1.25rem; }
+#tiles div { background: var(--tile); border-radius: 8px; padding: .6rem .75rem; display: flex; flex-direction: column; }
+#tiles span { font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: .3rem .6rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+td code { font-size: .85em; }
+textarea { width: 100%; box-sizing: border-box; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .85rem;
+  margin: .5rem 0; }
+.answer { max-height: 28rem; overflow: auto; margin-top: .5rem; }
+.explorer { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center; margin-top: 1rem; }
+#kept-list { list-style: none; padding: 0; }
+#kept-list li { display: flex; gap: 1rem; align-items: center; padding: .25rem 0; border-bottom: 1px solid var(--line); }
+a { color: var(--accent); }

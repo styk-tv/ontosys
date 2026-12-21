@@ -408,7 +408,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "ontosys"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "anyhow",
  "frunk",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-js"
-version = "0.22.3"
+version = "0.22.4"
 dependencies = [
  "js-sys",
  "ontosys",

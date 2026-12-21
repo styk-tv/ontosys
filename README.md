@@ -118,6 +118,7 @@ The graph is in `.ontosys/data/`.
 - **Export** as Turtle, N-Triples or JSON-LD: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#export-it)
 - **Rebuild on every change**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#keep-it-current)
 - **Explore it in a browser**, with a view of what changed: [explorer](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.SERVE.md)
+- **Build one in a browser**, streamed from a commit and kept in the browser's own storage: [live example](https://github.com/styk-tv/ontosys/blob/main/examples/live/README.md)
 - **Follow many repositories over time**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#follow-repositories-over-time)
 
 Every command and flag: [command-line reference](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#reference).
