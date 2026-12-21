@@ -5,6 +5,8 @@
 mod check;
 mod count;
 mod delimiter;
+mod documents;
+mod documents_check;
 mod facts;
 mod git;
 mod history;
@@ -81,10 +83,28 @@ pub struct Meta {
     pub notes_kept: usize,
     /// The commits kept whose touched paths were not read.
     pub touched_unread: usize,
+    /// The documents read, the sections the checker finds in them, and the
+    /// sections written.
+    pub documents: usize,
+    pub sections_found: usize,
+    pub sections_kept: usize,
     pub islands: usize,
     /// The first failures, at most [`FIRST_FAILURES`].
     pub first_failures: Vec<String>,
     pub timings_ms: BTreeMap<&'static str, u128>,
+}
+
+impl Meta {
+    /// Adds what a file's checks verified and failed, and the first failures.
+    fn absorb(&mut self, t: check::Tally) {
+        for (into, from) in [(&mut self.verified, t.verified), (&mut self.failed, t.failed)] {
+            from.into_iter().for_each(|(k, v)| *into.entry(k.to_string()).or_default() += v);
+        }
+        self.texts_checked += t.texts_checked;
+        self.texts_differing += t.texts_differing;
+        let room = FIRST_FAILURES.saturating_sub(self.first_failures.len());
+        self.first_failures.extend(t.failures.into_iter().take(room));
+    }
 }
 
 /// How many failures `build-meta.json` lists.
@@ -98,7 +118,7 @@ pub struct Output {
 
 /// The methods whose failures are links (or reasons, or history's facts)
 /// not written.
-const LINK_METHODS: [&str; 22] = [
+const LINK_METHODS: [&str; 24] = [
     "documents",
     "precedes",
     "commentsInside",
@@ -121,6 +141,8 @@ const LINK_METHODS: [&str; 22] = [
     "taggedBy",
     "annotates",
     "touched",
+    "sections",
+    "tiling",
 ];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
@@ -128,9 +150,10 @@ const LINK_METHODS: [&str; 22] = [
 /// checked to join the project with the build's other records (V4), and the
 /// node of what was read carries every total, zeros included.
 pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
-    let Some(Checked { narratives, text_files, submodules, project_iri, history, file_iris, mut meta }) = read_checked(input)? else { return Ok(None) };
+    let Some(Checked { narratives, sections, text_files, submodules, project_iri, history, file_iris, mut meta }) = read_checked(input)? else { return Ok(None) };
     let clock = std::time::Instant::now();
     let mut persons: std::collections::BTreeSet<String> = narratives.iter().flat_map(|n| n.persons.iter().cloned()).collect();
+    persons.extend(sections.iter().flat_map(|s| s.persons.iter().cloned()));
     for c in history.commits.values() {
         persons.extend(c.persons.iter().chain(&c.author).chain(&c.committer).cloned());
         persons.extend(c.trailer_links.iter().map(|(_, id)| id).chain(c.other_trailers.iter().flat_map(|t| &t.persons)).cloned());
@@ -159,10 +182,13 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
             ("notesFound", meta.notes_found),
             ("notesKept", meta.notes_kept),
             ("touchedUnread", meta.touched_unread),
+            ("documentsRead", meta.documents),
+            ("sectionsFound", meta.sections_found),
+            ("sectionsKept", meta.sections_kept),
         ]
     };
     let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
-    let mut extra = jsonld::Extra { project_id: input.project_id.to_string(), project_iri, text_files, persons, submodules, read, history: Some(history), file_iris };
+    let mut extra = jsonld::Extra { project_id: input.project_id.to_string(), project_iri, text_files, persons, submodules, read, history: Some(history), file_iris, sections };
     let lines = jsonld::write_lines(&narratives, &extra);
     meta.timings_ms.insert("write", clock.elapsed().as_millis());
     let clock = std::time::Instant::now();
@@ -176,6 +202,7 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
 /// need and what was found.
 struct Checked {
     narratives: Vec<link::Narrative>,
+    sections: Vec<documents::Section>,
     /// The paths of the files read that the graph holds no File node for.
     text_files: Vec<String>,
     submodules: Vec<(String, String)>,
@@ -200,11 +227,14 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let tree = git.tree(&head)?;
     let submodules = tree.iter().filter(|e| e.mode == "160000").map(|e| (e.path.clone(), e.oid.clone())).collect();
     let files: Vec<(&git::TreeEntry, runs::Lang)> = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755")).filter_map(|e| runs::lang_of(&e.path, input.languages).map(|l| (e, l))).collect();
+    let docs: Vec<(&git::TreeEntry, documents::Format)> = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755")).filter_map(|e| documents::format_of(&e.path).map(|f| (e, f))).collect();
     let mailmap_entry = tree.iter().find(|e| e.path == ".mailmap" && e.mode.starts_with("100"));
     let mut oids: Vec<String> = files.iter().map(|(e, _)| e.oid.clone()).collect();
+    oids.extend(docs.iter().map(|(e, _)| e.oid.clone()));
     oids.extend(mailmap_entry.map(|e| e.oid.clone()));
     let mut blobs = git.blobs(&oids)?;
     let mailmap_text = mailmap_entry.and_then(|_| blobs.pop().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let doc_blobs = blobs.split_off(files.len());
     let mailmap = people::Mailmap::parse(&mailmap_text);
     let salt = people::salt(&git.roots(&head)?).ok_or_else(|| anyhow::anyhow!("{head} reaches no root commit"))?;
     meta.shallow = git.is_shallow()?;
@@ -234,21 +264,38 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
         })
         .collect();
     let mut narratives = Vec::new();
-    for (ns, tally, lossy) in per_file {
+    for (ns, mut tally, lossy) in per_file {
         meta.lossy_files += usize::from(lossy);
-        let add = |into: &mut BTreeMap<String, usize>, from: BTreeMap<String, usize>| from.into_iter().for_each(|(k, v)| *into.entry(k).or_default() += v);
-        add(&mut meta.found, tally.found);
-        add(&mut meta.kept, tally.kept);
-        add(&mut meta.verified, tally.verified.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
-        add(&mut meta.failed, tally.failed.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
-        meta.texts_checked += tally.texts_checked;
-        meta.texts_differing += tally.texts_differing;
-        let room = FIRST_FAILURES.saturating_sub(meta.first_failures.len());
-        meta.first_failures.extend(tally.failures.into_iter().take(room));
+        for (into, from) in [(&mut meta.found, std::mem::take(&mut tally.found)), (&mut meta.kept, std::mem::take(&mut tally.kept))] {
+            from.into_iter().for_each(|(k, v)| *into.entry(k).or_default() += v);
+        }
+        meta.absorb(tally);
         for why in ns.iter().filter_map(|n| n.unlinked) {
             *meta.unlinked.entry(why.local().to_string()).or_default() += 1;
         }
         narratives.extend(ns);
+    }
+    let present_docs: Vec<(&git::TreeEntry, documents::Format, &Vec<u8>)> = docs.iter().zip(&doc_blobs).filter_map(|((e, f), b)| b.as_ref().map(|b| (*e, *f, b))).collect();
+    meta.documents = present_docs.len();
+    meta.blobs_missing += docs.len() - present_docs.len();
+    let per_doc: Vec<(Vec<documents::Section>, check::Tally, bool)> = present_docs
+        .par_iter()
+        .map(|&(entry, format, blob)| {
+            let changed = std::fs::read(input.repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
+            let in_file = facts.files.get(&entry.path).map_or_else(|| crate::ontology::instance_iri(input.project_id, "file", &entry.path).as_str().to_string(), |f| f.iri.clone());
+            let d = documents::DocInput { project_id: input.project_id, path: &entry.path, blob_oid: &entry.oid, blob, changed, in_file: &in_file };
+            let (mut sections, lossy) = documents::sections(&d, format, &salt, &mailmap, &facts.decorators);
+            let tally = documents_check::check_sections(&entry.path, format, blob, &mut sections, &salt, &mailmap, &facts.decorators);
+            (sections, tally, lossy)
+        })
+        .collect();
+    let mut sections = Vec::new();
+    for (ss, tally, lossy) in per_doc {
+        meta.lossy_files += usize::from(lossy);
+        meta.sections_found += tally.found.values().sum::<usize>();
+        meta.sections_kept += tally.kept.values().sum::<usize>();
+        meta.absorb(tally);
+        sections.extend(ss);
     }
     if meta.shallow {
         meta.notes.push("the clone is shallow: its person ids differ from a full clone's".to_string());
@@ -281,8 +328,9 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let head_files = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755") && touched.contains(&e.path));
     let file_iris: BTreeMap<String, String> = head_files.map(|e| (e.path.clone(), facts.files.get(&e.path).map_or_else(|| crate::ontology::instance_iri(input.project_id, "file", &e.path).as_str().to_string(), |f| f.iri.clone()))).collect();
     let unheld = file_iris.keys().filter(|path| !facts.files.contains_key(*path)).cloned();
-    let text_files = narratives.iter().filter(|n| !facts.files.contains_key(&n.path)).map(|n| n.path.clone()).chain(unheld).collect();
-    Ok(Some(Checked { narratives, text_files, submodules, project_iri: facts.project_iri, history, file_iris, meta }))
+    let held_by_none = |path: &String| !facts.files.contains_key(path);
+    let text_files = narratives.iter().map(|n| &n.path).chain(sections.iter().map(|s| &s.path)).filter(|p| held_by_none(p)).cloned().chain(unheld).collect();
+    Ok(Some(Checked { narratives, sections, text_files, submodules, project_iri: facts.project_iri, history, file_iris, meta }))
 }
 
 /// Whether a working file holds its blob's lines: the bytes are the same
@@ -521,6 +569,31 @@ mod tests {
         assert_eq!(linked, typed, "every person a line names is a Person node, a folded trailer's too");
         assert!(out.jsonl.contains("\"coAuthoredBy\""));
         assert_eq!(read(&input).unwrap().unwrap().jsonl, out.jsonl, "the same state, the same bytes");
+    }
+
+    #[test]
+    fn documents_are_read_whatever_the_languages() {
+        let dir = tempfile::Builder::new().prefix("ontosys-narratives-documents-").tempdir().unwrap();
+        repo(dir.path(), "/// A.\nfn f() {}\n", 0);
+        std::fs::create_dir_all(dir.path().join("docs")).unwrap();
+        for (file, text) in [("README.md", "Intro.\n\n# Use\nRun it.\n"), ("docs/a.rst", "Title\n=====\n\nText.\n"), ("x.py", "# not read\n"), ("requirements.txt", "requests>=2\n"), ("CMakeLists.txt", "# no\n")] {
+            std::fs::write(dir.path().join(file), text).unwrap();
+        }
+        git_in(dir.path(), &["add", "-A"]);
+        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "-m", "Docs."]);
+        let graph = graph_of("A.");
+        let out = read(&input(dir.path(), &graph)).unwrap().unwrap();
+        let lines: Vec<serde_json::Value> = out.jsonl.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let sections: Vec<(&str, Option<&str>)> = lines.iter().filter(|l| l["type"] == "DocumentSection").map(|l| (l["inFile"].as_str().unwrap().rsplit_once("/file/").unwrap().1, l["heading"].as_str())).collect();
+        assert_eq!(sections, [("README.md", None), ("README.md", Some("Use")), ("docs/a.rst", Some("Title")), ("requirements.txt", None)]);
+        let text_files: Vec<&str> = lines.iter().filter(|l| l["type"] == "TextFile").map(|l| l["path"].as_str().unwrap()).collect();
+        assert_eq!(text_files, ["CMakeLists.txt", "README.md", "docs/a.rst", "requirements.txt", "x.py"], "each file the commit touched, the documents among them");
+        let m = &out.meta;
+        assert_eq!((m.documents, m.sections_found, m.sections_kept, m.islands, m.failed.values().sum::<usize>()), (3, 4, 4, 0, 0), "{:?}", m.first_failures);
+        assert!(m.verified.get("sections") == Some(&4) && m.verified.get("tiling") == Some(&4), "{:?}", m.verified);
+        let read_node = out.jsonl.lines().last().unwrap();
+        assert!(read_node.contains("\"touchedUnread\":0,\"documentsRead\":3,\"sectionsFound\":4,\"sectionsKept\":4"), "{read_node}");
+        assert_eq!(read(&input(dir.path(), &graph)).unwrap().unwrap().jsonl, out.jsonl, "the same state, the same bytes");
     }
 
     #[test]

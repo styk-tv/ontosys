@@ -32,12 +32,12 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
-    fn fail(&mut self, method: &'static str, what: String) {
+    pub(crate) fn fail(&mut self, method: &'static str, what: String) {
         *self.failed.entry(method).or_default() += 1;
         self.failures.push(format!("{method} {what}"));
     }
 
-    fn pass(&mut self, method: &'static str) {
+    pub(crate) fn pass(&mut self, method: &'static str) {
         *self.verified.entry(method).or_default() += 1;
     }
 }

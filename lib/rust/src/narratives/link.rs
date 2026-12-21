@@ -80,10 +80,7 @@ pub(crate) fn narratives(project_id: &str, file: &FileInput, runs: Vec<Run>, fac
     runs.into_iter()
         .map(|run| {
             let (text, persons) = tokenize(&run.text, salt, mailmap, &facts.decorators);
-            let hex: String = Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
-            let n = seen.entry(hex.clone()).or_insert(0);
-            *n += 1;
-            let key = if *n == 1 { format!("{}/{hex}", file.path) } else { format!("{}/{hex}-{n}", file.path) };
+            let key = numbered_key(file.path, &text, &mut seen);
             let (links, unlinked) = links(&run, file, held, &in_file, &documented);
             let same_run_as = held.and_then(|f| f.go_groups.iter().find(|g| (g.0, g.1) == (run.start_line, run.end_line))).map(|g| g.2.clone());
             Narrative {
@@ -102,6 +99,19 @@ pub(crate) fn narratives(project_id: &str, file: &FileInput, runs: Vec<Run>, fac
             }
         })
         .collect()
+}
+
+/// The key of a file's next narrative with this text: `<path>/<12 hex of
+/// its sha256>`, and `-<n>` for its n-th repeat in the file.
+pub(crate) fn numbered_key(path: &str, text: &str, seen: &mut HashMap<String, usize>) -> String {
+    let hex: String = Sha256::digest(text.as_bytes()).iter().take(6).map(|b| format!("{b:02x}")).collect();
+    let n = seen.entry(hex.clone()).or_insert(0);
+    *n += 1;
+    if *n == 1 {
+        format!("{path}/{hex}")
+    } else {
+        format!("{path}/{hex}-{n}")
+    }
 }
 
 /// A run's links, sorted, and the reason it has no primary link when its

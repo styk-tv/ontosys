@@ -1,6 +1,7 @@
 //! Narratives as JSON-LD lines: one object per node, each naming the
 //! context ontosys ships, read back to triples one line at a time.
 
+use super::documents::Section;
 use super::history::{Commit, History, TRAILER_LINKS};
 use super::link::{LinkKind, Narrative, Reason};
 use super::{CONTEXT, CONTEXT_IRI};
@@ -28,6 +29,8 @@ pub(crate) struct Extra {
     /// Each file of the built commit a commit touched, and its node: the
     /// graph's File, or a TextFile.
     pub file_iris: BTreeMap<String, String>,
+    /// The documents' sections, after their checks.
+    pub sections: Vec<Section>,
 }
 
 /// What a build read, the node `<build>/narratives`.
@@ -38,8 +41,8 @@ pub(crate) struct ReadNode {
     pub totals: Vec<(&'static str, usize)>,
 }
 
-/// The lines of a build's narratives: text files by path, comments by file
-/// and start byte (a file's sequence), people by id, unread submodules by
+/// The lines of a build's narratives: text files by path, comments and
+/// document sections by file and start byte (a file's sequence), people by id, unread submodules by
 /// path, refs (HEAD first, then by name), commits by id (each followed by
 /// its trailer nodes, in the trailers' order), merge requests by number,
 /// annotated tags by name, notes by notes ref and object, and what was read
@@ -54,10 +57,14 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
     for path in files {
         out += &line("TextFile", instance_iri(p, "file", path).as_str(), vec![("path", path.into()), ("fileOf", extra.project_iri.as_str().into())]);
     }
-    let mut comments: Vec<&Narrative> = narratives.iter().collect();
-    comments.sort_by(|a, b| (&a.path, a.run.start_byte).cmp(&(&b.path, b.run.start_byte)));
-    for n in comments {
-        out += &line("Comment", &n.iri, comment(n, p));
+    let mut texts: Vec<(&str, usize, Result<&Narrative, &Section>)> = narratives.iter().map(|n| (n.path.as_str(), n.run.start_byte, Ok(n))).collect();
+    texts.extend(extra.sections.iter().map(|s| (s.path.as_str(), s.start_byte, Err(s))));
+    texts.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, text) in texts {
+        out += &match text {
+            Ok(n) => line("Comment", &n.iri, comment(n, p)),
+            Err(s) => line("DocumentSection", &s.iri, section(s, p)),
+        };
     }
     for id in &extra.persons {
         out += &line("Person", instance_iri(p, "person", id).as_str(), Vec::new());
@@ -170,6 +177,29 @@ fn comment(n: &Narrative, project_id: &str) -> Vec<(&'static str, Value)> {
     }
     if let Some(group) = &n.same_run_as {
         fields.push(("sameRunAs", group.as_str().into()));
+    }
+    fields
+}
+
+/// A section's fields after its id: its text, heading and level, kinds, its
+/// exact place, its anchor and the people it names.
+fn section(s: &Section, project_id: &str) -> Vec<(&'static str, Value)> {
+    let mut fields: Vec<(&str, Value)> = vec![("text", s.text.as_str().into())];
+    fields.extend(s.heading.as_deref().map(|h| ("heading", h.into())));
+    fields.extend(s.level.map(|l| ("level", l.into())));
+    if !s.kinds.is_empty() {
+        fields.push(("kind", s.kinds.iter().map(|k| k.local()).collect()));
+    }
+    fields.extend([
+        ("blob", s.blob.as_str().into()),
+        ("startLine", s.start_line.into()),
+        ("endLine", s.end_line.into()),
+        ("startByte", s.start_byte.into()),
+        ("endByte", s.end_byte.into()),
+        ("inFile", s.in_file.as_str().into()),
+    ]);
+    if !s.persons.is_empty() {
+        fields.push(("mentionsPerson", s.persons.iter().map(|id| instance_iri(project_id, "person", id).as_str().to_string()).collect()));
     }
     fields
 }
@@ -450,6 +480,48 @@ mod tests {
             read: ReadNode { build_iri: "https://ontosys.io/id/p/build/7".to_string(), shallow: false, totals: vec![("commentsFound", 3), ("commentsKept", 2)] },
             history: None,
             file_iris: BTreeMap::new(),
+            sections: Vec::new(),
+        }
+    }
+
+    fn section(path: &str, start: usize, heading: Option<&str>) -> Section {
+        Section {
+            iri: format!("https://ontosys.io/id/p/narrative/{path}/{start}"),
+            path: path.to_string(),
+            blob: "b2".to_string(),
+            heading: heading.map(String::from),
+            level: heading.map(|_| 2),
+            text: "## H\nBy [person:abcd].\n".to_string(),
+            persons: ["abcd".to_string()].into(),
+            kinds: vec![Kind::Task],
+            start_line: 3,
+            end_line: 4,
+            start_byte: start,
+            end_byte: start + 5,
+            in_file: format!("https://ontosys.io/id/p/file/{path}"),
+            changed: false,
+        }
+    }
+
+    #[test]
+    fn a_section_line_has_its_keys_in_order() {
+        let sections = vec![section("c.md", 9, Some("H")), section("a.md", 0, None)];
+        let out = write_lines(&[narrative("b.rs", (0, 4), (1, 1), Position::Doc)], &Extra { text_files: vec!["a.md".into(), "c.md".into()], submodules: Vec::new(), sections, ..extra() });
+        let ids: Vec<&str> = out.lines().filter(|l| l.contains("\"DocumentSection\"") || l.contains("\"Comment\"")).map(|l| l.split("\"id\":\"").nth(1).unwrap().split('"').next().unwrap()).collect();
+        assert_eq!(ids, ["https://ontosys.io/id/p/narrative/a.md/0", "https://ontosys.io/id/p/narrative/b.rs/0", "https://ontosys.io/id/p/narrative/c.md/9"], "one sequence, by path and start byte");
+        let line = |id: &str| out.lines().find(|l| l.contains(&format!("\"id\":\"{id}\""))).unwrap();
+        let c = keys(line(ids[2])).unwrap();
+        assert_eq!(c, ["@context", "type", "id", "text", "heading", "level", "kind", "blob", "startLine", "endLine", "startByte", "endByte", "inFile", "mentionsPerson"]);
+        let a = keys(line(ids[0])).unwrap();
+        assert!(!a.iter().any(|k| k == "heading" || k == "level"), "{a:?}");
+        let nt = to_ntriples(&out).unwrap();
+        for triple in [
+            "<https://ontosys.io/id/p/narrative/c.md/9> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#DocumentSection> .",
+            "<https://ontosys.io/id/p/narrative/c.md/9> <https://ontosys.io/ns/code#heading> \"H\" .",
+            "<https://ontosys.io/id/p/narrative/c.md/9> <https://ontosys.io/ns/code#level> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .",
+            "<https://ontosys.io/id/p/narrative/c.md/9> <https://ontosys.io/ns/code#inFile> <https://ontosys.io/id/p/file/c.md> .",
+        ] {
+            assert!(nt.contains(triple), "{triple}\n{nt}");
         }
     }
 

@@ -458,3 +458,34 @@ code:touchedUnread a owl:DatatypeProperty ;
     rdfs:label "touched unread" ;
     rdfs:comment "Commits written whose touched paths were not read: shallow boundaries, or every commit when a partial clone lacks trees." ;
     rdfs:range xsd:integer .
+
+# ---- Documents ----------------------------------------------------------------
+
+code:DocumentSection a owl:Class ;
+    rdfs:label "document section" ;
+    rdfs:comment "A part of a document of the built commit (markdown, reStructuredText, AsciiDoc, plain text, or a README, LICENSE and the like): from a heading to the line before the next heading of any level, or the text before the first heading when it is not blank. A document's sections hold all its bytes but a blank prefix. Its code:text is the section as written, heading line included, people replaced by their tokens." .
+
+code:heading a owl:DatatypeProperty ;
+    rdfs:label "heading" ;
+    rdfs:comment "A section's heading, without its markers (#, an underline, an overline, =), people replaced by their tokens. None for the text before a document's first heading." ;
+    rdfs:range xsd:string .
+
+code:level a owl:DatatypeProperty ;
+    rdfs:label "level" ;
+    rdfs:comment "A heading's level: the number of # in markdown, 1 for a = underline and 2 for a - underline; in reStructuredText each adornment style (a character, with or without an overline) in the order the styles first appear; the number of = in AsciiDoc." ;
+    rdfs:range xsd:integer .
+
+code:documentsRead a owl:DatatypeProperty ;
+    rdfs:label "documents read" ;
+    rdfs:comment "Documents of the built commit read, whatever languages the build reads: blobs the repository holds whose names make them documents." ;
+    rdfs:range xsd:integer .
+
+code:sectionsFound a owl:DatatypeProperty ;
+    rdfs:label "sections found" ;
+    rdfs:comment "Sections the checker's own reading of the headings finds in the documents read." ;
+    rdfs:range xsd:integer .
+
+code:sectionsKept a owl:DatatypeProperty ;
+    rdfs:label "sections kept" ;
+    rdfs:comment "DocumentSection nodes written: those whose heading, level, lines, bytes and text the checker derives again." ;
+    rdfs:range xsd:integer .

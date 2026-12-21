@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.1 — narratives: documents, by section
+
+- With `--narratives`, the built commit's documents are read too, whatever
+  languages the build reads: markdown, reStructuredText, AsciiDoc, plain
+  text, and README, LICENSE and the like. Each is cut into sections at its
+  headings, and the sections hold every byte but a blank prefix. A
+  section's heading, level, lines and text are found again by a separate
+  reading before it is written. Markdown's HTML blocks hold no headings, as
+  CommonMark reads them; MDX's tags are JSX and open none.
+
 ## 0.21.0 — narratives: the repository's history
 
 - With `--narratives`, the history the local repository holds is read with

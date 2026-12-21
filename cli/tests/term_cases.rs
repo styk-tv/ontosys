@@ -321,6 +321,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:Commit", Narratives, "every commit HEAD and the refs reach"),
     ("code:Deprecated", Narratives, "a doc with `@deprecated`"),
     ("code:Doc", Narratives, "a doc comment or docstring"),
+    ("code:DocumentSection", Narratives, "a part of a document from its heading (docs/guide.md, docs/notes.rst)"),
     ("code:Elsewhere", Narratives, "a comment apart from any declaration (`// TODO: alone.`)"),
     ("code:FileChangedSinceCommit", Narratives, "a comment in a file the working tree has changed (src/changed.rs)"),
     ("code:FileHeader", Narratives, "a plain comment opening a file (`// Code generated ...`)"),
@@ -405,6 +406,11 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:title", Narratives, "a request whose commit states a title (`Feat title`, `Third`)"),
     ("code:touched", Narratives, "a commit adding a file the built commit holds (feat.txt)"),
     ("code:touchedUnread", Narratives, "every build that reads the narratives"),
+    ("code:documentsRead", Narratives, "every build that reads the narratives"),
+    ("code:heading", Narratives, "a section opened by a heading (`# Guide`)"),
+    ("code:level", Narratives, "a section opened by a heading (`Setup` underlined with `-`, level 2)"),
+    ("code:sectionsFound", Narratives, "every build that reads the narratives"),
+    ("code:sectionsKept", Narratives, "every build that reads the narratives"),
     ("code:trailerKey", Narratives, "a trailer `Approved-by: Bo Example <bo@example.org>` (`Third (#12)`)"),
     ("code:trailerPerson", Narratives, "a trailer `Approved-by: Bo Example <bo@example.org>` (`Third (#12)`)"),
     ("code:unlinkedBecause", Narratives, "a comment linked to nothing, with its reason"),
@@ -684,6 +690,8 @@ const NARRATIVE_FILES: &[(&str, &str)] = &[
     ("gen/gen.go", RARE_GO),
     ("web/app.ts", "/** @deprecated Use B. */\nexport class A {}\n"),
     ("web/broken.ts", "class X {\n  m(: void {\n    /** In error. */\n    n() {}\n  }\n}\n"),
+    ("docs/guide.md", "---\ntitle: Guide\n---\n# Guide\n\nRead the code.\n\n```sh\n# not a heading\n```\n\nSetup\n-----\n\nRun it.\n"),
+    ("docs/notes.rst", "=====\nNotes\n=====\n\nSome notes.\n\nDetails\n-------\n\nMore.\n"),
 ];
 
 /// The repository of `NARRATIVE_FILES` with a gitlink and two more commits,
