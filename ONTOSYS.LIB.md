@@ -152,6 +152,22 @@ let nt = ontosys::narratives::to_ntriples(&jsonl)?;   // N-Triples, in the lines
 The docstring of `total` in `orders.py` is a `code:Comment` with its `code:text` ("The sum of prices, taxed."), its
 `code:position` (`code:Doc`), its blob, lines and bytes, and `code:documents` the function `total`.
 
+With the `hdt` feature, a build is also one HDT file, compressed RDF that opens without being parsed:
+
+```rust
+use ontosys::commands::hdt::{write, Opened};
+
+let bytes = write(&[("graph.nt", &graph_nt), ("complexity.nt", &complexity_nt)])?;   // not in WebAssembly
+let hdt = Opened::from_bytes(&bytes)?;
+let result = hdt.answer("SELECT … WHERE { ?a oc:calls ?b … }", 20)?;   // the store's JSON
+```
+
+`write` reads the files as `Loaded::from_bytes` does and keeps every triple; a term HDT cannot hold (U+0000) is
+refused, not dropped. The same triples in any order give the same bytes: a blank node, which the store names afresh
+on every load, is written by its canonical name (oxrdf's, which may change with oxrdf's version). The answers are the
+store's; rows a question leaves unordered may come in another order, and an IRI with several labels may be named by
+another of them (a build gives each IRI one). Questions run through oxigraph's SPARQL engine over the file's IDs.
+
 ### 2.3 Compare two branches
 
 **Input:** two checkouts, each built. Today the second one is a clone of the branch beside the repository, so the

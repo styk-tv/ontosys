@@ -3,7 +3,7 @@
 # package.json's and the release tag.
 [package]
 name = "ontosys-js"
-version = "0.22.5"
+version = "0.22.6"
 edition = "2021"
 authors = ["Peter Styk"]
 license = "MIT"
@@ -15,7 +15,7 @@ description = "JavaScript bindings for ontosys"
 crate-type = ["cdylib"]
 
 [dependencies]
-ontosys = { path = "../rust" }
+ontosys = { path = "../rust", features = ["hdt"] }
 # On wasm32-unknown-unknown oxigraph takes the time (SPARQL's NOW()) from JavaScript's Date and its randomness from
 # crypto.getRandomValues: its `js` feature, on the library's own oxigraph.
 oxigraph = { version = "0.5", default-features = false, features = ["js"] }

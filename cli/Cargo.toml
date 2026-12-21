@@ -15,9 +15,11 @@ name = "ontosys"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["hdt"]
 # The explorer (`ontosys serve`). Release binaries are built with it.
 web = ["dep:ontosys-web"]
+# `ontosys export --format hdt`: a build as one HDT file.
+hdt = ["ontosys/hdt"]
 
 [dependencies]
 ontosys = { path = "../lib/rust" }

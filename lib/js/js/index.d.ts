@@ -31,6 +31,12 @@ export interface LoadedBuild {
 /** Load a build's files once, to ask them many questions. Its memory is held until `free()`, or until it is collected. */
 export function load(files: BuildFiles): LoadedBuild;
 
+/**
+ * Open a build's HDT file (`ontosys export --format hdt`): the same answers as the build's own files, opened without
+ * parsing them. The bytes are copied in and held until `free()`, or until the build is collected.
+ */
+export function loadHdt(bytes: Uint8Array | ArrayBuffer): LoadedBuild;
+
 /** A repository's files, by path from the root. */
 export type SourceFiles =
   | Record<string, Uint8Array | ArrayBuffer | string>

@@ -343,6 +343,10 @@ ontosys export ../requests.ttl
 
 `--format ntriples` and `--format jsonld` are the other formats. Any RDF tool can load the result.
 
+`--format hdt` writes every triple `ontosys query` reads, the graph and the files beside it, as one
+[HDT](https://www.rdfhdt.org/) file: compressed RDF that opens without being parsed. This repository's build, 65 MB of
+N-Triples, is a 2.6 MB HDT file. The npm and PyPI packages open it with `loadHdt` and `load_hdt`.
+
 ## Keep it current
 
 ```bash
@@ -446,7 +450,7 @@ ontosys, or a `graph.nt` file.
 
 | Flag | What it does |
 |---|---|
-| `-f, --format FORMAT` | `turtle` (default), `ntriples` or `jsonld` |
+| `-f, --format FORMAT` | `turtle` (default), `ntriples`, `jsonld` or `hdt` |
 
 **`ontosys watch`**: build again whenever a file changes.
 

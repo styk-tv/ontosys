@@ -256,6 +256,11 @@ SELECT ?function WHERE { ?estimate code:estimates ?function ; code:upperClass co
 - `load(build)` loads a build once, as `query` takes it, to ask it many questions: it gives a `LoadedBuild`, whose
   `query(sparql, *, limit)` answers as `query` does, without loading the files again. Its memory is given back when
   it is collected.
+- `to_hdt(build)` writes a build's files, as `query` takes them, as one HDT file: the bytes
+  `ontosys export --format hdt` writes, compressed RDF that opens without being parsed. A term HDT cannot hold
+  (U+0000) is refused with a `ValueError`, not dropped.
+- `load_hdt(data)` opens such a file (`bytes`, `bytearray` or `memoryview`, copied) and gives a `LoadedBuild` with
+  the same answers as `load`'s; rows a question leaves unordered may come in another order.
 - `__version__` is the version of ontosys this package carries.
 
 No call writes to stdout or stderr. Python 3.11 or later: one wheel a platform serves every version from 3.11

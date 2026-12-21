@@ -16,6 +16,8 @@ pub mod meaning;
 pub mod impact;
 pub mod survey;
 pub mod store;
+#[cfg(feature = "hdt")]
+pub mod hdt;
 
 use std::path::Path;
 

@@ -252,10 +252,15 @@ const slow = query(shop, `
   `free()` gives it back, or until it is collected; a freed build refuses every question. Over this repository's
   own library (47 MiB of build), each question through `query` took about 0.7 s in a browser, and 3 to 21 ms once
   loaded.
+- `loadHdt(bytes)` opens a build's HDT file (`ontosys export --format hdt`), a `Uint8Array` or an `ArrayBuffer`, and
+  gives a build like `load`'s, with the same answers; rows a question leaves unordered may come in another order.
+  The bytes are copied into the module's memory. Over this repository's build (65 MB of N-Triples, 2.6 MB as HDT),
+  `load` took 1.0 s and 283 MiB in Node, `loadHdt` 94 ms and 32 MiB; its questions took 4 to 340 ms, up to 4 times
+  as long. What is not HDT is refused with an `Error` naming it.
 - `version` is the version of ontosys this package carries.
 
 In Node the module reads its WebAssembly from disk. In browsers and bundlers it is loaded from beside the module.
-The WebAssembly is 10 MB, 2.9 MB gzipped: it carries the six languages' grammars. Node 20 or later.
+The WebAssembly is 11 MB, 3.1 MB gzipped: it carries the six languages' grammars. Node 20 or later.
 
 ## The same answer everywhere
 

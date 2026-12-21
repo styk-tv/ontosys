@@ -233,23 +233,11 @@ impl Loaded {
     // ------------------------------------------------------------------------
 
     fn term_json(&self, t: &Term) -> Value {
-        match t {
-            Term::NamedNode(n) => {
-                let k = key(n.as_str());
-                let g = if self.cur().labels.contains_key(&k) { self.cur() } else { self.base().unwrap_or(self.cur()) };
-                let label = g.labels.get(&k).cloned();
-                json!({ "type": "iri", "value": n.as_str(), "label": label, "short": diff::compact(&k) })
-            }
-            Term::BlankNode(b) => json!({ "type": "bnode", "value": b.as_str() }),
-            Term::Literal(l) => json!({
-                "type": "literal",
-                "value": l.value(),
-                "datatype": l.datatype().as_str(),
-                "lang": l.language(),
-            }),
-            #[allow(unreachable_patterns)]
-            _ => json!({ "type": "other", "value": t.to_string() }),
-        }
+        term_value(t, |iri| {
+            let k = key(iri);
+            let g = if self.cur().labels.contains_key(&k) { self.cur() } else { self.base().unwrap_or(self.cur()) };
+            g.labels.get(&k).cloned()
+        })
     }
 
     /// Run a read-only SPARQL query; rows are capped at `limit` (`truncated`
@@ -269,46 +257,73 @@ impl Loaded {
     pub fn answer(&self, query: &str, limit: usize) -> anyhow::Result<Value> {
         let prepared = SparqlEvaluator::new().parse_query(query).map_err(|e| anyhow::anyhow!("syntax: {}", e))?;
         let results = prepared.on_store(&self.store).execute().map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
-        let out = match results {
-            QueryResults::Solutions(sol) => {
-                let vars: Vec<String> = sol.variables().iter().map(|v| v.as_str().to_string()).collect();
-                let mut rows = Vec::new();
-                let mut truncated = false;
-                for row in sol {
-                    if rows.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    let row = row.map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
-                    let mut m = serde_json::Map::new();
-                    for (v, term) in row.iter() {
-                        m.insert(v.as_str().to_string(), self.term_json(term));
-                    }
-                    rows.push(Value::Object(m));
-                }
-                json!({ "kind": "select", "vars": vars, "rows": rows, "truncated": truncated })
-            }
-            QueryResults::Boolean(b) => json!({ "kind": "ask", "boolean": b }),
-            QueryResults::Graph(triples) => {
-                let mut rows = Vec::new();
-                let mut truncated = false;
-                for tr in triples {
-                    if rows.len() >= limit {
-                        truncated = true;
-                        break;
-                    }
-                    let tr = tr.map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
-                    rows.push(json!({
-                        "s": self.term_json(&Term::from(tr.subject.clone())),
-                        "p": self.term_json(&Term::from(tr.predicate.clone())),
-                        "o": self.term_json(&tr.object),
-                    }));
-                }
-                json!({ "kind": "graph", "vars": ["s", "p", "o"], "rows": rows, "truncated": truncated })
-            }
-        };
-        Ok(out)
+        render(results, limit, |t| self.term_json(t))
     }
+}
+
+/// A term of an answer as JSON: an IRI with its label (`label_of` the IRI) and its short form, a blank node, or a
+/// literal with its datatype and language.
+pub(crate) fn term_value(t: &Term, label_of: impl Fn(&str) -> Option<String>) -> Value {
+    match t {
+        Term::NamedNode(n) => {
+            json!({ "type": "iri", "value": n.as_str(), "label": label_of(n.as_str()), "short": diff::compact(&key(n.as_str())) })
+        }
+        Term::Literal(l) => json!({
+            "type": "literal",
+            "value": l.value(),
+            "datatype": l.datatype().as_str(),
+            "lang": l.language(),
+        }),
+        // A blank node by its id; anything else (an RDF 1.2 triple term, when another crate turns that on) as
+        // `other`, by its N-Triples text.
+        other => {
+            let text = other.to_string();
+            json!({ "type": if other.is_blank_node() { "bnode" } else { "other" }, "value": text.strip_prefix("_:").unwrap_or(&text) })
+        }
+    }
+}
+
+/// The answer [`Loaded::answer`] gives for `results`, rows capped at `limit`, each term as `term` gives it.
+pub(crate) fn render(results: QueryResults<'_>, limit: usize, term: impl Fn(&Term) -> Value) -> anyhow::Result<Value> {
+    let out = match results {
+        QueryResults::Solutions(sol) => {
+            let vars: Vec<String> = sol.variables().iter().map(|v| v.as_str().to_string()).collect();
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            for row in sol {
+                if rows.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let row = row.map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
+                let mut m = serde_json::Map::new();
+                for (v, t) in row.iter() {
+                    m.insert(v.as_str().to_string(), term(t));
+                }
+                rows.push(Value::Object(m));
+            }
+            json!({ "kind": "select", "vars": vars, "rows": rows, "truncated": truncated })
+        }
+        QueryResults::Boolean(b) => json!({ "kind": "ask", "boolean": b }),
+        QueryResults::Graph(triples) => {
+            let mut rows = Vec::new();
+            let mut truncated = false;
+            for tr in triples {
+                if rows.len() >= limit {
+                    truncated = true;
+                    break;
+                }
+                let tr = tr.map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
+                rows.push(json!({
+                    "s": term(&Term::from(tr.subject.clone())),
+                    "p": term(&Term::from(tr.predicate.clone())),
+                    "o": term(&tr.object),
+                }));
+            }
+            json!({ "kind": "graph", "vars": ["s", "p", "o"], "rows": rows, "truncated": truncated })
+        }
+    };
+    Ok(out)
 }
 
 /// A build's files that load into the store: its `graph.nt`, then each of

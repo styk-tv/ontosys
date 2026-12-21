@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.6 — a build as one HDT file
+
+- `ontosys export --format hdt` writes every triple a build holds as one HDT
+  file, compressed RDF that opens without being parsed: this repository's
+  build, 65 MB of N-Triples, is 2.6 MB.
+- npm `loadHdt(bytes)` and PyPI `load_hdt(data)` open it and answer as `load`
+  does; PyPI `to_hdt(build)` writes it. In Node it opens in a tenth of the
+  time `load` takes, in an eighth of the memory.
+- The library's `hdt` feature carries it; the command line has it on.
+
 ## 0.22.5 — a build loaded once, kept gzipped in the browser
 
 - npm and PyPI: `load(build)` loads a build's files once and answers many

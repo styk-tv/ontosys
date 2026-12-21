@@ -115,7 +115,7 @@ enum Commands {
         /// Output file path
         output: PathBuf,
 
-        /// Format (turtle, ntriples, jsonld)
+        /// Format (turtle, ntriples, jsonld, hdt)
         #[arg(short, long, default_value = "turtle")]
         format: String,
     },

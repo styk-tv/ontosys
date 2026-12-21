@@ -2,7 +2,8 @@
 
 Rust does the work; this package carries calls into it (ontosys._ontosys). `build` turns a repository's files, held
 in memory, into a build's files: the bytes `ontosys build` writes for the same files. `query` asks a build a
-read-only SPARQL question; `load` loads a build once, to ask it many. A refusal is a ValueError naming what is wrong.
+read-only SPARQL question; `load` loads a build once, to ask it many. `to_hdt` writes a build as one HDT file and
+`load_hdt` opens one, answering as the build does. A refusal is a ValueError naming what is wrong.
 """
 
 import json
@@ -11,7 +12,7 @@ from collections.abc import Iterable, Mapping
 from ontosys import _ontosys
 from ontosys._ontosys import __version__
 
-__all__ = ["LoadedBuild", "__version__", "build", "load", "query"]
+__all__ = ["LoadedBuild", "__version__", "build", "load", "load_hdt", "query", "to_hdt"]
 
 
 def _pairs(files: Mapping) -> list[tuple[str, bytes]]:
@@ -69,7 +70,7 @@ class LoadedBuild:
 
     __slots__ = ("_held",)
 
-    def __init__(self, held: _ontosys.Loaded) -> None:
+    def __init__(self, held: "_ontosys.Loaded | _ontosys.OpenedHdt") -> None:
         self._held = held
 
     def query(self, sparql: str, *, limit: int | None = None) -> dict:
@@ -80,3 +81,17 @@ class LoadedBuild:
 def load(build: Mapping) -> LoadedBuild:
     """Load a build's files once, as `query` takes them, to ask them many questions."""
     return LoadedBuild(_ontosys.load(_pairs(build)))
+
+
+def to_hdt(build: Mapping) -> bytes:
+    """Write a build's files, as `query` takes them, as one HDT file: every triple the build holds, the same triples
+    in any order giving the same bytes, the bytes `ontosys export --format hdt` writes."""
+    return _ontosys.to_hdt(_pairs(build))
+
+
+def load_hdt(data: bytes | bytearray | memoryview) -> LoadedBuild:
+    """Open a build's HDT file, given as its bytes, to ask it many questions: it answers as the build's files do,
+    opened without parsing them. The bytes are copied; changing them later changes no answer."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("give the HDT file's bytes")
+    return LoadedBuild(_ontosys.load_hdt(bytes(data)))

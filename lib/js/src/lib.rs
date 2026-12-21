@@ -2,6 +2,7 @@
 //! wasm32-unknown-unknown by wasm-pack; `js/web.js` and `js/node.js` load it and offer it to JavaScript.
 
 use ontosys::commands::build::{from_files, FilesOptions};
+use ontosys::commands::hdt::Opened;
 use ontosys::commands::store::Loaded;
 use wasm_bindgen::prelude::*;
 
@@ -36,6 +37,27 @@ impl LoadedBuild {
     /// The answer to a read-only SPARQL query over the build, as [`query`] gives it.
     pub fn query(&self, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
         answer(&self.0, sparql, limit)
+    }
+}
+
+/// A build's HDT file (`ontosys export --format hdt`) opened in the module's memory: it answers each question as
+/// the build's files loaded do. `free()` gives its memory back.
+#[wasm_bindgen]
+pub struct OpenedHdt(Opened);
+
+/// Open a build's HDT file, given as its bytes, to answer many questions.
+#[wasm_bindgen(js_name = openHdt)]
+pub fn open_hdt(bytes: &[u8]) -> Result<OpenedHdt, JsError> {
+    Opened::from_bytes(bytes).map(OpenedHdt).map_err(|e| JsError::new(&e.to_string()))
+}
+
+#[wasm_bindgen]
+impl OpenedHdt {
+    /// The answer to a read-only SPARQL query over the build, as [`query`] gives it.
+    pub fn query(&self, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
+        let limit = limit.map_or(usize::MAX, |l| l as usize);
+        let answer = self.0.answer(sparql, limit).map_err(|e| JsError::new(&e.to_string()))?;
+        Ok(answer.to_string())
     }
 }
 

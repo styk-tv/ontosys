@@ -2,6 +2,7 @@
 //! the module `ontosys._ontosys`; the package `ontosys` offers it to Python.
 
 use ontosys::commands::build::{from_files, FilesOptions};
+use ontosys::commands::hdt::{self, Opened};
 use ontosys::commands::store::Loaded;
 use ontosys::report::{Level, Sink};
 use pyo3::exceptions::PyValueError;
@@ -81,6 +82,39 @@ fn load(py: Python<'_>, files: Vec<(String, Vec<u8>)>) -> PyResult<LoadedBuild> 
     py.detach(|| loaded(&files)).map(LoadedBuild).map_err(refused)
 }
 
+/// The HDT bytes of a build's files, `files` as `query` takes them: every triple the build holds, the same triples in
+/// any order giving the same bytes, the bytes `ontosys export --format hdt` writes.
+#[pyfunction]
+fn to_hdt<'py>(py: Python<'py>, files: Vec<(String, Vec<u8>)>) -> PyResult<Bound<'py, PyBytes>> {
+    let out = py
+        .detach(|| {
+            let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+            hdt::write(&named)
+        })
+        .map_err(refused)?;
+    Ok(PyBytes::new(py, &out))
+}
+
+/// A build's HDT file opened into memory this value holds: it answers each question as the build's files loaded do.
+/// Its memory is given back when it is collected.
+#[pyclass(frozen, module = "ontosys._ontosys", name = "OpenedHdt")]
+struct OpenedHdt(Opened);
+
+#[pymethods]
+impl OpenedHdt {
+    /// The answer to a read-only SPARQL query over the build, as `query` gives it.
+    #[pyo3(signature = (sparql, limit = None))]
+    fn query(&self, py: Python<'_>, sparql: &str, limit: Option<usize>) -> PyResult<String> {
+        py.detach(|| Ok(self.0.answer(sparql, limit.unwrap_or(usize::MAX))?.to_string())).map_err(refused)
+    }
+}
+
+/// Open a build's HDT file, given as its bytes, to answer many questions.
+#[pyfunction]
+fn load_hdt(py: Python<'_>, data: &[u8]) -> PyResult<OpenedHdt> {
+    py.detach(|| Opened::from_bytes(data)).map(OpenedHdt).map_err(refused)
+}
+
 /// A build's files, `(name, bytes)` pairs, loaded into a store.
 fn loaded(files: &[(String, Vec<u8>)]) -> anyhow::Result<Loaded> {
     let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
@@ -108,5 +142,8 @@ fn _ontosys(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(query, m)?)?;
     m.add_function(wrap_pyfunction!(load, m)?)?;
     m.add_class::<LoadedBuild>()?;
+    m.add_function(wrap_pyfunction!(to_hdt, m)?)?;
+    m.add_function(wrap_pyfunction!(load_hdt, m)?)?;
+    m.add_class::<OpenedHdt>()?;
     Ok(())
 }

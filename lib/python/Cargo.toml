@@ -2,7 +2,7 @@
 # crate: its own lockfile and target/. Its version must equal the workspace's and the release tag.
 [package]
 name = "ontosys-py"
-version = "0.22.5"
+version = "0.22.6"
 edition = "2021"
 authors = ["Peter Styk"]
 license = "MIT"
@@ -16,7 +16,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow = "1.0"
-ontosys = { path = "../rust" }
+ontosys = { path = "../rust", features = ["hdt"] }
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [profile.release]

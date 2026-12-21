@@ -1,0 +1,5 @@
+<http://e/f1> <http://www.w3.org/2000/01/rdf-schema#label> "one" .
+<http://e/f2> <https://ontosys.io/ns/code#calls> <http://e/f1> .
+<http://e/f2> <http://www.w3.org/2000/01/rdf-schema#label> "two" .
+<http://e/f2> <http://www.w3.org/2000/01/rdf-schema#comment> "says \"hi\" \\ then\nleaves"@en .
+<http://e/f1> <https://ontosys.io/ns/code#calls> <https://ontosys.io/ns/code#calls> .

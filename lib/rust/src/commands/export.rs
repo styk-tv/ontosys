@@ -6,6 +6,12 @@ use super::*;
 use std::path::Path;
 use std::fs;
 
+/// The formats `run` takes, as its refusal names them.
+#[cfg(all(feature = "hdt", not(target_arch = "wasm32")))]
+const FORMATS: &str = "turtle, ntriples, jsonld, or hdt";
+#[cfg(not(all(feature = "hdt", not(target_arch = "wasm32"))))]
+const FORMATS: &str = "turtle, ntriples, or jsonld";
+
 pub fn run(repo_path: &Path, output: &Path, format: &str) -> anyhow::Result<()> {
     crate::report::heading("OntoSys Export");
 
@@ -25,8 +31,10 @@ pub fn run(repo_path: &Path, output: &Path, format: &str) -> anyhow::Result<()> 
         "turtle" | "ttl" => "graph.ttl",
         "ntriples" | "nt" => "graph.nt",
         "json" | "jsonld" => "graph.json",
+        #[cfg(all(feature = "hdt", not(target_arch = "wasm32")))]
+        "hdt" => "graph.nt",
         _ => {
-            error(&format!("Unsupported format: {}. Use turtle, ntriples, or jsonld", format));
+            error(&format!("Unsupported format: {}. Use {}", format, FORMATS));
             return Err(anyhow::anyhow!("Unsupported format"));
         }
     };
@@ -39,8 +47,14 @@ pub fn run(repo_path: &Path, output: &Path, format: &str) -> anyhow::Result<()> 
 
     info(&format!("Exporting to {} format...", format));
 
-    // Copy the file
-    fs::copy(&source_path, output)?;
+    match format {
+        // Every triple `ontosys query` reads: the graph and each file beside it.
+        #[cfg(all(feature = "hdt", not(target_arch = "wasm32")))]
+        "hdt" => fs::write(output, hdt(&data_path)?)?,
+        _ => {
+            fs::copy(&source_path, output)?;
+        }
+    }
 
     let size = fs::metadata(output)?.len();
     let size_str = if size > 1_000_000 {
@@ -56,4 +70,18 @@ pub fn run(repo_path: &Path, output: &Path, format: &str) -> anyhow::Result<()> 
     crate::report::blank();
 
     Ok(())
+}
+
+/// The HDT bytes of the build in `data`: its `graph.nt` and each of [`super::store::BESIDE_GRAPH`] that is there.
+#[cfg(all(feature = "hdt", not(target_arch = "wasm32")))]
+fn hdt(data: &Path) -> anyhow::Result<Vec<u8>> {
+    let mut files = Vec::new();
+    for name in std::iter::once("graph.nt").chain(super::store::BESIDE_GRAPH) {
+        let path = data.join(name);
+        if path.is_file() {
+            files.push((name, fs::read(path)?));
+        }
+    }
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    super::hdt::write(&files)
 }

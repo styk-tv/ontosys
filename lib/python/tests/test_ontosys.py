@@ -1,8 +1,9 @@
 """The PyPI package, installed from its wheel: its version is the package's; a repository's files held in memory
 build a build's files, which answer SPARQL with each IRI's label; a build loaded once answers each question as `query`
-does; what is not a repository or a build is refused."""
+does, and so does its HDT file; what is not a repository, a build or HDT is refused."""
 
 from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
@@ -148,3 +149,70 @@ def test_load_refuses_what_query_refuses():
         ontosys.load({"graph.nt": 7})
     with pytest.raises(ValueError, match="^syntax: "):
         ontosys.load({"graph.nt": GRAPH}).query("SELECT nonsense")
+
+
+# The npm package's tests open fixtures/build.hdt; the same build written as HDT here gives the same bytes. Each
+# question is ordered: rows a question leaves unordered may come from HDT in another order.
+FIXTURES = Path(__file__).resolve().parents[2] / "js" / "test" / "fixtures"
+COMMENT = "http://www.w3.org/2000/01/rdf-schema#comment"
+HDT_QUESTIONS = [
+    ("SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o", None),
+    (f"SELECT ?c (LANG(?c) AS ?l) WHERE {{ ?f <{COMMENT}> ?c }}", None),
+    (f"SELECT ?f WHERE {{ ?f <{CALLS}> <{CALLS}> }}", None),
+    (f"SELECT ?f WHERE {{ ?f <{LABEL}> \"nobody\" }}", None),
+    (f"SELECT ?f ?d WHERE {{ ?f <{DEPTH}> ?d }} ORDER BY ?f", None),
+    (f"ASK {{ <http://e/f2> <{CALLS}> <http://e/f1> }}", None),
+    (f"CONSTRUCT {{ ?s <urn:named> ?l }} WHERE {{ ?s <{LABEL}> ?l }} ORDER BY ?l", None),
+    ("SELECT * WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o", 1),
+]
+
+
+def fixture_build() -> dict[str, bytes]:
+    return {name: (FIXTURES / name).read_bytes() for name in ("graph.nt", "complexity.nt")}
+
+
+def test_to_hdt_writes_the_bytes_the_npm_package_opens():
+    data = ontosys.to_hdt(fixture_build())
+    assert isinstance(data, bytes)
+    assert data.startswith(b"$HDT")
+    assert data == (FIXTURES / "build.hdt").read_bytes()
+
+
+def test_a_builds_hdt_answers_each_question_as_the_build_does(capfd):
+    files = fixture_build()
+    hdt = ontosys.load_hdt(ontosys.to_hdt(files))
+    assert isinstance(hdt, ontosys.LoadedBuild)
+    loaded = ontosys.load(files)
+    for sparql, limit in HDT_QUESTIONS:
+        assert hdt.query(sparql, limit=limit) == loaded.query(sparql, limit=limit), sparql
+    quoted = hdt.query(f"SELECT ?c WHERE {{ ?f <{COMMENT}> ?c }}")["rows"]
+    assert [r["c"]["value"] for r in quoted] == ['says "hi" \\ then\nleaves']
+    built = ontosys.build(SHOP)
+    for sparql, limit in HDT_QUESTIONS:
+        assert ontosys.load_hdt(ontosys.to_hdt(built)).query(sparql, limit=limit) == ontosys.query(built, sparql, limit=limit), sparql
+    assert capfd.readouterr() == ("", "")
+
+
+def test_hdt_held_as_its_own_copy_from_bytes_bytearray_or_memoryview():
+    data = bytearray(ontosys.to_hdt(fixture_build()))
+    for given in (bytes(data), memoryview(data), data):
+        hdt = ontosys.load_hdt(given)
+        before = hdt.query(HDT_QUESTIONS[0][0])
+        assert len(before["rows"]) == 6
+    data[:] = b"\0" * len(data)
+    assert hdt.query(HDT_QUESTIONS[0][0]) == before
+
+
+def test_to_hdt_and_load_hdt_refuse_what_is_not_a_build_or_hdt():
+    with pytest.raises(ValueError, match="^graph.nt is missing$"):
+        ontosys.to_hdt({"complexity.nt": COMPLEXITY})
+    with pytest.raises(ValueError, match=r"^HDT cannot store U\+0000, which a term of this triple holds: "):
+        ontosys.to_hdt({"graph.nt": f'<http://e/f1> <{LABEL}> "a\\u0000b" .\n'})
+    with pytest.raises(ValueError, match="^not an HDT file: "):
+        ontosys.load_hdt(b"not an HDT file")
+    with pytest.raises(ValueError, match="^not an HDT file: "):
+        ontosys.load_hdt(GRAPH.encode())
+    with pytest.raises(TypeError, match=r"^give the HDT file's bytes$"):
+        ontosys.load_hdt("$HDT")
+    with pytest.raises(ValueError, match="^syntax: "):
+        ontosys.load_hdt(ontosys.to_hdt(fixture_build())).query("SELECT nonsense")
