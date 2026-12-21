@@ -88,6 +88,53 @@ fn key(iri: &str) -> String {
 pub const BESIDE_GRAPH: [&str; 3] = ["complexity.nt", "build.nt", "narratives.jsonl"];
 
 impl Loaded {
+    /// Load a build's files given as bytes, by name: `graph.nt` and any of
+    /// [`BESIDE_GRAPH`], in any order. Each is read checked, as a file no
+    /// record vouches for, in the order [`Loaded::load`] reads them. No thread
+    /// is started and no clock read, so it runs where neither exists (a
+    /// browser); `load_ms` is 0.
+    pub fn from_bytes(files: &[(&str, &[u8])]) -> anyhow::Result<Loaded> {
+        let mut by_name = std::collections::BTreeMap::new();
+        for (name, bytes) in files {
+            if *name != "graph.nt" && !BESIDE_GRAPH.contains(name) {
+                anyhow::bail!("{name}: not a file of a build (graph.nt, {})", BESIDE_GRAPH.join(", "));
+            }
+            if by_name.insert(*name, *bytes).is_some() {
+                anyhow::bail!("{name} is given twice");
+            }
+        }
+        let Some(graph) = by_name.get("graph.nt").copied() else {
+            anyhow::bail!("graph.nt is missing");
+        };
+        let store = Store::new()?;
+        let mut reads = Vec::new();
+        let mut skip_graph = BTreeSet::new();
+        for name in std::iter::once("graph.nt").chain(BESIDE_GRAPH) {
+            let Some(bytes) = by_name.get(name).copied() else { continue };
+            let read = if is_lines(Path::new(name)) { read_lines_from(&store, bytes, None, None)? } else { read_from(&store, bytes, None, None)? };
+            let bad = read.expect("a file read checked is always read");
+            reads.push(FileRead { path: PathBuf::from(name), basis: Basis::Unrecorded, skipped: bad.len() });
+            if name == "graph.nt" {
+                skip_graph = bad;
+            }
+        }
+        let mut lines = FileLines::of_bytes("graph.nt", graph, &skip_graph);
+        let current_only = Some(Graph::from_lines(&mut lines));
+        lines.done()?;
+        let mut loaded = Loaded {
+            store,
+            analysis: None,
+            current_only,
+            triples_current: 0,
+            triples_baseline: 0,
+            skipped_lines: reads.iter().map(|r| r.skipped).sum(),
+            reads,
+            load_ms: 0,
+        };
+        loaded.triples_current = loaded.cur().triples;
+        Ok(loaded)
+    }
+
     /// Load a build's `graph.nt` (and [`BESIDE_GRAPH`] from its folder) as the
     /// default graph, and a baseline's into [`BASELINE`]. Labels, types and
     /// the entity delta come from the two `graph.nt` files alone.
@@ -205,9 +252,21 @@ impl Loaded {
         }
     }
 
-    /// Run a read-only SPARQL query; rows are capped at `limit` (`truncated` says so).
+    /// Run a read-only SPARQL query; rows are capped at `limit` (`truncated`
+    /// says so). The answer of [`Loaded::answer`], with the time it took
+    /// (`elapsed_ms`).
     pub fn sparql(&self, query: &str, limit: usize) -> anyhow::Result<Value> {
         let t = Instant::now();
+        let mut out = self.answer(query, limit)?;
+        out["elapsed_ms"] = json!(t.elapsed().as_millis());
+        Ok(out)
+    }
+
+    /// The answer to a read-only SPARQL query, rows capped at `limit`
+    /// (`truncated` says so): `kind` (select, ask or graph), then `vars` and
+    /// `rows`, or `boolean`. No clock is read, so the same query over the same
+    /// files gives the same bytes wherever it runs.
+    pub fn answer(&self, query: &str, limit: usize) -> anyhow::Result<Value> {
         let prepared = SparqlEvaluator::new().parse_query(query).map_err(|e| anyhow::anyhow!("syntax: {}", e))?;
         let results = prepared.on_store(&self.store).execute().map_err(|e| anyhow::anyhow!("evaluation: {}", e))?;
         let out = match results {
@@ -248,8 +307,6 @@ impl Loaded {
                 json!({ "kind": "graph", "vars": ["s", "p", "o"], "rows": rows, "truncated": truncated })
             }
         };
-        let mut out = out;
-        out["elapsed_ms"] = json!(t.elapsed().as_millis());
         Ok(out)
     }
 }
@@ -284,8 +341,13 @@ fn checked_record(path: &Path) -> Option<String> {
 /// lines that are not N-Triples are left out, and returned (0-based).
 fn read_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
     if is_lines(path) {
-        return read_lines_into(store, path, graph, record);
+        return read_lines_from(store, &std::fs::read(path)?, graph, record);
     }
+    read_from(store, BufReader::with_capacity(1 << 20, File::open(path)?), graph, record)
+}
+
+/// [`read_into`] of N-Triples from any reader.
+fn read_from(store: &Store, from: impl Read, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
     let mut parser = RdfParser::from_format(RdfFormat::NTriples);
     if let Some(g) = graph {
         parser = parser.with_default_graph(g);
@@ -312,7 +374,7 @@ fn read_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Optio
         }
         e => Err(e),
     });
-    let mut reader = Hashed { inner: BufReader::with_capacity(1 << 20, File::open(path)?), sha: record.map(|_| Sha256::new()) };
+    let mut reader = Hashed { inner: from, sha: record.map(|_| Sha256::new()) };
     loader.load_from_reader(parser, &mut reader)?;
     let refused = std::mem::take(&mut *refused.lock().expect("refused lines"));
     if let (Some(want), Some(sha)) = (record, reader.sha.take()) {
@@ -330,20 +392,19 @@ fn is_lines(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "jsonl")
 }
 
-/// Load a narratives file into `store` through the narratives line parser,
-/// its lines parsed in parallel. With `record` its bytes must hash to it and
+/// Load a narratives file's bytes into `store` through the narratives line
+/// parser, its lines parsed in parallel. With `record` its bytes must hash to it and
 /// every line must parse, else `None` (it is read again, checked). Without,
 /// the lines that do not parse are left out, and returned (0-based).
-fn read_lines_into(store: &Store, path: &Path, graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
+fn read_lines_from(store: &Store, bytes: &[u8], graph: Option<NamedNode>, record: Option<&str>) -> anyhow::Result<Option<BTreeSet<u64>>> {
     use rayon::prelude::*;
-    let bytes = std::fs::read(path)?;
     if let Some(want) = record {
-        let got: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let got: String = Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect();
         if got != want {
             return Ok(None);
         }
     }
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text.lines().collect();
     let parsed: Vec<Option<Vec<oxigraph::model::Quad>>> = lines.par_iter().map(|l| crate::narratives::parse_line(l).ok()).collect();
     let mut refused = BTreeSet::new();
@@ -406,7 +467,7 @@ fn index(current: &Path, baseline: Option<&Path>, skip_cur: &BTreeSet<u64>, skip
 /// A read error ends them; [`FileLines::done`] returns it.
 struct FileLines<'a> {
     path: PathBuf,
-    lines: std::io::Lines<BufReader<File>>,
+    lines: std::io::Lines<Box<dyn BufRead + 'a>>,
     at: u64,
     skip: &'a BTreeSet<u64>,
     error: Option<std::io::Error>,
@@ -415,7 +476,14 @@ struct FileLines<'a> {
 impl<'a> FileLines<'a> {
     fn open(path: &Path, skip: &'a BTreeSet<u64>) -> anyhow::Result<FileLines<'a>> {
         let file = File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        Ok(FileLines { path: path.to_path_buf(), lines: BufReader::with_capacity(1 << 20, file).lines(), at: 0, skip, error: None })
+        let reader: Box<dyn BufRead> = Box::new(BufReader::with_capacity(1 << 20, file));
+        Ok(FileLines { path: path.to_path_buf(), lines: reader.lines(), at: 0, skip, error: None })
+    }
+
+    /// The lines of a file given as bytes, named `name` in an error.
+    fn of_bytes(name: &str, bytes: &'a [u8], skip: &'a BTreeSet<u64>) -> FileLines<'a> {
+        let reader: Box<dyn BufRead + 'a> = Box::new(bytes);
+        FileLines { path: PathBuf::from(name), lines: reader.lines(), at: 0, skip, error: None }
     }
 
     fn done(self) -> anyhow::Result<()> {
@@ -626,6 +694,77 @@ mod tests {
         let p = "<https://ontosys.io/ns/code#transitiveLoopDepth>";
         assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ <urn:f> {p} ?d }}")), ["2"]);
         assert_eq!(depths(&l, &format!("SELECT ?d WHERE {{ GRAPH <{BASELINE}> {{ <urn:f> {p} ?d }} }}")), ["1"]);
+    }
+
+    /// A build's files, by name, as the bytes a reader without a folder holds.
+    fn bytes_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        ["narratives.jsonl", "build.nt", "complexity.nt", "graph.nt"]
+            .iter()
+            .filter_map(|n| std::fs::read(dir.join(n)).ok().map(|b| (n.to_string(), b)))
+            .collect()
+    }
+
+    fn named(files: &[(String, Vec<u8>)]) -> Vec<(&str, &[u8])> {
+        files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect()
+    }
+
+    const QUERIES: [&str; 4] = [
+        "SELECT ?s ?p ?o WHERE { ?s ?p ?o } ORDER BY ?s ?p ?o",
+        "SELECT ?f ?d WHERE { ?f <https://ontosys.io/ns/code#transitiveLoopDepth> ?d } ORDER BY ?f",
+        "ASK { <http://e/f2> <https://ontosys.io/ns/code#calls> <http://e/f1> }",
+        "CONSTRUCT { ?s <urn:named> ?l } WHERE { ?s <http://www.w3.org/2000/01/rdf-schema#label> ?l }",
+    ];
+
+    /// Given as bytes, in any order, a build's files answer as they do read
+    /// from its folder: the same rows, the same labels, read checked, with no
+    /// time in the answer.
+    #[test]
+    fn from_bytes_answers_as_load_does() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lines = [graph_of("f1", "one", "h1", "a.py", None), graph_of("f2", "two", "h2", "a.py", Some("f1"))].concat();
+        let (graph, text) = write_graph(&tmp.path().join("b"), &lines);
+        let depth = "<http://e/f1> <https://ontosys.io/ns/code#transitiveLoopDepth> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> .\n";
+        std::fs::write(graph.with_file_name("complexity.nt"), depth).unwrap();
+        let line = "{\"@context\":\"https://ontosys.io/ns/narratives.jsonld\",\"type\":\"Comment\",\"id\":\"urn:c\",\"text\":\"t\"}\n";
+        std::fs::write(graph.with_file_name("narratives.jsonl"), line).unwrap();
+        let files = bytes_of(graph.parent().unwrap());
+        let mem = Loaded::from_bytes(&named(&files)).unwrap();
+        let disk = Loaded::load(&graph, None).unwrap();
+        assert_eq!(mem.cur(), &Graph::load(&text));
+        assert_eq!((mem.triples_current, mem.triples_baseline, mem.skipped_lines), (disk.triples_current, 0, 0));
+        let read = [("graph.nt", Basis::Unrecorded), ("complexity.nt", Basis::Unrecorded), ("narratives.jsonl", Basis::Unrecorded)];
+        assert_eq!(bases(&mem), pairs(&read));
+        for q in QUERIES {
+            let (got, mut want) = (mem.answer(q, 100).unwrap(), disk.sparql(q, 100).unwrap());
+            assert!(got.get("elapsed_ms").is_none(), "{got}");
+            want.as_object_mut().unwrap().remove("elapsed_ms");
+            assert_eq!(got, want, "{q}");
+        }
+        assert_eq!(mem.answer(QUERIES[0], 2).unwrap()["truncated"], json!(true));
+    }
+
+    /// A line that is not N-Triples stays out of the store and the index, and
+    /// is counted, as `load` leaves it out of a file no record vouches for.
+    #[test]
+    fn from_bytes_leaves_out_lines_that_are_not_n_triples() {
+        let text = format!("<urn:f> {LABEL} \"f\" .\n<http://e/a b> {LABEL} \"bad\" .\n<urn:g> {LABEL} \"g\" .\n");
+        let l = Loaded::from_bytes(&[("graph.nt", text.as_bytes())]).unwrap();
+        assert_eq!((l.reads[0].skipped, l.skipped_lines, l.triples_current), (1, 1, 2));
+        assert!(!l.cur().labels.contains_key("<http://e/a b>"));
+        assert_eq!(l.answer(&format!("SELECT ?s WHERE {{ ?s {LABEL} ?l }} ORDER BY ?s"), 10).unwrap()["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(l.notes(), ["graph.nt: left out 1 lines that are not valid N-Triples"]);
+    }
+
+    /// Only a build's own files are read, and never without its graph.
+    #[test]
+    fn from_bytes_reads_a_builds_files_only() {
+        let nt = format!("<urn:f> {LABEL} \"f\" .\n");
+        let e = Loaded::from_bytes(&[("graph.nt", nt.as_bytes()), ("docs.json", b"{}")]).err().unwrap();
+        assert_eq!(e.to_string(), "docs.json: not a file of a build (graph.nt, complexity.nt, build.nt, narratives.jsonl)");
+        let e = Loaded::from_bytes(&[("complexity.nt", nt.as_bytes())]).err().unwrap();
+        assert_eq!(e.to_string(), "graph.nt is missing");
+        let e = Loaded::from_bytes(&[("graph.nt", nt.as_bytes()), ("graph.nt", nt.as_bytes())]).err().unwrap();
+        assert_eq!(e.to_string(), "graph.nt is given twice");
     }
 
     /// Narratives load beside their graph too, a baseline's into its graph.

@@ -108,7 +108,7 @@ The graph is in `.ontosys/data/`.
 ## Features
 
 - **Graph a repository or any folder**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#build-a-graph) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#21-build-a-graph)
-- **Ask it questions in SPARQL**, in process: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#ask-it-questions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#22-ask-it-questions)
+- **Ask it questions in SPARQL**, in process: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#ask-it-questions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#22-ask-it-questions) · [JavaScript](https://github.com/styk-tv/ontosys/blob/main/lib/js/README.md) (npm `ontosys`, WebAssembly, in browsers and Node)
 - **Compare two versions function by function**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#compare-two-versions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#23-compare-two-branches)
 - **See which callers a change reaches**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#see-what-a-change-reaches)
 - **Check what doc comments promise** against what the code does: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-what-doc-comments-promise)

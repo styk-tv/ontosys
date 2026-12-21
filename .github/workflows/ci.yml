@@ -66,3 +66,46 @@ jobs:
         env:
           CI: "1"
         run: npx playwright test --reporter=line
+
+  # The npm package `ontosys`: lib/js built for WebAssembly, packed, tested from its tarball as a user installs it,
+  # then held to the command line on the same build (tests/parity.sh): the same queries, the same bytes.
+  js:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup target add wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            lib/js -> target
+          cache-on-failure: true
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Versions agree (workspace, lib/js crate, package.json)
+        run: |
+          ws="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          crate="$(sed -n 's/^version *= *"\(.*\)"/\1/p' lib/js/Cargo.toml | head -1)"
+          pkg="$(node -p "require('./lib/js/package.json').version")"
+          echo "workspace=$ws lib/js=$crate package.json=$pkg"
+          [ "$ws" = "$crate" ] && [ "$ws" = "$pkg" ] || { echo "::error::lib/js versions differ from the workspace's"; exit 1; }
+
+      - name: Package and test it
+        run: bash lib/js/npm.sh
+
+      - run: cargo build --locked -p ontosys-cli --bin ontosys
+
+      - name: The same answers as the command line
+        run: bash tests/parity.sh target/debug/ontosys "lib/js/dist/ontosys-$(node -p "require('./lib/js/package.json').version").tgz"

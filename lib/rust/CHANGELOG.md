@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.1 — ontosys in JavaScript: SPARQL over a build, in browsers and Node
+
+- The npm package `ontosys` (from `lib/js`): the library compiled to
+  WebAssembly. `query(files, sparql)` answers a read-only SPARQL query over a
+  build's files held in memory, with the same bytes `ontosys query --format
+  json` gives (its `elapsed_ms` aside); every release checks that on the same
+  build.
+- Library: `Loaded::from_bytes` loads a build's files given as bytes, with no
+  thread and no clock; `Loaded::answer` is a query's answer without its time.
+
 ## 0.22.0 — narratives: documents and the code they name
 
 - With `--narratives`, the built commit's documents are read by section,

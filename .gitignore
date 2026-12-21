@@ -49,3 +49,7 @@ _WIP/
 
 # A local working folder, never tracked.
 /ontosys-wasm/
+
+# The npm package's build: wasm-pack's output and Node's modules (the tarball goes to dist/).
+/lib/js/pkg/
+/lib/js/node_modules/

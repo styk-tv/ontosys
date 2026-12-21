@@ -1,0 +1,29 @@
+# The JavaScript bindings: built by wasm-pack into the npm package `ontosys`, never published to crates.io.
+# A standalone crate: its own lockfile and target/. Its version must equal the workspace's (../../Cargo.toml),
+# package.json's and the release tag.
+[package]
+name = "ontosys-js"
+version = "0.22.1"
+edition = "2021"
+authors = ["Peter Styk"]
+license = "MIT"
+repository = "https://github.com/styk-tv/ontosys"
+publish = false
+description = "JavaScript bindings for ontosys"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ontosys = { path = "../rust" }
+# On wasm32-unknown-unknown oxigraph takes the time (SPARQL's NOW()) from JavaScript's Date and its randomness from
+# crypto.getRandomValues: its `js` feature, on the library's own oxigraph.
+oxigraph = { version = "0.5", default-features = false, features = ["js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+
+[profile.release]
+lto = true
+
+# Its own workspace root, so no Cargo.toml above this folder can ever adopt it.
+[workspace]

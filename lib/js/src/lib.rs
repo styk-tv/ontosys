@@ -1,0 +1,32 @@
+//! JavaScript bindings for ontosys: each call is carried into the library, which does the work. Built for
+//! wasm32-unknown-unknown by wasm-pack; `js/web.js` and `js/node.js` load it and offer it to JavaScript.
+
+use ontosys::commands::store::Loaded;
+use wasm_bindgen::prelude::*;
+
+/// The version of ontosys these bindings carry: the crate's, the npm package's and the release tag's.
+#[wasm_bindgen]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// The answer to a read-only SPARQL query over a build's files, as JSON text: `kind` (select, ask or graph), then
+/// `vars` and `rows` (each IRI with its label) and `truncated`, or `boolean`. `files` is an array of
+/// `[name, bytes]` pairs: `graph.nt` and any of `complexity.nt`, `build.nt` and `narratives.jsonl`. Rows are capped
+/// at `limit` when it is given.
+#[wasm_bindgen]
+pub fn query(files: js_sys::Array, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
+    for pair in files.iter() {
+        let pair: js_sys::Array = pair.dyn_into().map_err(|_| JsError::new("each file is a [name, bytes] pair"))?;
+        let name = pair.get(0).as_string().ok_or_else(|| JsError::new("a file's name is a string"))?;
+        let bytes: js_sys::Uint8Array =
+            pair.get(1).dyn_into().map_err(|_| JsError::new(&format!("{name}: its bytes are a Uint8Array")))?;
+        owned.push((name, bytes.to_vec()));
+    }
+    let named: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let loaded = Loaded::from_bytes(&named).map_err(|e| JsError::new(&e.to_string()))?;
+    let limit = limit.map_or(usize::MAX, |l| l as usize);
+    let answer = loaded.answer(sparql, limit).map_err(|e| JsError::new(&e.to_string()))?;
+    Ok(answer.to_string())
+}

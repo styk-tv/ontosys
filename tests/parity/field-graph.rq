@@ -1,0 +1,1 @@
+CONSTRUCT { ?t <urn:field> ?l } WHERE { ?t <http://codeontology.org/ontology/hasField> ?f . ?f <http://www.w3.org/2000/01/rdf-schema#label> ?l } ORDER BY ?t ?l

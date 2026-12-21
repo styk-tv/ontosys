@@ -1,0 +1,40 @@
+{
+  "name": "ontosys",
+  "version": "0.22.1",
+  "description": "A repository's code as an RDF graph, and SPARQL over it, in WebAssembly for browsers and Node: the ontosys library, the same bytes as its command line.",
+  "keywords": [
+    "rdf",
+    "sparql",
+    "code-graph",
+    "ontology",
+    "webassembly"
+  ],
+  "homepage": "https://github.com/styk-tv/ontosys",
+  "bugs": "https://github.com/styk-tv/ontosys/issues",
+  "license": "MIT",
+  "author": "Peter Styk (https://styk.tv)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/styk-tv/ontosys.git",
+    "directory": "lib/js"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./js/index.d.ts",
+      "node": "./js/node.js",
+      "default": "./js/web.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "types": "./js/index.d.ts",
+  "files": [
+    "js/",
+    "pkg/ontosys.js",
+    "pkg/ontosys.d.ts",
+    "pkg/ontosys_bg.wasm"
+  ],
+  "engines": {
+    "node": ">=20"
+  }
+}
