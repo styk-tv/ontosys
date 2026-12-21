@@ -1,9 +1,11 @@
 # ontosys
 
-[![crates.io](https://img.shields.io/crates/v/ontosys.svg)](https://crates.io/crates/ontosys)
-[![docs.rs](https://img.shields.io/docsrs/ontosys)](https://docs.rs/ontosys)
+[![crates.io](https://img.shields.io/crates/v/ontosys.svg?logo=rust)](https://crates.io/crates/ontosys)
+[![npm](https://img.shields.io/npm/v/ontosys.svg?logo=npm)](https://www.npmjs.com/package/ontosys)
+[![docs.rs](https://img.shields.io/docsrs/ontosys?logo=docsdotrs)](https://docs.rs/ontosys)
 [![ci](https://github.com/styk-tv/ontosys/actions/workflows/ci.yml/badge.svg)](https://github.com/styk-tv/ontosys/actions/workflows/ci.yml)
-[![license](https://img.shields.io/crates/l/ontosys.svg)](https://github.com/styk-tv/ontosys/blob/main/LICENSE)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/styk-tv/ontosys/blob/main/LICENSE)
+[![status: before 1.0](https://img.shields.io/badge/status-before%201.0-lightgrey.svg)](https://github.com/styk-tv/ontosys/blob/main/lib/rust/CHANGELOG.md)
 
 ontosys turns a git repository's code into a graph. It reads the Go, Rust,
 Python, TypeScript, JavaScript and C with each language's own grammar, and
@@ -107,7 +109,7 @@ The graph is in `.ontosys/data/`.
 
 ## Features
 
-- **Graph a repository or any folder**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#build-a-graph) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#21-build-a-graph)
+- **Graph a repository or any folder**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#build-a-graph) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#21-build-a-graph) · [JavaScript](https://github.com/styk-tv/ontosys/blob/main/lib/js/README.md#from-javascript) (files in memory, in browsers and Node)
 - **Ask it questions in SPARQL**, in process: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#ask-it-questions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#22-ask-it-questions) · [JavaScript](https://github.com/styk-tv/ontosys/blob/main/lib/js/README.md) (npm `ontosys`, WebAssembly, in browsers and Node)
 - **Compare two versions function by function**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#compare-two-versions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#23-compare-two-branches)
 - **See which callers a change reaches**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#see-what-a-change-reaches)

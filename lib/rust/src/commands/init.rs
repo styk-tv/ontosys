@@ -61,16 +61,7 @@ pub fn run(repo_path: &Path, force: bool) -> anyhow::Result<()> {
 }
 
 fn create_config(ontosys_path: &Path, git_root: &Path) -> anyhow::Result<()> {
-    let mut languages = vec![
-        "rust".to_string(),
-        "python".to_string(),
-        "typescript".to_string(),
-        "javascript".to_string(),
-        "go".to_string(),
-    ];
-    if has_c_sources(git_root) {
-        languages.push("c".to_string());
-    }
+    let languages = languages_for(has_c_sources(git_root));
     let config = Config {
         version: "0.1.0".to_string(),
         created: jiff::Timestamp::now().display_with_offset(jiff::tz::Offset::UTC).to_string(),
@@ -103,6 +94,16 @@ cache/
 "#;
     fs::write(ontosys_path.join(".gitignore"), content)?;
     Ok(())
+}
+
+/// The languages a new configuration reads: all but C, and C when the
+/// repository holds a `.c` file.
+pub(crate) fn languages_for(has_c: bool) -> Vec<String> {
+    let mut languages: Vec<String> = ["rust", "python", "typescript", "javascript", "go"].map(String::from).to_vec();
+    if has_c {
+        languages.push("c".to_string());
+    }
+    languages
 }
 
 /// True when the repository contains at least one `.c` file.

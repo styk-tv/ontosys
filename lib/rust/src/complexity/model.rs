@@ -356,7 +356,7 @@ pub fn model_add_scanned_all(
         .enumerate()
         .map(|(k, f)| {
             progress.start(&f.file, &f.name, f.grammar.name(), calls_of(f));
-            let started = std::time::Instant::now();
+            let started = crate::clock::Instant::now();
             let go_caller = go_by_idx.get(&(first + k)).copied();
             let py_caller = py_by_idx.get(&(first + k)).copied();
             let js_caller = js_by_idx.get(&(first + k)).copied();

@@ -108,6 +108,23 @@ Part of `build-meta.json` for that build:
 }
 ```
 
+**In memory:** the same build, from files held in memory, with nothing read from disk or written to it. It needs no
+git and no clock, so it runs in WebAssembly too; the npm package's `build` is this function.
+
+```rust
+use ontosys::commands::build;
+
+let files: Vec<(&str, &[u8])> = vec![("orders.py", source.as_bytes())];
+let mut options = build::FilesOptions::default();
+options.project = "shop".into();           // what git would say: options.commit, options.dirty
+let out = build::from_files(&files, &options)?;
+// out.graph_nt, out.complexity_nt, out.build_nt: the bytes `build::run` writes for the same files
+```
+
+Each file is named by its path from the root. The files are the repository's boundary as given (no `.gitignore` is
+read), less what a build passes over on disk: dependency and output folders and a Go vendor folder. Comments,
+documents and history (`narratives`) are not read in memory yet.
+
 ### 2.2 Ask it questions
 
 ```rust

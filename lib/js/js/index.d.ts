@@ -19,3 +19,28 @@ export type Answer =
 
 /** Run a read-only SPARQL query over a build's files, held in memory. `limit` caps the rows. */
 export function query(files: BuildFiles, sparql: string, options?: { limit?: number }): Answer;
+
+/** A repository's files, by path from the root. */
+export type SourceFiles =
+  | Record<string, Uint8Array | ArrayBuffer | string>
+  | Map<string, Uint8Array | ArrayBuffer | string>;
+
+export type BuildOptions = {
+  /** The project's name in every IRI (default "project"). */
+  project?: string;
+  /** The languages read: c, go, rust, python, typescript, javascript (default as `ontosys init` chooses). */
+  languages?: string[];
+  /** Count Markdown files among the inputs (default true). */
+  extractDocs?: boolean;
+  /** Replace every email address in literals with <email> (default true). */
+  redactEmails?: boolean;
+  /** The commit the files were taken from, and whether they differ from it. */
+  commit?: string;
+  dirty?: boolean;
+};
+
+/** Build the graph of a repository's files held in memory: the bytes `ontosys build` writes for the same files. */
+export function build(
+  files: SourceFiles,
+  options?: BuildOptions,
+): { "graph.nt": Uint8Array; "complexity.nt": Uint8Array; "build.nt": Uint8Array };

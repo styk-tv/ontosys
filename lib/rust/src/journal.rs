@@ -15,7 +15,8 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use crate::clock::Instant;
+use std::time::Duration;
 
 /// How many of the slowest functions build-meta keeps.
 pub const SLOWEST_KEPT: usize = 20;

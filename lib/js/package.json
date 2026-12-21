@@ -1,6 +1,6 @@
 {
   "name": "ontosys",
-  "version": "0.22.1",
+  "version": "0.22.2",
   "description": "A repository's code as an RDF graph, and SPARQL over it, in WebAssembly for browsers and Node: the ontosys library, the same bytes as its command line.",
   "keywords": [
     "rdf",

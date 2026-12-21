@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.2 — a build in memory, in browsers and Node
+
+- The npm package builds: `build(files)` takes a repository's files held in
+  memory and gives `graph.nt`, `complexity.nt` and `build.nt`, the bytes
+  `ontosys build` writes for the same files; every release checks that on the
+  same repository. Its page now says what the graph holds and the questions it
+  answers.
+- Library: `build::from_files` builds files held in memory, with no folder,
+  no git and no clock; `build::run` is the same code over a folder.
+
 ## 0.22.1 — ontosys in JavaScript: SPARQL over a build, in browsers and Node
 
 - The npm package `ontosys` (from `lib/js`): the library compiled to
