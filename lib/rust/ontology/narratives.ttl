@@ -489,3 +489,54 @@ code:sectionsKept a owl:DatatypeProperty ;
     rdfs:label "sections kept" ;
     rdfs:comment "DocumentSection nodes written: those whose heading, level, lines, bytes and text the checker derives again." ;
     rdfs:range xsd:integer .
+
+# ---- Mentions -----------------------------------------------------------------
+
+code:Mention a owl:Class ;
+    rdfs:label "mention" ;
+    rdfs:comment "A name a text writes in a code span (one or two backticks, on one line, outside fenced blocks): identifiers joined by . or ::, with an optional @ before and () after. A bare name resolves only in its text's own scope (a comment's file); a qualified one anywhere, as Owner.member or as a Python module path from the repository root. Exactly one candidate links; more is code:AmbiguousMention, none code:NoMatch." .
+
+code:AmbiguousMention a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "ambiguous mention" ;
+    rdfs:comment "More than one candidate in the mention's scope has its name; code:candidateCount says how many. None of them is linked." .
+code:NoMatch a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "no match" ;
+    rdfs:comment "Nothing in the mention's scope has its name: imports, impl blocks, parameters and comments are no candidates." .
+
+code:mentions a owl:ObjectProperty ;
+    rdfs:label "mentions" ;
+    rdfs:comment "From a mention to the one entity or file its name resolves to in its scope." .
+
+code:mentionIn a owl:ObjectProperty ;
+    rdfs:label "mention in" ;
+    rdfs:comment "From a mention to the narrative whose text holds it." .
+
+code:candidateCount a owl:DatatypeProperty ;
+    rdfs:label "candidate count" ;
+    rdfs:comment "How many distinct candidates in scope have an ambiguous mention's name." ;
+    rdfs:range xsd:integer .
+
+code:startOffset a owl:DatatypeProperty ;
+    rdfs:label "start offset" ;
+    rdfs:comment "Where a mention starts in its narrative's code:text, in bytes: the first byte of the name, an @ included, the backticks not." ;
+    rdfs:range xsd:integer .
+
+code:endOffset a owl:DatatypeProperty ;
+    rdfs:label "end offset" ;
+    rdfs:comment "Where a mention ends in its narrative's code:text, in bytes, exclusive: after a () that follows the name." ;
+    rdfs:range xsd:integer .
+
+code:mentionsFound a owl:DatatypeProperty ;
+    rdfs:label "mentions found" ;
+    rdfs:comment "Names the checker's own reading finds in the texts' code spans." ;
+    rdfs:range xsd:integer .
+
+code:mentionsKept a owl:DatatypeProperty ;
+    rdfs:label "mentions kept" ;
+    rdfs:comment "Mention nodes written: those whose span, text and target or reason the checker derives again." ;
+    rdfs:range xsd:integer .
+
+code:mentionsLinked a owl:DatatypeProperty ;
+    rdfs:label "mentions linked" ;
+    rdfs:comment "Mentions written that link with code:mentions." ;
+    rdfs:range xsd:integer .

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.2 — narratives: comments name the code
+
+- A name a comment writes in backticks is a mention: linked to what it
+  names when exactly one thing in scope has the name, never a guess. A bare
+  name is looked up in the comment's own file, or, in a function's doc or
+  body, first among its parameters; `Owner.member` and a Python module path
+  from the root anywhere. A mention with several candidates says
+  how many; one with none says so. Each is found and resolved again by a
+  separate reading before it is written.
+
 ## 0.21.1 — narratives: documents, by section
 
 - With `--narratives`, the built commit's documents are read too, whatever

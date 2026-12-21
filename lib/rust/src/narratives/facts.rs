@@ -10,6 +10,7 @@ const COMMENT: &str = "http://www.w3.org/2000/01/rdf-schema#comment";
 const EX: &str = "http://example.org/code/";
 const CODE: &str = "https://ontosys.io/ns/code#";
 const CX: &str = "https://ontosys.io/ns/c#";
+const CO: &str = "http://codeontology.org/ontology/";
 const MODULE: &str = "http://codeontology.org/ontology/Module";
 
 /// An entity the graph places in a file: one record per definition when the
@@ -30,6 +31,16 @@ pub(crate) struct Entity {
     /// A Go `/impl/` holder, whose span runs from its first method to its last.
     pub go_impl: bool,
     pub is_mod: bool,
+    /// The local names of its `rdf:type` values, sorted.
+    pub types: Vec<String>,
+    /// The name of the type it is a member of: the node that states it as
+    /// a member, when that is no file or module; else the innermost Struct,
+    /// Enum, Trait or (not Go) Implementation, by its `ex:forType`, whose
+    /// lines hold its lines with no Function between.
+    pub owner: Option<String>,
+    /// Its parameters by `co:hasParameter`: each one's label and IRI,
+    /// sorted.
+    pub params: Vec<(String, String)>,
 }
 
 /// One file the graph holds.
@@ -66,6 +77,9 @@ struct Node {
     comment: Vec<String>,
     file: Option<String>,
     children: Vec<String>,
+    members: Vec<String>,
+    for_type: Option<String>,
+    params: Vec<String>,
 }
 
 impl GraphFacts {
@@ -87,7 +101,13 @@ impl GraphFacts {
                 (Pred::End, Obj::Literal(v)) => n.end.extend(v.parse::<usize>().ok()),
                 (Pred::Doc, Obj::Literal(v)) => n.doc.push(v),
                 (Pred::InFile, Obj::Iri(f)) => n.file = Some(f.to_string()),
-                (Pred::Child, Obj::Iri(c)) => n.children.push(c.to_string()),
+                (Pred::Child, Obj::Iri(c)) => {
+                    n.children.push(c.to_string());
+                    n.members.push(c.to_string());
+                }
+                (Pred::Member, Obj::Iri(m)) => n.members.push(m.to_string()),
+                (Pred::ForType, Obj::Literal(v)) => n.for_type = Some(v),
+                (Pred::Param, Obj::Iri(p)) => n.params.push(p.to_string()),
                 (Pred::Attribute, Obj::Literal(v)) => decorators.extend(decorator_names(&v)),
                 (Pred::HasFile, Obj::Iri(f)) => {
                     project_iri = s.to_string();
@@ -105,6 +125,19 @@ impl GraphFacts {
         }
         for (child, file) in adopted {
             nodes.entry(child).or_default().file.get_or_insert(file);
+        }
+        // Owners stated: every node that states a member and is no file or
+        // module, by its name; taken when the stating nodes agree on one.
+        let file_set: BTreeSet<&String> = files.iter().collect();
+        let mut stated: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for (iri, n) in &nodes {
+            let container = |t: &String| matches!(local(t), "File" | "SourceFile" | "SystemHeader" | "Module" | "GoModule");
+            if n.members.is_empty() || file_set.contains(iri) || n.types.iter().any(container) {
+                continue;
+            }
+            if let Some(name) = holder_name(n) {
+                n.members.iter().for_each(|m| _ = stated.entry(m.as_str()).or_default().insert(name));
+            }
         }
         let mut by_iri: BTreeMap<String, FileFacts> = BTreeMap::new();
         let mut paths: HashMap<String, String> = HashMap::new();
@@ -127,6 +160,13 @@ impl GraphFacts {
             docs.sort();
             docs.dedup();
             let spans = spans(&n.start, &n.end);
+            let mut types: Vec<String> = n.types.iter().map(|t| local(t).to_string()).collect();
+            types.sort();
+            types.dedup();
+            let owner = stated.get(iri.as_str()).filter(|o| o.len() == 1).and_then(|o| o.first()).map(|o| o.to_string());
+            let mut params: Vec<(String, String)> = n.params.iter().filter_map(|p| Some((nodes.get(p)?.label.clone()?, p.clone()))).collect();
+            params.sort();
+            params.dedup();
             for &(start, end) in &spans {
                 file.entities.push(Entity {
                     iri: iri.clone(),
@@ -137,16 +177,63 @@ impl GraphFacts {
                     defs: spans.len(),
                     go_impl: go && iri.rsplit_once("/impl/").is_some_and(|(_, rest)| !rest.contains('/')),
                     is_mod: n.types.iter().any(|t| t == MODULE),
+                    types: types.clone(),
+                    owner: owner.clone(),
+                    params: params.clone(),
                 });
             }
         }
         let mut out = BTreeMap::new();
         for (iri, mut f) in by_iri {
             f.entities.sort_by(|a, b| (a.start, &a.iri).cmp(&(b.start, &b.iri)));
+            owners_by_lines(&mut f.entities, &nodes);
             f.go_groups.sort();
             out.insert(paths.remove(&iri).unwrap_or_default(), f);
         }
         GraphFacts { project_iri, files: out, decorators }
+    }
+}
+
+/// A type's name for its members: a Struct's, Enum's or Trait's label, an
+/// Implementation's `ex:forType`; None for any other node.
+fn holder_name(n: &Node) -> Option<&str> {
+    if n.types.iter().any(|t| local(t) == "Implementation") {
+        return n.for_type.as_deref();
+    }
+    n.types.iter().any(|t| matches!(local(t), "Struct" | "Enum" | "Trait")).then_some(n.label.as_deref()).flatten()
+}
+
+/// An IRI's local name: what follows its last `#` or `/`.
+fn local(iri: &str) -> &str {
+    iri.rsplit(['#', '/']).next().unwrap_or(iri)
+}
+
+/// Each entity with no stated owner takes the innermost type or Function
+/// whose lines hold its lines: a type's name, or none for a Function. A Go
+/// impl holder spans its first method to its last, so it holds nothing.
+fn owners_by_lines(entities: &mut [Entity], nodes: &HashMap<String, Node>) {
+    let holders: Vec<(usize, usize, &str, Option<String>)> = entities
+        .iter()
+        .filter(|e| !e.go_impl)
+        .filter_map(|e| {
+            let (start, end) = (e.start?, e.end?);
+            let name = if e.types.iter().any(|t| t == "Function") { None } else { Some(holder_name(nodes.get(&e.iri)?)?.to_string()) };
+            Some((start, end, e.iri.as_str(), name))
+        })
+        .collect();
+    let owners: Vec<Option<Option<String>>> = entities
+        .iter()
+        .map(|e| {
+            let start = e.start.filter(|_| e.owner.is_none())?;
+            let end = e.end.unwrap_or(start);
+            let holds = holders.iter().filter(|h| h.2 != e.iri && h.0 <= start && end <= h.1);
+            holds.max_by(|a, b| (a.0, std::cmp::Reverse(a.1), b.2).cmp(&(b.0, std::cmp::Reverse(b.1), a.2))).map(|h| h.3.clone())
+        })
+        .collect();
+    for (e, owner) in entities.iter_mut().zip(owners) {
+        if let Some(owner) = owner {
+            e.owner = owner;
+        }
     }
 }
 
@@ -205,6 +292,9 @@ enum Pred {
     Doc,
     InFile,
     Child,
+    Member,
+    ForType,
+    Param,
     HasFile,
     Attribute,
 }
@@ -216,7 +306,7 @@ impl Pred {
             LABEL => Pred::Label,
             COMMENT => Pred::Comment,
             _ => {
-                let (ns, local) = [EX, CODE, CX].iter().find_map(|ns| iri.strip_prefix(ns).map(|l| (*ns, l)))?;
+                let (ns, local) = [EX, CODE, CX, CO].iter().find_map(|ns| iri.strip_prefix(ns).map(|l| (*ns, l)))?;
                 match (ns, local) {
                     (EX, "filePath") => Pred::Path,
                     (EX, "startLine") | (CX, "line" | "startLine") => Pred::Start,
@@ -226,6 +316,9 @@ impl Pred {
                     (EX, "hasAttribute") => Pred::Attribute,
                     (CODE, "inFile") | (CX, "definedIn" | "declaredIn") => Pred::InFile,
                     (CX, "hasField" | "hasMember") => Pred::Child,
+                    (CO, "hasMethod" | "hasField") | (EX, "hasVariant" | "hasStruct") => Pred::Member,
+                    (EX, "forType") => Pred::ForType,
+                    (CO, "hasParameter") => Pred::Param,
                     _ => return None,
                 }
             }
@@ -356,8 +449,8 @@ mod tests {
         let rs = &g.files["src/lib.rs"];
         assert_eq!(rs.iri, format!("{P}/file/src/lib.rs"));
         assert_eq!(rs.doc.as_deref(), Some("The crate.\nTwo \"lines\" é."), "values are unescaped");
-        let run = Entity { iri: format!("{P}/file/src/lib.rs/fn/run"), label: Some("run".into()), start: Some(3), end: Some(9), docs: vec!["Runs.".into()], defs: 1, go_impl: false, is_mod: false };
-        let m = Entity { iri: format!("{P}/file/src/lib.rs/mod/m"), is_mod: true, defs: 1, ..Entity::default() };
+        let run = Entity { iri: format!("{P}/file/src/lib.rs/fn/run"), label: Some("run".into()), start: Some(3), end: Some(9), docs: vec!["Runs.".into()], defs: 1, ..Entity::default() };
+        let m = Entity { iri: format!("{P}/file/src/lib.rs/mod/m"), is_mod: true, defs: 1, types: vec!["Module".into()], ..Entity::default() };
         assert_eq!(rs.entities, [m, run], "sorted by start, a missing start first");
         let go = &g.files["m.go"];
         assert_eq!(go.entities.iter().map(|e| (e.iri.rsplit('/').next().unwrap(), e.go_impl)).collect::<Vec<_>>(), [("inherent-for-File", true), ("Read", false)]);
@@ -382,6 +475,79 @@ mod tests {
         let got: Vec<_> = g.files["a.h"].entities.iter().map(|e| (e.start, e.end, e.docs.clone(), e.defs)).collect();
         let ab = vec!["A".to_string(), "B".to_string()];
         assert_eq!(got, [(Some(3), Some(3), ab.clone(), 2), (Some(5), Some(6), ab, 2)]);
+    }
+
+    /// A member's owner: the node that states it, when that is no file or
+    /// module; else the innermost Struct, Enum, Trait or (not Go)
+    /// Implementation whose lines hold it, unless a Function lies between.
+    #[test]
+    fn owners_come_from_member_links_or_the_innermost_type() {
+        let ex = |s: &str, p: &str, o: &str| format!("<{s}> <http://example.org/code/{p}> {o} .\n");
+        let int = |n: usize| format!("\"{n}\"^^<http://www.w3.org/2001/XMLSchema#integer>");
+        let mut s = String::new();
+        let mut node = |iri: &str, file: &str, ty: &str, label: &str, lines: (usize, usize)| {
+            s += &format!("<{iri}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{ty}> .\n");
+            s += &format!("<{iri}> <http://www.w3.org/2000/01/rdf-schema#label> \"{label}\" .\n");
+            s += &format!("<{iri}> <https://ontosys.io/ns/code#inFile> <{file}> .\n");
+            s += &ex(iri, "startLine", &int(lines.0));
+            s += &ex(iri, "endLine", &int(lines.1));
+        };
+        let (rs, py, go) = (format!("{P}/file/a.rs"), format!("{P}/file/b.py"), format!("{P}/file/m.go"));
+        let (st, fun, imp, en) = ("http://example.org/code/Struct", "http://codeontology.org/ontology/Function", "http://example.org/code/Implementation", "http://example.org/code/Enum");
+        node(&format!("{rs}/struct/S"), &rs, st, "S", (1, 10));
+        node(&format!("{rs}/fn/m"), &rs, fun, "m", (2, 3));
+        node(&format!("{rs}/impl/inherent-for-T"), &rs, imp, "inherent-for-T", (12, 20));
+        node(&format!("{rs}/fn/n~inherent-for-T"), &rs, fun, "n", (13, 14));
+        node(&format!("{rs}/enum/E"), &rs, en, "E", (30, 35));
+        node(&format!("{rs}/enum/E/variant/V"), &rs, "http://example.org/code/EnumVariant", "V", (40, 40));
+        node(&format!("{py}/struct/C"), &py, st, "C", (40, 60));
+        node(&format!("{py}/fn/meth~C"), &py, fun, "meth", (41, 50));
+        node(&format!("{py}/fn/inner"), &py, fun, "inner", (42, 43));
+        node(&format!("{go}/impl/inherent-for-File"), &go, imp, "inherent-for-File", (3, 9));
+        node(&format!("{go}/fn/Read"), &go, fun, "Read", (4, 5));
+        let mut s = s;
+        for f in [&rs, &py, &go] {
+            s += &ex(P, "hasFile", &format!("<{f}>"));
+            s += &ex(f, "filePath", &format!("\"{}\"", f.rsplit('/').next().unwrap()));
+            s += &format!("<{f}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://codeontology.org/ontology/File> .\n");
+        }
+        s += &format!("<{rs}> <http://codeontology.org/ontology/hasMethod> <{rs}/fn/m> .\n");
+        s += &ex(&format!("{rs}/impl/inherent-for-T"), "forType", "\"T\"");
+        s += &ex(&format!("{rs}/enum/E"), "hasVariant", &format!("<{rs}/enum/E/variant/V>"));
+        s += &ex(&format!("{go}/impl/inherent-for-File"), "forType", "\"File\"");
+        let g = GraphFacts::read(&s);
+        let owners = |path: &str| -> Vec<(String, Option<String>)> { g.files[path].entities.iter().map(|e| (e.label.clone().unwrap(), e.owner.clone())).collect() };
+        let some = |l: &str, o: &str| (l.to_string(), Some(o.to_string()));
+        let none = |l: &str| (l.to_string(), None);
+        assert_eq!(owners("a.rs"), [none("S"), some("m", "S"), none("inherent-for-T"), some("n", "T"), none("E"), some("V", "E")], "V lies outside E's lines; E states it");
+        assert_eq!(owners("b.py"), [none("C"), some("meth", "C"), none("inner")], "a function lies between C and inner");
+        assert_eq!(owners("m.go"), [none("inherent-for-File"), none("Read")], "a Go impl holder holds nothing by lines");
+        assert_eq!(g.files["a.rs"].entities[0].types, ["Struct"]);
+    }
+
+    /// A function's parameters, by `co:hasParameter`: each one's label and
+    /// IRI, sorted; one with no label is left out.
+    #[test]
+    fn a_function_carries_its_parameters() {
+        let f = format!("{P}/file/a.rs");
+        let fun = format!("{f}/fn/search");
+        let t = |s: &str, p: &str, o: &str| format!("<{s}> <{p}> {o} .\n");
+        let mut s = t(P, "http://example.org/code/hasFile", &format!("<{f}>"));
+        s += &t(&f, "http://example.org/code/filePath", "\"a.rs\"");
+        s += &t(&fun, "http://www.w3.org/2000/01/rdf-schema#label", "\"search\"");
+        s += &t(&fun, "https://ontosys.io/ns/code#inFile", &format!("<{f}>"));
+        s += &t(&fun, "http://example.org/code/startLine", "\"3\"");
+        for (n, label) in [(2, Some("start")), (1, Some("subject")), (0, None)] {
+            let p = format!("{fun}/param/{n}");
+            s += &t(&fun, "http://codeontology.org/ontology/hasParameter", &format!("<{p}>"));
+            if let Some(l) = label {
+                s += &t(&p, "http://www.w3.org/2000/01/rdf-schema#label", &format!("\"{l}\""));
+            }
+        }
+        let g = GraphFacts::read(&s);
+        let e = &g.files["a.rs"].entities;
+        assert_eq!(e.len(), 1, "a parameter is no entity of the file: {e:?}");
+        assert_eq!(e[0].params, [("start".to_string(), format!("{fun}/param/2")), ("subject".to_string(), format!("{fun}/param/1"))]);
     }
 
     #[test]

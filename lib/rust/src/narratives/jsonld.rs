@@ -4,6 +4,7 @@
 use super::documents::Section;
 use super::history::{Commit, History, TRAILER_LINKS};
 use super::link::{LinkKind, Narrative, Reason};
+use super::mentions::Mention;
 use super::{CONTEXT, CONTEXT_IRI};
 use crate::ontology::instance_iri;
 use oxigraph::io::{JsonLdProfile, LoadedDocument, RdfFormat, RdfParser, RdfSerializer};
@@ -65,6 +66,11 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
             Ok(n) => line("Comment", &n.iri, comment(n, p)),
             Err(s) => line("DocumentSection", &s.iri, section(s, p)),
         };
+        if let Ok(n) = text {
+            for m in &n.mentions {
+                out += &line("Mention", &m.iri, mention(m, &n.iri));
+            }
+        }
     }
     for id in &extra.persons {
         out += &line("Person", instance_iri(p, "person", id).as_str(), Vec::new());
@@ -201,6 +207,21 @@ fn section(s: &Section, project_id: &str) -> Vec<(&'static str, Value)> {
     if !s.persons.is_empty() {
         fields.push(("mentionsPerson", s.persons.iter().map(|id| instance_iri(project_id, "person", id).as_str().to_string()).collect()));
     }
+    fields
+}
+
+/// A mention's fields after its id: its text and offsets, the text it is
+/// in, then its target or the reason it has none (with the count when
+/// ambiguous), the lines a path names, and the commit it was resolved at.
+fn mention<'a>(m: &'a Mention, of: &'a str) -> Vec<(&'static str, Value)> {
+    let mut fields: Vec<(&str, Value)> = vec![("text", m.text.as_str().into()), ("startOffset", m.start.into()), ("endOffset", m.end.into()), ("mentionIn", of.into())];
+    fields.extend(m.target.as_deref().map(|t| ("mentions", t.into())));
+    fields.extend(m.unlinked.map(|why| ("unlinkedBecause", why.local().into())));
+    fields.extend(m.candidates.map(|n| ("candidateCount", n.into())));
+    if let Some((first, last)) = m.lines {
+        fields.extend([("mentionsLine", first.into()), ("mentionsEndLine", last.into())]);
+    }
+    fields.extend(m.resolved_at.as_deref().map(|c| ("resolvedAt", c.into())));
     fields
 }
 
@@ -467,6 +488,42 @@ mod tests {
             links: Vec::new(),
             unlinked: None,
             same_run_as: None,
+            mentions: Vec::new(),
+        }
+    }
+
+    fn mention(of: &str, n: usize, target: Option<&str>, unlinked: Option<Reason>, candidates: Option<usize>) -> Mention {
+        Mention { iri: format!("{of}/mention/{n}"), text: format!("m{n}"), start: n * 4, end: n * 4 + 2, target: target.map(String::from), unlinked, candidates, lines: None, resolved_at: None }
+    }
+
+    /// A mention's line follows its comment's, its keys in order, each only
+    /// when set; the mentions join the graph through the comment.
+    #[test]
+    fn mention_lines_follow_their_narrative() {
+        let mut b = narrative("b.rs", (0, 4), (1, 1), Position::Doc);
+        let f = "http://example.org/data/project/p/file/a.rs/fn/f";
+        let mut third = mention(&b.iri, 3, Some(f), None, None);
+        (third.lines, third.resolved_at) = (Some((4, 6)), Some("https://ontosys.io/id/p/commit/c".into()));
+        b.mentions = vec![mention(&b.iri, 1, Some(f), None, None), mention(&b.iri, 2, None, Some(Reason::AmbiguousMention), Some(2)), third];
+        let out = write_lines(&[narrative("c.rs", (0, 4), (1, 1), Position::Doc), b], &extra());
+        let types: Vec<&str> = out.lines().filter(|l| l.contains("narrative/")).map(|l| l.split("\"type\":\"").nth(1).unwrap().split('"').next().unwrap()).collect();
+        assert_eq!(types, ["Comment", "Mention", "Mention", "Mention", "Comment"], "b.rs's mentions right after it, before c.rs");
+        let line = |n: usize| out.lines().find(|l| l.contains(&format!("b.rs/0/mention/{n}\""))).unwrap();
+        let head = ["@context", "type", "id", "text", "startOffset", "endOffset", "mentionIn"];
+        assert_eq!(keys(line(1)).unwrap(), [&head[..], &["mentions"]].concat());
+        assert_eq!(keys(line(2)).unwrap(), [&head[..], &["unlinkedBecause", "candidateCount"]].concat());
+        assert_eq!(keys(line(3)).unwrap(), [&head[..], &["mentions", "mentionsLine", "mentionsEndLine", "resolvedAt"]].concat());
+        let nt = to_ntriples(&out).unwrap();
+        let m = "https://ontosys.io/id/p/narrative/b.rs/0/mention";
+        for triple in [
+            format!("<{m}/1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://ontosys.io/ns/code#Mention> ."),
+            format!("<{m}/1> <https://ontosys.io/ns/code#mentionIn> <https://ontosys.io/id/p/narrative/b.rs/0> ."),
+            format!("<{m}/1> <https://ontosys.io/ns/code#mentions> <{f}> ."),
+            format!("<{m}/1> <https://ontosys.io/ns/code#startOffset> \"4\"^^<http://www.w3.org/2001/XMLSchema#integer> ."),
+            format!("<{m}/2> <https://ontosys.io/ns/code#unlinkedBecause> <https://ontosys.io/ns/code#AmbiguousMention> ."),
+            format!("<{m}/2> <https://ontosys.io/ns/code#candidateCount> \"2\"^^<http://www.w3.org/2001/XMLSchema#integer> ."),
+        ] {
+            assert!(nt.contains(&triple), "{triple}\n{nt}");
         }
     }
 
@@ -726,6 +783,7 @@ mod tests {
         ];
         n.unlinked = Some(Reason::NotInGraph);
         n.same_run_as = Some("https://ontosys.io/id/p/narrative/a.rs/go".to_string());
+        n.mentions = vec![mention(&n.iri, 1, Some("http://example.org/data/project/p/file/a.rs/fn/f"), None, None)];
         n
     }
 
@@ -756,7 +814,7 @@ mod tests {
         let lines: Vec<&str> = out.lines().collect();
         let all: Vec<Vec<String>> = lines.iter().map(|l| keys(l).unwrap()).collect();
         let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
-        assert_eq!(types, ["TextFile", "TextFile", "Comment", "Person", "Person", "UnreadSubmodule", "UnreadSubmodule", "NarrativesRead"]);
+        assert_eq!(types, ["TextFile", "TextFile", "Comment", "Mention", "Person", "Person", "UnreadSubmodule", "UnreadSubmodule", "NarrativesRead"]);
         for k in &all {
             assert_eq!(k[..3], ["@context", "type", "id"]);
         }
@@ -766,9 +824,10 @@ mod tests {
             rest(2),
             ["text", "position", "kind", "blob", "startLine", "endLine", "startByte", "endByte", "inFile", "documents", "precedes", "commentsInside", "unlinkedBecause", "mentionsPerson", "sameRunAs"]
         );
-        assert!(rest(3).is_empty(), "a person has nothing but its links");
-        assert_eq!(rest(5), ["path", "gitlink"]);
-        assert_eq!(rest(7), ["ofBuild", "shallow", "commentsFound", "commentsKept", "submoduleNotRead"]);
+        assert_eq!(rest(3), ["text", "startOffset", "endOffset", "mentionIn", "mentions"]);
+        assert!(rest(4).is_empty(), "a person has nothing but its links");
+        assert_eq!(rest(6), ["path", "gitlink"]);
+        assert_eq!(rest(8), ["ofBuild", "shallow", "commentsFound", "commentsKept", "submoduleNotRead"]);
         assert!(out.ends_with("}\n") && lines.iter().all(|l| l.starts_with(&format!("{{\"@context\":\"{CONTEXT_IRI}\",\"type\":"))));
     }
 
@@ -820,6 +879,12 @@ mod tests {
             format!("{s} <{c}unlinkedBecause> <{c}NotInGraph> ."),
             format!("{s} <{c}mentionsPerson> <{id}/person/abcd> ."),
             format!("{s} <{c}sameRunAs> <{id}/narrative/a.rs/go> ."),
+            format!("<{id}/narrative/a.rs/10/mention/1> {ty} <{c}Mention> ."),
+            format!("<{id}/narrative/a.rs/10/mention/1> <{c}text> \"m1\" ."),
+            format!("<{id}/narrative/a.rs/10/mention/1> <{c}startOffset> {} .", int(4)),
+            format!("<{id}/narrative/a.rs/10/mention/1> <{c}endOffset> {} .", int(6)),
+            format!("<{id}/narrative/a.rs/10/mention/1> <{c}mentionIn> {s} ."),
+            format!("<{id}/narrative/a.rs/10/mention/1> <{c}mentions> <{data}/file/a.rs/fn/f> ."),
             format!("<{id}/person/00ff> {ty} <{c}Person> ."),
             format!("<{id}/person/abcd> {ty} <{c}Person> ."),
             format!("<{id}/submodule/vendor/a> {ty} <{c}UnreadSubmodule> ."),

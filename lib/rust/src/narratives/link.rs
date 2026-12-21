@@ -4,6 +4,7 @@
 
 use super::facts::{Entity, FileFacts, GraphFacts};
 use super::kinds::{kinds, Kind};
+use super::mentions::Mention;
 use super::people::{tokenize, Mailmap, Salt};
 use super::runs::{Family, Lang, Position, Run, Target};
 use crate::ontology::instance_iri;
@@ -26,6 +27,12 @@ pub(crate) enum Reason {
     NotInGraph,
     /// A note on an object that is not among the commits read.
     NotInHistory,
+    /// A mention whose name more than one candidate in scope has.
+    AmbiguousMention,
+    /// A mention that nothing in scope has the name of.
+    NoMatch,
+    /// A bare name in a text that has no scope for one.
+    NoScope,
 }
 
 impl Reason {
@@ -36,6 +43,9 @@ impl Reason {
             Reason::FileChangedSinceCommit => "FileChangedSinceCommit",
             Reason::NotInGraph => "NotInGraph",
             Reason::NotInHistory => "NotInHistory",
+            Reason::AmbiguousMention => "AmbiguousMention",
+            Reason::NoMatch => "NoMatch",
+            Reason::NoScope => "NoScope",
         }
     }
 }
@@ -58,6 +68,8 @@ pub(crate) struct Narrative {
     pub unlinked: Option<Reason>,
     /// A Go comment group of the graph's with the same file and lines.
     pub same_run_as: Option<String>,
+    /// The code its text names, in text order.
+    pub mentions: Vec<Mention>,
 }
 
 /// One file of the built commit.
@@ -96,6 +108,7 @@ pub(crate) fn narratives(project_id: &str, file: &FileInput, runs: Vec<Run>, fac
                 links,
                 unlinked,
                 same_run_as,
+                mentions: Vec::new(),
             }
         })
         .collect()
@@ -359,6 +372,15 @@ mod tests {
         let n = read(&input("other.rs"), vec![run(Doc, OuterDoc, (1, 1), Some((2, Some("f"))), "doc"), run(Elsewhere, Plain, (5, 5), None, "e")], &g);
         assert_eq!(n[0].in_file, "https://ontosys.io/id/p/file/other.rs", "a file the graph does not hold is a text file");
         assert_eq!((n[0].unlinked, n[1].unlinked), (Some(Reason::NotInGraph), None));
+    }
+
+    /// Each reason's term, as the vocabulary names it; `NoScope` is written
+    /// for a document's or an unread commit's bare names.
+    #[test]
+    fn each_reason_names_its_term() {
+        use Reason::*;
+        let all = [InSyntaxError, FileChangedSinceCommit, NotInGraph, NotInHistory, AmbiguousMention, NoMatch, NoScope];
+        assert_eq!(all.map(Reason::local), ["InSyntaxError", "FileChangedSinceCommit", "NotInGraph", "NotInHistory", "AmbiguousMention", "NoMatch", "NoScope"]);
     }
 
     #[test]

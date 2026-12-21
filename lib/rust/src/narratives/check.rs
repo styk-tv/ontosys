@@ -438,7 +438,7 @@ mod tests {
     const RUST: &str = "/// A point.\n/// On a plane.\npub struct Point {\n    /// Across.\n    pub x: i32,\n}\n\n// Above f.\n#[inline]\npub fn f() {\n    // inside\n}\n";
 
     fn entity(iri: &str, label: &str, lines: (usize, usize), doc: Option<&str>) -> Entity {
-        Entity { iri: iri.to_string(), label: Some(label.to_string()), start: Some(lines.0), end: Some(lines.1), docs: doc.map(String::from).into_iter().collect(), defs: 1, go_impl: false, is_mod: false }
+        Entity { iri: iri.to_string(), label: Some(label.to_string()), start: Some(lines.0), end: Some(lines.1), docs: doc.map(String::from).into_iter().collect(), defs: 1, ..Entity::default() }
     }
 
     fn graph(path: &str, doc: Option<&str>, entities: Vec<Entity>) -> GraphFacts {

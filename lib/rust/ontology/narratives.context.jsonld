@@ -45,6 +45,8 @@
     "taggedBy": { "@type": "@id" },
     "annotates": { "@type": "@id" },
     "inNotesRef": { "@type": "@id" },
-    "touched": { "@type": "@id", "@container": "@set" }
+    "touched": { "@type": "@id", "@container": "@set" },
+    "mentions": { "@type": "@id" },
+    "mentionIn": { "@type": "@id" }
   }
 }

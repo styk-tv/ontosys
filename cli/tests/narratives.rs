@@ -69,17 +69,17 @@ fn moved_on(name: &str) -> (PathBuf, String) {
     let commit = |m: &str| git(&["-c", "user.name=t", "-c", "user.email=t@localhost", "commit", "-qm", m]);
     git(&["init", "-q"]);
     for f in ["a", "b", "c", "e", "f"] {
-        fs::write(repo.join(format!("{f}.rs")), format!("/// The {f}.\npub fn {f}() {{}}\n")).unwrap();
+        fs::write(repo.join(format!("{f}.rs")), format!("/// The {f}, as `e`.\npub fn {f}() {{}}\n")).unwrap();
     }
     git(&["add", "-A"]);
     commit("files");
     fs::write(repo.join(".gitignore"), "c.rs\n.ontosys/\n").unwrap();
     git(&["add", ".gitignore"]);
     commit("ignore c.rs");
-    fs::write(repo.join("a.rs"), "// edited\n/// The a.\npub fn a() {}\n").unwrap();
+    fs::write(repo.join("a.rs"), "// edited\n/// The a, as `e`.\npub fn a() {}\n").unwrap();
     fs::remove_file(repo.join("b.rs")).unwrap();
     fs::write(repo.join("d.rs"), "/// The d.\npub fn d() {}\n").unwrap();
-    fs::write(repo.join("f.rs"), "/// The f.\r\npub fn f() {}\r\n").unwrap();
+    fs::write(repo.join("f.rs"), "/// The f, as `e`.\r\npub fn f() {}\r\n").unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("init").current_dir(&repo).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let graph = read(&repo.join(".ontosys/data"), "graph.nt");
@@ -104,6 +104,10 @@ fn changed_deleted_and_untracked_files() {
     assert!(e[0].contains("[(Documents, \"http://example.org/data/project/moved/file/e.rs/fn/e\")] None"), "an unchanged file is linked: {}", e[0]);
     let f = line("f.rs");
     assert!(f[0].contains("[(Documents, \"http://example.org/data/project/moved/file/f.rs/fn/f\")] None"), "a file checked out with CRLF line endings keeps its lines: {}", f[0]);
+    let mention = |path: &str| summary.lines().skip_while(|l| !l.starts_with(&format!("{path} "))).nth(1).unwrap_or_default().to_string();
+    assert_eq!(mention("e.rs"), "  mention e http://example.org/data/project/moved/file/e.rs/fn/e", "a bare name its own file defines links:\n{summary}");
+    assert_eq!(mention("f.rs"), "  mention e NoMatch", "only in its own file");
+    assert_eq!(mention("a.rs"), "  mention e FileChangedSinceCommit", "an edited file's mentions are not resolved");
 }
 
 #[test]

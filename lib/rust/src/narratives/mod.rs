@@ -14,6 +14,8 @@ mod history_check;
 mod jsonld;
 mod kinds;
 mod link;
+mod mentions;
+mod mentions_check;
 mod people;
 mod runs;
 mod syntax;
@@ -24,7 +26,7 @@ mod testrepo;
 pub use facts::graph_facts_summary;
 pub use jsonld::to_ntriples;
 pub(crate) use jsonld::parse_line;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 
 /// The IRI every narratives line names as its `@context`.
@@ -88,6 +90,11 @@ pub struct Meta {
     pub documents: usize,
     pub sections_found: usize,
     pub sections_kept: usize,
+    /// The names the checker finds in the texts' code spans, the mentions
+    /// written, and those that link.
+    pub mentions_found: usize,
+    pub mentions_kept: usize,
+    pub mentions_linked: usize,
     pub islands: usize,
     /// The first failures, at most [`FIRST_FAILURES`].
     pub first_failures: Vec<String>,
@@ -105,6 +112,13 @@ impl Meta {
         let room = FIRST_FAILURES.saturating_sub(self.first_failures.len());
         self.first_failures.extend(t.failures.into_iter().take(room));
     }
+
+    fn absorb_mentions(&mut self, t: mentions_check::MentionTally) {
+        self.mentions_found += t.found;
+        self.mentions_kept += t.kept;
+        self.mentions_linked += t.linked;
+        self.absorb(t.tally);
+    }
 }
 
 /// How many failures `build-meta.json` lists.
@@ -118,7 +132,7 @@ pub struct Output {
 
 /// The methods whose failures are links (or reasons, or history's facts)
 /// not written.
-const LINK_METHODS: [&str; 24] = [
+const LINK_METHODS: [&str; 27] = [
     "documents",
     "precedes",
     "commentsInside",
@@ -143,6 +157,9 @@ const LINK_METHODS: [&str; 24] = [
     "touched",
     "sections",
     "tiling",
+    "mentionSpans",
+    "mentionTexts",
+    "mentions",
 ];
 
 /// The narratives of a repository's built commit (its HEAD), checked and
@@ -185,6 +202,9 @@ pub fn read(input: &Input) -> anyhow::Result<Option<Output>> {
             ("documentsRead", meta.documents),
             ("sectionsFound", meta.sections_found),
             ("sectionsKept", meta.sections_kept),
+            ("mentionsFound", meta.mentions_found),
+            ("mentionsKept", meta.mentions_kept),
+            ("mentionsLinked", meta.mentions_linked),
         ]
     };
     let read = jsonld::ReadNode { build_iri: input.build_iri.to_string(), shallow: meta.shallow, totals: totals(&meta) };
@@ -242,12 +262,16 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let clock = std::time::Instant::now();
     let facts = facts::GraphFacts::read(input.graph_nt);
     anyhow::ensure!(!facts.project_iri.is_empty(), "the graph names no project; narratives link to one");
+    let text_file = |path: &str| crate::ontology::instance_iri(input.project_id, "file", path).as_str().to_string();
+    let all_files: BTreeMap<String, String> = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755")).map(|e| (e.path.clone(), facts.files.get(&e.path).map_or_else(|| text_file(&e.path), |f| f.iri.clone()))).collect();
+    let index = mentions::Index::new(&facts, &all_files);
+    let lookup = mentions_check::Lookup::new(&facts, &all_files);
     meta.timings_ms.insert("facts", clock.elapsed().as_millis());
     let clock = std::time::Instant::now();
     let present: Vec<(&git::TreeEntry, runs::Lang, &Vec<u8>)> = files.iter().zip(&blobs).filter_map(|((e, l), b)| b.as_ref().map(|b| (*e, *l, b))).collect();
     meta.files = present.len();
     meta.blobs_missing = files.len() - present.len();
-    let per_file: Vec<(Vec<link::Narrative>, check::Tally, bool)> = present
+    let per_file: Vec<(Vec<link::Narrative>, check::Tally, bool, mentions_check::MentionTally)> = present
         .par_iter()
         .map_init(crate::lang_c::new_parser, |parser, &(entry, lang, blob)| {
             let changed = std::fs::read(input.repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
@@ -260,11 +284,20 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
             let mut narratives = link::narratives(input.project_id, &file, runs.runs, &facts, &salt, &mailmap);
             let checked = check::Checked { file: &file, parsed: &parsed, held: facts.files.get(&entry.path), salt: &salt, mailmap: &mailmap, decorators: &facts.decorators, redact: input.redact_emails };
             let tally = check::check_file(&checked, &mut narratives);
-            (narratives, tally, runs.lossy)
+            let mut found = mentions_check::MentionTally::default();
+            for n in &mut narratives {
+                let code: Vec<&str> = n.links.iter().filter(|(k, _)| matches!(k, link::LinkKind::Documents | link::LinkKind::CommentsInside)).map(|(_, iri)| iri.as_str()).collect();
+                let scope = mentions::Scope::File(&entry.path, &code);
+                let mut m = mentions::mentions(&n.iri, &n.text, &scope, &index, changed);
+                found.add(mentions_check::check_mentions(&n.text, &scope, &lookup, changed, &mut m));
+                n.mentions = m;
+            }
+            (narratives, tally, runs.lossy, found)
         })
         .collect();
     let mut narratives = Vec::new();
-    for (ns, mut tally, lossy) in per_file {
+    for (ns, mut tally, lossy, found) in per_file {
+        meta.absorb_mentions(found);
         meta.lossy_files += usize::from(lossy);
         for (into, from) in [(&mut meta.found, std::mem::take(&mut tally.found)), (&mut meta.kept, std::mem::take(&mut tally.kept))] {
             from.into_iter().for_each(|(k, v)| *into.entry(k).or_default() += v);
@@ -326,10 +359,12 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     meta.timings_ms.insert("history", clock.elapsed().as_millis());
     let touched: std::collections::BTreeSet<&String> = history.commits.values().flat_map(|c| c.touched.iter().flatten()).collect();
     let head_files = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755") && touched.contains(&e.path));
-    let file_iris: BTreeMap<String, String> = head_files.map(|e| (e.path.clone(), facts.files.get(&e.path).map_or_else(|| crate::ontology::instance_iri(input.project_id, "file", &e.path).as_str().to_string(), |f| f.iri.clone()))).collect();
+    let file_iris: BTreeMap<String, String> = head_files.filter_map(|e| all_files.get_key_value(&e.path)).map(|(p, iri)| (p.clone(), iri.clone())).collect();
     let unheld = file_iris.keys().filter(|path| !facts.files.contains_key(*path)).cloned();
     let held_by_none = |path: &String| !facts.files.contains_key(path);
-    let text_files = narratives.iter().map(|n| &n.path).chain(sections.iter().map(|s| &s.path)).filter(|p| held_by_none(p)).cloned().chain(unheld).collect();
+    let unheld_iris: HashMap<&str, &String> = all_files.iter().filter(|(p, _)| held_by_none(p)).map(|(p, iri)| (iri.as_str(), p)).collect();
+    let targets = narratives.iter().flat_map(|n| &n.mentions).filter_map(|m| m.target.as_deref().and_then(|t| unheld_iris.get(t))).map(|p| (*p).clone());
+    let text_files = narratives.iter().map(|n| &n.path).chain(sections.iter().map(|s| &s.path)).filter(|p| held_by_none(p)).cloned().chain(unheld).chain(targets).collect();
     Ok(Some(Checked { narratives, sections, text_files, submodules, project_iri: facts.project_iri, history, file_iris, meta }))
 }
 
@@ -345,7 +380,8 @@ fn same_lines(working: &[u8], blob: &[u8]) -> bool {
 
 /// One line per narrative of a repository, checked, for the integration
 /// tests: `path first-last position in-file links reason`, every language
-/// read; then the failures, if any.
+/// read, each followed by its mentions (`  mention text target-or-reason`);
+/// then the failures, if any.
 #[doc(hidden)]
 pub fn narratives_summary(repo: &std::path::Path, graph_nt: &str) -> anyhow::Result<String> {
     use crate::commands::Language;
@@ -353,11 +389,13 @@ pub fn narratives_summary(repo: &std::path::Path, graph_nt: &str) -> anyhow::Res
     let all = [Language::Rust, Language::Python, Language::TypeScript, Language::JavaScript, Language::C, Language::Go];
     let input = Input { repo, project_id: &project, build_iri: "", languages: &all, graph_nt, complexity_nt: "", build_nt: "", redact_emails: true, c_macros: None };
     let Some(checked) = read_checked(&input)? else { return Ok(String::new()) };
-    let mut out: String = checked
-        .narratives
-        .iter()
-        .map(|n| format!("{} {}-{} {:?} {} {:?} {:?}\n", n.path, n.run.start_line, n.run.end_line, n.run.position, n.in_file, n.links, n.unlinked))
-        .collect();
+    let mut out = String::new();
+    for n in &checked.narratives {
+        out += &format!("{} {}-{} {:?} {} {:?} {:?}\n", n.path, n.run.start_line, n.run.end_line, n.run.position, n.in_file, n.links, n.unlinked);
+        for m in &n.mentions {
+            out += &format!("  mention {} {}\n", m.text, m.target.clone().or(m.unlinked.map(|why| why.local().to_string())).unwrap_or_default());
+        }
+    }
     for failure in &checked.meta.first_failures {
         out += &format!("FAILED {failure}\n");
     }
@@ -427,7 +465,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"],"tagObject":"https://ontosys.io/id/p/tag/v1","tags":"https://ontosys.io/id/p/commit/6","taggedBy":"https://ontosys.io/id/p/person/tagger","annotates":"https://ontosys.io/id/p/commit/7","inNotesRef":"https://ontosys.io/id/p/ref/refs/notes/commits","touched":["https://ontosys.io/id/p/file/a.rs"]}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"],"tagObject":"https://ontosys.io/id/p/tag/v1","tags":"https://ontosys.io/id/p/commit/6","taggedBy":"https://ontosys.io/id/p/person/tagger","annotates":"https://ontosys.io/id/p/commit/7","inNotesRef":"https://ontosys.io/id/p/ref/refs/notes/commits","touched":["https://ontosys.io/id/p/file/a.rs"],"mentions":"https://ontosys.io/id/p/e/4","mentionIn":"https://ontosys.io/id/p/narrative/a.rs/0"}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -445,6 +483,8 @@ mod tests {
             format!("{s} <{c}shallow> \"true\"^^<{xsd}boolean> ."),
             format!("<{i}project> <{x}hasFile> {s} ."),
             format!("{s} <{c}inFile> <{i}file/a.rs> ."),
+            format!("{s} <{c}mentions> <{i}e/4> ."),
+            format!("{s} <{c}mentionIn> <{i}narrative/a.rs/0> ."),
             format!("{s} <{c}documents> <{i}e/1> ."),
             format!("{s} <{c}precedes> <{i}e/2> ."),
             format!("{s} <{c}commentsInside> <{i}e/3> ."),
@@ -594,6 +634,32 @@ mod tests {
         let read_node = out.jsonl.lines().last().unwrap();
         assert!(read_node.contains("\"touchedUnread\":0,\"documentsRead\":3,\"sectionsFound\":4,\"sectionsKept\":4"), "{read_node}");
         assert_eq!(read(&input(dir.path(), &graph)).unwrap().unwrap().jsonl, out.jsonl, "the same state, the same bytes");
+    }
+
+    /// A comment's code spans become mentions: a name its file defines
+    /// links, one nothing defines is no match, and a module path links the
+    /// module's file, a TextFile when the graph does not hold it.
+    #[test]
+    fn comments_link_the_code_they_name() {
+        let dir = tempfile::Builder::new().prefix("ontosys-narratives-mentions-").tempdir().unwrap();
+        let doc = "Calls `f`, `g`, `n` and `pkg.m`.";
+        repo(dir.path(), &format!("/// {doc}\nfn f(n: u8) {{}}\n"), 0);
+        std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        std::fs::write(dir.path().join("pkg/m.py"), "x = 1\n").unwrap();
+        git_in(dir.path(), &["add", "-A"]);
+        git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "-m", "Code."]);
+        let f = "http://example.org/data/project/p/file/a.rs/fn/f";
+        let graph = graph_of(doc) + &format!("<{f}> <http://www.w3.org/2000/01/rdf-schema#label> \"f\" .\n<{f}> <http://codeontology.org/ontology/hasParameter> <{f}/param/0> .\n<{f}/param/0> <http://www.w3.org/2000/01/rdf-schema#label> \"n\" .\n");
+        let out = read(&input(dir.path(), &graph)).unwrap().unwrap();
+        let lines: Vec<serde_json::Value> = out.jsonl.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let got: Vec<(&str, &str)> = lines.iter().filter(|l| l["type"] == "Mention").map(|l| (l["text"].as_str().unwrap(), l["mentions"].as_str().or(l["unlinkedBecause"].as_str()).unwrap())).collect();
+        let param = format!("{f}/param/0");
+        assert_eq!(got, [("f", f), ("g", "NoMatch"), ("n", param.as_str()), ("pkg.m", "https://ontosys.io/id/p/file/pkg/m.py")], "`n` is f's parameter: the doc documents f");
+        let m = &out.meta;
+        assert_eq!((m.mentions_found, m.mentions_kept, m.mentions_linked, m.islands, m.failed.values().sum::<usize>()), (4, 4, 3, 0, 0), "{:?}", m.first_failures);
+        assert_eq!((m.verified.get("mentionSpans"), m.verified.get("mentions"), m.verified.get("unlinkedBecause").is_some()), (Some(&4), Some(&3), true));
+        let read_node = out.jsonl.lines().last().unwrap();
+        assert!(read_node.contains("\"sectionsKept\":0,\"mentionsFound\":4,\"mentionsKept\":4,\"mentionsLinked\":3"), "{read_node}");
     }
 
     #[test]
