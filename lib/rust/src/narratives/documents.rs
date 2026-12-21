@@ -7,6 +7,7 @@
 
 use super::kinds::{kinds, Kind};
 use super::link::numbered_key;
+use super::mentions::Mention;
 use super::people::{tokenize, Mailmap, Salt};
 use crate::ontology::instance_iri;
 use std::collections::{BTreeSet, HashMap};
@@ -501,6 +502,8 @@ pub(crate) struct Section {
     pub in_file: String,
     /// The working file is there and its bytes differ from the blob.
     pub changed: bool,
+    /// The code and files its text names, in text order.
+    pub mentions: Vec<Mention>,
 }
 
 /// What a document is read with.
@@ -558,6 +561,7 @@ pub(crate) fn sections(
             end_byte: end,
             in_file: d.in_file.to_string(),
             changed: d.changed,
+            mentions: Vec::new(),
         });
     }
     (out, lossy)

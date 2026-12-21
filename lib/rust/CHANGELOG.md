@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.21.4 — narratives: documents and commits name the code
+
+- Documents and commit messages have mentions too. A document's bare names
+  have no scope; its qualified names link as a comment's do, and its paths
+  are read from the root and from the document's folder. A commit's names
+  and paths are looked up among the files it touched that the built commit
+  still holds, and each mention says it was resolved at the built commit.
+- A name joined by `::` is no longer read as a Python module path:
+  `torch::nn` names the C++ namespace, not `torch/nn/__init__.py`.
+
 ## 0.21.3 — narratives: comments name files
 
 - A path a comment writes, in backticks or in plain text, is a mention too:

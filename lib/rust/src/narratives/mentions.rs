@@ -15,8 +15,10 @@ pub(crate) const LITERALS: [&str; 14] = ["None", "True", "False", "null", "nil",
 /// How a mention is written.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Written {
-    /// A name's segments, and whether a receiver before them was dropped.
-    Name { segs: Vec<String>, receiver: bool },
+    /// A name's segments, whether a receiver before them was dropped, and
+    /// whether the segments are joined by `.` alone, as a Python module
+    /// path is.
+    Name { segs: Vec<String>, receiver: bool, dotted: bool },
     /// A file's path, and the lines a `path:line` names.
     Path { path: String, lines: Option<(usize, usize)> },
 }
@@ -191,17 +193,18 @@ fn name_of(content: &str) -> Option<Written> {
     let receiver = segs.len() > 1 && matches!((segs[0], seps[0]), ("self" | "this" | "cls", ".") | ("Self", "::"));
     if receiver {
         segs.remove(0);
+        seps.remove(0);
     }
+    let dotted = seps.iter().all(|s| *s == ".");
     if let [one] = segs[..] {
         if LITERALS.contains(&one) {
             return None;
         }
     }
-    Some(Written::Name { segs: segs.into_iter().map(String::from).collect(), receiver })
+    Some(Written::Name { segs: segs.into_iter().map(String::from).collect(), receiver, dotted })
 }
 
 /// Where a text's bare names resolve.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Scope<'a> {
     /// A comment's file, and the code it documents or sits inside, whose
@@ -273,8 +276,8 @@ impl<'f> Index<'f> {
     /// By §37.18 5 and 9: one segment in the scope's own files, unless it
     /// is written with no receiver and names a parameter of the code a
     /// comment documents or sits inside, which it then names alone; two as
-    /// `Owner.member` anywhere and as a module path; more as a module path
-    /// only. A commit's candidates are kept to its touched files.
+    /// `Owner.member` anywhere and, written with dots, as a module path; more
+    /// as a module path only. A commit's candidates are kept to its touched files.
     pub(crate) fn resolve(&self, scope: &Scope, w: &Written) -> Resolved {
         let touched = match scope {
             Scope::Touched(None) => return Resolved::NoScope,
@@ -282,12 +285,21 @@ impl<'f> Index<'f> {
             _ => None,
         };
         let keep = |path: &str| touched.is_none_or(|t| t.contains(path));
-        let (segs, receiver) = match w {
-            Written::Name { segs, receiver } => (segs, receiver),
-            Written::Path { path, .. } => return self.files.get_key_value(path.as_str()).filter(|(p, _)| keep(p)).map_or(Resolved::NoMatch, |(_, iri)| Resolved::One(iri.clone())),
+        let mut found: BTreeSet<&str> = BTreeSet::new();
+        let (segs, receiver, dotted) = match w {
+            Written::Name { segs, receiver, dotted } => (segs, receiver, *dotted),
+            Written::Path { path, .. } => {
+                let from = match scope {
+                    Scope::Document(doc) => vec![resolved("", path), resolved(doc.rsplit_once('/').map_or("", |(folder, _)| folder), path)],
+                    _ => vec![Some(path.clone())],
+                };
+                for p in from.iter().flatten().filter(|p| keep(p)) {
+                    found.extend(self.files.get(p.as_str()).map(String::as_str));
+                }
+                return count(found);
+            }
         };
         let named = |label: &str| self.names.get(label).into_iter().flatten().filter(|c| keep(c.path));
-        let mut found: BTreeSet<&str> = BTreeSet::new();
         match &segs[..] {
             [one] => {
                 if let (Scope::File(_, code), false) = (scope, receiver) {
@@ -305,15 +317,14 @@ impl<'f> Index<'f> {
             }
             [owner, member] => {
                 found.extend(named(member).filter(|c| c.owner == Some(owner.as_str())).map(|c| c.iri));
-                self.by_module(segs, &keep, &mut found);
+                if dotted {
+                    self.by_module(segs, &keep, &mut found);
+                }
             }
-            _ => self.by_module(segs, &keep, &mut found),
+            _ if dotted => self.by_module(segs, &keep, &mut found),
+            _ => {}
         }
-        match found.len() {
-            0 => Resolved::NoMatch,
-            1 => Resolved::One(found.pop_first().unwrap_or_default().to_string()),
-            n => Resolved::Many(n),
-        }
+        count(found)
     }
 
     /// A Python module path from the root: the module's file, an entity in
@@ -331,6 +342,29 @@ impl<'f> Index<'f> {
             }
         }
     }
+}
+
+/// What distinct candidates make: one links, more are ambiguous.
+fn count(mut found: BTreeSet<&str>) -> Resolved {
+    match found.len() {
+        0 => Resolved::NoMatch,
+        1 => Resolved::One(found.pop_first().unwrap_or_default().to_string()),
+        n => Resolved::Many(n),
+    }
+}
+
+/// `path` read from the folder `base` (`""` the root), its `.` and `..`
+/// resolved; None when it climbs above the root.
+fn resolved(base: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in base.split('/').chain(path.split('/')) {
+        match seg {
+            "" | "." => {}
+            ".." => _ = parts.pop()?,
+            seg => parts.push(seg),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// A Python file's dotted module path: `a/b.py` is `a.b`, and so is
@@ -494,7 +528,7 @@ pub(crate) mod tests {
     }
 
     fn name(s: &str) -> Written {
-        Written::Name { segs: s.split(['.', ':']).filter(|p| !p.is_empty()).map(String::from).collect(), receiver: false }
+        Written::Name { segs: s.split(['.', ':']).filter(|p| !p.is_empty()).map(String::from).collect(), receiver: false, dotted: !s.contains("::") }
     }
 
     #[test]
@@ -555,6 +589,10 @@ pub(crate) mod tests {
         assert_eq!(one("x.K.run"), Resolved::NoMatch, "three segments, and no module x");
         assert_eq!(one("a.b.c.d.e"), Resolved::NoMatch);
         assert_eq!(one("pkg"), Resolved::NoMatch, "a bare name is no module path");
+        assert_eq!(one("pkg::mod::K::run"), Resolved::NoMatch, "a module path is written with dots");
+        assert_eq!(one("pkg::mod"), Resolved::NoMatch);
+        assert_eq!(one("pkg.mod::top"), Resolved::NoMatch);
+        assert_eq!(one("K::run"), Resolved::One("f:pkg/mod.py/Function/run~2".into()), "an owner's member, as C++ and Rust write it");
     }
 
     #[test]
@@ -604,6 +642,33 @@ pub(crate) mod tests {
         ], "the exact path from the root, the graph's File or a TextFile; a file not in the built commit is none");
         let touched: BTreeSet<String> = ["docs/guide.md".to_string()].into();
         assert_eq!(index.resolve(&Scope::Touched(Some(&touched)), &Written::Path { path: "src/a.rs".into(), lines: None }), Resolved::NoMatch, "a commit's paths are kept to its touched files");
+    }
+
+    #[test]
+    fn a_document_resolves_paths_from_its_folder() {
+        let (g, mut files) = graph(&[("src/a.rs", &[])]);
+        for p in ["docs/img/x.png", "docs/guide.md", "a.md", "docs/a.md"] {
+            files.insert(p.into(), format!("t:{p}"));
+        }
+        let index = Index::new(&g, &files);
+        let path = |scope: &Scope, p: &str| index.resolve(scope, &Written::Path { path: p.into(), lines: None });
+        let doc = Scope::Document("docs/guide.md");
+        assert_eq!(path(&doc, "../src/a.rs"), Resolved::One("f:src/a.rs".into()));
+        assert_eq!(path(&doc, "img/x.png"), Resolved::One("t:docs/img/x.png".into()), "from its folder");
+        assert_eq!(path(&doc, "./img/x.png"), Resolved::One("t:docs/img/x.png".into()));
+        assert_eq!(path(&doc, "src/a.rs"), Resolved::One("f:src/a.rs".into()), "from the root");
+        assert_eq!(path(&doc, "../../x.rs"), Resolved::NoMatch, "above the root");
+        assert_eq!(path(&doc, "./a.md"), Resolved::Many(2), "the root's and the folder's");
+        assert_eq!(path(&Scope::Document("README.md"), "./src/a.rs"), Resolved::One("f:src/a.rs".into()), "one file both ways");
+        assert_eq!(path(&Scope::File("docs/x.rs", &[]), "../src/a.rs"), Resolved::NoMatch, "a comment's path is from the root, as written");
+    }
+
+    #[test]
+    fn a_bare_name_in_a_document_has_no_scope() {
+        let (g, files) = graph(&[("a.py", &[("load", 3, "Function", None)]), ("pkg/mod.py", &[("top", 5, "Function", None)])]);
+        let index = Index::new(&g, &files);
+        let m = mentions("d:1", "`load` and `pkg.mod.top`", &Scope::Document("README.md"), &index, false);
+        assert_eq!(m.iter().map(|m| (m.target.as_deref(), m.unlinked)).collect::<Vec<_>>(), [(None, Some(Reason::NoScope)), (Some("f:pkg/mod.py/Function/top~5"), None)]);
     }
 
     #[test]

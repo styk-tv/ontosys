@@ -7,6 +7,7 @@
 //! the same facts.
 
 use super::git::{parse_tree, Git, RefEntry, Session};
+use super::mentions::Mention;
 use super::people::{person_id, tokenize, Mailmap, Salt};
 use anyhow::{ensure, Context};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -41,6 +42,9 @@ pub(crate) struct Commit {
     /// against nothing); None for a shallow boundary, or when the clone
     /// lacks a tree.
     pub touched: Option<BTreeSet<String>>,
+    /// The code and files its message names, in text order, resolved
+    /// against the built commit.
+    pub mentions: Vec<Mention>,
 }
 
 /// A trailer of a key ending `-by` that is not one of [`TRAILER_LINKS`]:
@@ -478,6 +482,7 @@ fn parse_commit(id: &str, bytes: &[u8], shallow: bool, salt: &Salt, mailmap: &Ma
         trailer_links,
         other_trailers,
         touched: None,
+        mentions: Vec::new(),
     }
 }
 

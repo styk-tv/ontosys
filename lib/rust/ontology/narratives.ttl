@@ -494,7 +494,7 @@ code:sectionsKept a owl:DatatypeProperty ;
 
 code:Mention a owl:Class ;
     rdfs:label "mention" ;
-    rdfs:comment "A name or a path a text writes, outside fenced blocks. A name is in a code span (one or two backticks, on one line): identifiers joined by . or ::, with an optional @ before and () after. A bare name resolves only in its text's own scope (a comment's file, and first the parameters of the function it documents or sits inside); a qualified one anywhere, as Owner.member or as a Python module path from the repository root. A path is a code span that is wholly one, or a run in plain text with a / and a final . extension, not part of a URL, a scheme or an address, optionally followed by :line or :line-line; it resolves to the built commit's file with that path from the root. Exactly one candidate links; more is code:AmbiguousMention, none code:NoMatch." .
+    rdfs:comment "A name or a path a text writes, outside fenced blocks. A name is in a code span (one or two backticks, on one line): identifiers joined by . or ::, with an optional @ before and () after. A bare name resolves only in its text's own scope (a comment's file, and first the parameters of the function it documents or sits inside); a qualified one anywhere, as Owner.member (or Owner::member) or, written with dots alone, as a Python module path from the repository root. A path is a code span that is wholly one, or a run in plain text with a / and a final . extension, not part of a URL, a scheme or an address, optionally followed by :line or :line-line; it resolves to the built commit's file with that path from the root. In a document a bare name has no scope (code:NoScope), and a path resolves from the root and from the document's folder, after . and ..; in a commit message names and paths resolve among the files the commit touched that the built commit holds, at the built commit (code:resolvedAt). Exactly one candidate links; more is code:AmbiguousMention, none code:NoMatch." .
 
 code:AmbiguousMention a owl:NamedIndividual, code:UnlinkedReason ;
     rdfs:label "ambiguous mention" ;
@@ -502,6 +502,9 @@ code:AmbiguousMention a owl:NamedIndividual, code:UnlinkedReason ;
 code:NoMatch a owl:NamedIndividual, code:UnlinkedReason ;
     rdfs:label "no match" ;
     rdfs:comment "Nothing in the mention's scope has its name (imports, impl blocks, comments and parameters of other functions are no candidates), or no file of the built commit has its path." .
+code:NoScope a owl:NamedIndividual, code:UnlinkedReason ;
+    rdfs:label "no scope" ;
+    rdfs:comment "The mention's name is bare and its text has no scope to read it in: a document's section, or a commit whose touched files were not read (a shallow clone's boundary). Nothing is linked." .
 
 code:mentions a owl:ObjectProperty ;
     rdfs:label "mentions" ;
@@ -510,6 +513,10 @@ code:mentions a owl:ObjectProperty ;
 code:mentionIn a owl:ObjectProperty ;
     rdfs:label "mention in" ;
     rdfs:comment "From a mention to the narrative whose text holds it." .
+
+code:resolvedAt a owl:ObjectProperty ;
+    rdfs:label "resolved at" ;
+    rdfs:comment "From a commit message's mention to the built commit, whose code and files it was resolved against: what the commit names may since have moved or gone, and a namesake in another file the commit touched may then be the one linked." .
 
 code:mentionsLine a owl:DatatypeProperty ;
     rdfs:label "mentions line" ;

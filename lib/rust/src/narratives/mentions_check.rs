@@ -64,23 +64,33 @@ impl<'f> Lookup<'f> {
     }
 
     /// What a path resolves to in a scope: the built commit's file with that
-    /// path from the root, among a commit's touched files when it has them.
+    /// path from the root, among a commit's touched files when it has them;
+    /// for a document, also from its folder, `.` and `..` walked, the two
+    /// files counted apart when they differ.
     fn expect_path(&self, scope: &Scope, path: &str) -> (Option<String>, Option<Reason>, Option<usize>) {
-        match scope {
-            Scope::Touched(None) => (None, Some(Reason::NoScope), None),
-            Scope::Touched(Some(t)) if !t.contains(path) => (None, Some(Reason::NoMatch), None),
-            _ => match self.files.get(path) {
-                Some(iri) => (Some(iri.clone()), None, None),
-                None => (None, Some(Reason::NoMatch), None),
-            },
+        let tried: Vec<String> = match scope {
+            Scope::Touched(None) => return (None, Some(Reason::NoScope), None),
+            Scope::Touched(Some(t)) if !t.contains(path) => Vec::new(),
+            Scope::Document(doc) => {
+                let folder: Vec<&str> = doc.split('/').collect();
+                [&[][..], &folder[..folder.len() - 1]].iter().filter_map(|from| walk(from, path)).collect()
+            }
+            _ => vec![path.to_string()],
+        };
+        let iris: BTreeSet<&String> = tried.iter().filter_map(|p| self.files.get(p)).collect();
+        match iris.len() {
+            0 => (None, Some(Reason::NoMatch), None),
+            1 => (iris.first().map(|s| s.to_string()), None, None),
+            n => (None, Some(Reason::AmbiguousMention), Some(n)),
         }
     }
 
     /// What a name's segments resolve to in a scope: a target, or a reason
     /// and, when ambiguous, the count. One segment with no receiver before
     /// it names a parameter of the scope's code when there is one, and
-    /// nothing else then.
-    fn expect(&self, scope: &Scope, segs: &[&str], receiver: bool) -> (Option<String>, Option<Reason>, Option<usize>) {
+    /// nothing else then. Only a name written with dots alone is a module
+    /// path.
+    fn expect(&self, scope: &Scope, segs: &[&str], receiver: bool, dotted: bool) -> (Option<String>, Option<Reason>, Option<usize>) {
         let mut out: BTreeSet<(&str, &str)> = BTreeSet::new();
         if let Scope::Touched(None) = scope {
             return (None, Some(Reason::NoScope), None);
@@ -103,7 +113,7 @@ impl<'f> Lookup<'f> {
             self.named(segs[1], None, Some(segs[0]), false, &mut out);
         }
         for k in 1..=segs.len() {
-            if segs.len() == 1 || segs.len() - k > 2 {
+            if segs.len() == 1 || segs.len() - k > 2 || !dotted {
                 continue;
             }
             for path in self.modules.get(&segs[..k].join(".")).map_or(&[][..], Vec::as_slice) {
@@ -174,7 +184,7 @@ pub(crate) fn check_mentions(text: &str, scope: &Scope, lookup: &Lookup, changed
         t.tally.pass("mentionTexts");
         let (want, lines) = match read {
             _ if changed => ((None, Some(Reason::FileChangedSinceCommit), None), read.lines()),
-            Read::Name(segs, receiver) => (lookup.expect(scope, &segs.iter().map(String::as_str).collect::<Vec<_>>(), *receiver), None),
+            Read::Name(segs, receiver, dotted) => (lookup.expect(scope, &segs.iter().map(String::as_str).collect::<Vec<_>>(), *receiver, *dotted), None),
             Read::Path(path, lines) => (lookup.expect_path(scope, path), *lines),
         };
         let method = if want.0.is_some() || m.target.is_some() { "mentions" } else { "unlinkedBecause" };
@@ -193,10 +203,25 @@ pub(crate) fn check_mentions(text: &str, scope: &Scope, lookup: &Lookup, changed
 /// The comment markers and indent a fence may stand after.
 const MARKS: &str = " \t/*#!;%->";
 
-/// What the checker reads in a span: a name's segments and whether a
-/// receiver was dropped, or a path and its lines.
+/// A path walked from the folders `from`: each `..` climbs one, failing
+/// at the root; `.` and empty steps stay.
+fn walk(from: &[&str], path: &str) -> Option<String> {
+    let mut at: Vec<&str> = from.to_vec();
+    for step in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
+        if step == ".." {
+            at.pop()?;
+        } else {
+            at.push(step);
+        }
+    }
+    Some(at.join("/"))
+}
+
+/// What the checker reads in a span: a name's segments, whether a
+/// receiver was dropped and whether dots alone join them, or a path and
+/// its lines.
 enum Read {
-    Name(Vec<String>, bool),
+    Name(Vec<String>, bool, bool),
     Path(String, Option<(usize, usize)>),
 }
 
@@ -236,8 +261,8 @@ fn spans(text: &str) -> Vec<((usize, usize), Read)> {
                     let whole = a_path(name).filter(|p| p.0 == name.len());
                     if let Some((_, path, lines)) = whole {
                         out.push(((start, start + name.len()), Read::Path(path, lines)));
-                    } else if let Some((segs, receiver)) = segments(name) {
-                        out.push(((start, start + name.len()), Read::Name(segs, receiver)));
+                    } else if let Some((segs, receiver, dotted)) = segments(name) {
+                        out.push(((start, start + name.len()), Read::Name(segs, receiver, dotted)));
                     }
                 }
                 for piece in row.split(|c: char| !(c.is_ascii_alphanumeric() || "_./+-".contains(c))).filter(|p| !p.is_empty()) {
@@ -314,7 +339,7 @@ fn pairs(row: &str) -> Vec<(usize, usize)> {
 /// A name's segments: `@` before and `()` after taken off, `::` read as
 /// `.`; each part an identifier; a receiver first dropped, and said; None
 /// for a literal alone.
-fn segments(name: &str) -> Option<(Vec<String>, bool)> {
+fn segments(name: &str) -> Option<(Vec<String>, bool, bool)> {
     let core = name.strip_prefix('@').unwrap_or(name);
     let core = core.strip_suffix("()").unwrap_or(core);
     let ident = |p: &str| p.chars().next().is_some_and(|c| c == '_' || c.is_ascii_alphabetic()) && p.chars().all(|c| c == '_' || c.is_ascii_alphanumeric());
@@ -331,7 +356,9 @@ fn segments(name: &str) -> Option<(Vec<String>, bool)> {
     if parts.len() == 1 && super::mentions::LITERALS.contains(&parts[0]) {
         return None;
     }
-    Some((parts.into_iter().map(String::from).collect(), dropped))
+    let after = receiver.filter(|_| dropped).map_or(core, |r| &core[r.len()..]);
+    let dotted = !after.trim_start_matches([':', '.']).contains("::");
+    Some((parts.into_iter().map(String::from).collect(), dropped, dotted))
 }
 
 #[cfg(test)]
@@ -340,7 +367,7 @@ mod tests {
     use crate::narratives::mentions::tests::graph;
     use crate::narratives::mentions::{mentions, Index};
 
-    const TEXT: &str = "`load` `save` `C.load` `S::m` `new` `pkg.mod` `pkg.mod.K.run` `@pkg.x` `self.load()` `self.save`\n```\n`load`\n```\n`gone` ``x.y`` `pkg` `None` `a + b` ```f```\nSee pkg/mod.py:1-2 and gone/x.rs, not https://e.org/a/b.py.";
+    const TEXT: &str = "`load` `save` `C.load` `S::m` `new` `pkg.mod` `pkg.mod.K.run` `@pkg.x` `self.load()` `self.save`\n```\n`load`\n```\n`gone` ``x.y`` `pkg` `None` `a + b` ```f```\nSee pkg/mod.py:1-2, gone/x.rs, ./mod.py and ../a.py, not https://e.org/a/b.py. `pkg::mod` `pkg::mod::K::run`";
 
     /// a.py's `load`, whose parameters are `save` and `new`.
     const LOAD: &str = "f:a.py/Function/load~3";
@@ -354,6 +381,8 @@ mod tests {
             ("pkg/mod.py", &[("K", 1, "Struct", None), ("run", 2, "Function", Some("K"))]),
         ]);
         g.files.get_mut("a.py").unwrap().entities[0].params = vec![("new".into(), format!("{LOAD}/param/2")), ("save".into(), format!("{LOAD}/param/1"))];
+        let mut files = files;
+        files.insert("mod.py".into(), "t:mod.py".into());
         (g, files)
     }
 
@@ -370,10 +399,10 @@ mod tests {
     #[test]
     fn the_checker_agrees_with_every_scope() {
         let touched: BTreeSet<String> = ["b.py".to_string(), "pkg/mod.py".to_string()].into();
-        for (scope, changed) in [(Scope::File("a.py", &[]), false), (Scope::File("a.py", &[]), true), (Scope::File("a.py", &[LOAD]), false), (Scope::Document("d.md"), false), (Scope::Touched(None), false), (Scope::Touched(Some(&touched)), false)] {
+        for (scope, changed) in [(Scope::File("a.py", &[]), false), (Scope::File("a.py", &[]), true), (Scope::File("a.py", &[LOAD]), false), (Scope::Document("d.md"), false), (Scope::Document("pkg/readme.md"), false), (Scope::Touched(None), false), (Scope::Touched(Some(&touched)), false)] {
             let (t, m) = run(&scope, changed, |_| {});
             assert_eq!(t.tally.failures, Vec::<String>::new(), "{scope:?} {changed}");
-            assert_eq!((t.found, t.kept, m.len()), (15, 15, 15), "{scope:?}");
+            assert_eq!((t.found, t.kept, m.len()), (19, 19, 19), "{scope:?}");
             assert_eq!(t.linked, m.iter().filter(|m| m.target.is_some()).count());
         }
         let (t, m) = run(&Scope::File("a.py", &[]), false, |_| {});
@@ -394,9 +423,16 @@ mod tests {
             ("pkg", None, Some(Reason::NoMatch), None),
             ("pkg/mod.py:1-2", Some("f:pkg/mod.py"), None, None),
             ("gone/x.rs", None, Some(Reason::NoMatch), None),
+            ("./mod.py", None, Some(Reason::NoMatch), None),
+            ("../a.py", None, Some(Reason::NoMatch), None),
+            ("pkg::mod", None, Some(Reason::NoMatch), None),
+            ("pkg::mod::K::run", None, Some(Reason::NoMatch), None),
         ]);
         assert_eq!(m[13].lines, Some((1, 2)));
         assert_eq!(t.linked, 8);
+        let doc = |d: &str| -> Vec<(Option<String>, Option<Reason>, Option<usize>)> { run(&Scope::Document(d), false, |_| {}).1[15..17].iter().map(|m| (m.target.clone(), m.unlinked, m.candidates)).collect() };
+        assert_eq!(doc("d.md"), [(Some("t:mod.py".into()), None, None), (None, Some(Reason::NoMatch), None)], "from the root, the folder too; nothing above it");
+        assert_eq!(doc("pkg/readme.md"), [(None, Some(Reason::AmbiguousMention), Some(2)), (Some("f:a.py".into()), None, None)], "the root's and the folder's");
         let (t, m) = run(&Scope::File("a.py", &[LOAD]), false, |_| {});
         let params: Vec<(&str, Option<&str>)> = m.iter().filter(|m| ["save", "self.save", "new"].contains(&m.text.as_str())).map(|m| (m.text.as_str(), m.target.as_deref())).collect();
         let (save, new) = (format!("{LOAD}/param/1"), format!("{LOAD}/param/2"));
@@ -407,7 +443,7 @@ mod tests {
     #[test]
     fn the_checker_drops_a_tampered_mention() {
         let (t, m) = run(&Scope::File("a.py", &[]), false, |m| m[0].target = Some("f:b.py/Function/save~4".into()));
-        assert_eq!((t.tally.failed["mentions"], t.kept, m.len(), m[0].text.as_str()), (1, 14, 14, "save"));
+        assert_eq!((t.tally.failed["mentions"], t.kept, m.len(), m[0].text.as_str()), (1, 18, 18, "save"));
         let (t, _) = run(&Scope::File("a.py", &[]), false, |m| (m[4].unlinked, m[4].candidates) = (Some(Reason::NoMatch), None));
         assert_eq!(t.tally.failed["unlinkedBecause"], 1);
     }
@@ -416,13 +452,13 @@ mod tests {
     fn the_checker_drops_a_span_it_does_not_find() {
         let (t, m) = run(&Scope::File("a.py", &[]), false, |m| m[1].start += 1);
         assert_eq!(t.tally.failed["mentionSpans"], 2, "the span moved, and the span no mention stands for: {:?}", t.tally.failures);
-        assert_eq!((t.kept, m.len()), (14, 14));
+        assert_eq!((t.kept, m.len()), (18, 18));
     }
 
     #[test]
     fn the_checker_drops_a_mention_whose_text_differs() {
         let (t, m) = run(&Scope::File("a.py", &[]), false, |m| m[1].text = "sav".into());
-        assert_eq!((t.tally.failed["mentionTexts"], t.tally.texts_differing, t.kept, m.len()), (1, 1, 14, 14));
+        assert_eq!((t.tally.failed["mentionTexts"], t.tally.texts_differing, t.kept, m.len()), (1, 1, 18, 18));
     }
 
     #[test]
@@ -432,9 +468,9 @@ mod tests {
             (extra.iri, extra.start, extra.end, extra.text) = ("n:1/mention/99".into(), TEXT.len() - 14, TEXT.len() - 1, "e.org/a/b.py".into());
             m.push(extra);
         });
-        assert_eq!((t.tally.failed["mentionSpans"], t.kept, m.len()), (1, 15, 15), "a URL's tail is no path: {:?}", t.tally.failures);
+        assert_eq!((t.tally.failed["mentionSpans"], t.kept, m.len()), (1, 19, 19), "a URL's tail is no path: {:?}", t.tally.failures);
         let (t, m) = run(&Scope::File("a.py", &[]), false, |m| m[13].lines = Some((1, 1)));
-        assert_eq!((t.tally.failed["mentions"], t.kept, m.len()), (1, 14, 14), "its lines are not the text's");
+        assert_eq!((t.tally.failed["mentions"], t.kept, m.len()), (1, 18, 18), "its lines are not the text's");
     }
 
     /// Both readings find the same spans, paths and lines in every shared
@@ -447,7 +483,7 @@ mod tests {
                 .into_iter()
                 .map(|((s, e), r)| match r {
                     Read::Path(p, lines) => (s, e, p, lines),
-                    Read::Name(segs, _) => (s, e, segs.join("."), None),
+                    Read::Name(segs, ..) => (s, e, segs.join("."), None),
                 })
                 .collect();
             ours.sort();

@@ -85,12 +85,19 @@ addresses in a text are replaced by ids, never stored. The last line counts what
 
 A name a comment writes in backticks is a `Mention` line after the comment's, at its bytes in the text. A bare name
 (`` `total` ``) links (`mentions`) only when exactly one thing in the comment's own file has it; a qualified one
-(`` `Order.total` ``, `` `shop.orders.total` ``) when exactly one thing anywhere does, as an owner's member or a Python
-module path. In a function's doc or body, a bare name that is one of its parameters names that parameter and nothing
+(`` `Order.total` ``, `` `shop.orders.total` ``) when exactly one thing anywhere does, as an owner's member or, written
+with dots alone, a Python module path (`` `shop::orders` `` is none). In a function's doc or body, a bare name that is one of its parameters names that parameter and nothing
 else, as the language reads it; `` `self.total` `` still names the member. A path, in backticks or plain text
 (`orders/total.py:12`), links the built commit's file with that path from the root, and `:12` or `:12-20` after it is
 `mentionsLine` and `mentionsEndLine`; a URL is no path. More than one is `AmbiguousMention`, with `candidateCount`;
 none is `NoMatch`.
+
+Documents and commit messages have mentions too. In a document a bare name has no scope (`NoScope`), a qualified one
+links as in a comment, and a path is read from the root and from the document's folder (`./setup.md`, `../README.md`).
+A commit message's names and paths are looked up among the files it touched that the built commit still holds, and
+each of its mentions says where it was resolved (`resolvedAt`, the built commit): what a commit names may have moved
+or gone since, and when a commit removed or renamed what it names, a namesake left in another file it touched is
+what links. A commit whose touched files were not read (a shallow clone's boundary) has no scope.
 
 The history is in the same file. A commit, by one person with another as co-author, is one line:
 
@@ -384,7 +391,7 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 |---|---|
 | `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
 | `-j, --jobs N` | Parallel workers (default 4) |
-| `--narratives` | Off by default. Also read the commit's comments, docs and texts, its documents by section (markdown, reStructuredText, AsciiDoc, plain text, README, LICENSE and the like, whatever `--languages` says), the code names its comments write in backticks, linked when exactly one thing in scope has the name, and the history of HEAD, every local and remote branch and every tag (commits with their whole messages, parents and hashed people, the people their trailers name, the refs, the merge requests the messages name, annotated tags' messages, notes, and the files each commit touched), into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
+| `--narratives` | Off by default. Also read the commit's comments, docs and texts, its documents by section (markdown, reStructuredText, AsciiDoc, plain text, README, LICENSE and the like, whatever `--languages` says), the code names and paths its comments, documents and commit messages write, linked when exactly one thing in scope has the name, and the history of HEAD, every local and remote branch and every tag (commits with their whole messages, parents and hashed people, the people their trailers name, the refs, the merge requests the messages name, annotated tags' messages, notes, and the files each commit touched), into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
 
 **`ontosys query SPARQL`**: ask the graph a question.
 

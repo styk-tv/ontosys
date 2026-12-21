@@ -47,6 +47,7 @@
     "inNotesRef": { "@type": "@id" },
     "touched": { "@type": "@id", "@container": "@set" },
     "mentions": { "@type": "@id" },
-    "mentionIn": { "@type": "@id" }
+    "mentionIn": { "@type": "@id" },
+    "resolvedAt": { "@type": "@id" }
   }
 }

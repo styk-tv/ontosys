@@ -66,10 +66,12 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
             Ok(n) => line("Comment", &n.iri, comment(n, p)),
             Err(s) => line("DocumentSection", &s.iri, section(s, p)),
         };
-        if let Ok(n) = text {
-            for m in &n.mentions {
-                out += &line("Mention", &m.iri, mention(m, &n.iri));
-            }
+        let (of, mentions) = match text {
+            Ok(n) => (&n.iri, &n.mentions),
+            Err(s) => (&s.iri, &s.mentions),
+        };
+        for m in mentions {
+            out += &line("Mention", &m.iri, mention(m, of));
         }
     }
     for id in &extra.persons {
@@ -102,6 +104,10 @@ pub(crate) fn write_lines(narratives: &[Narrative], extra: &Extra) -> String {
             for t in &c.other_trailers {
                 let persons: Vec<String> = t.persons.iter().map(|id| instance_iri(p, "person", id).as_str().to_string()).collect();
                 out += &line("Trailer", &trailer_iri(p, &c.id, t.n), vec![("trailerKey", t.key.as_str().into()), ("person", persons.into())]);
+            }
+            let of = commit_iri(&c.id);
+            for m in &c.mentions {
+                out += &line("Mention", &m.iri, mention(m, &of));
             }
         }
         for mr in h.mrs.values() {
@@ -557,6 +563,7 @@ mod tests {
             end_byte: start + 5,
             in_file: format!("https://ontosys.io/id/p/file/{path}"),
             changed: false,
+            mentions: Vec::new(),
         }
     }
 
@@ -600,6 +607,7 @@ mod tests {
             trailer_links: Vec::new(),
             other_trailers: Vec::new(),
             touched: None,
+            mentions: Vec::new(),
         };
         let stripped = Commit { author: None, committer: None, committed_at: None, text: None, persons: BTreeSet::new(), boundary: true, ..commit(&c1, Vec::new()) };
         History {
@@ -676,6 +684,35 @@ mod tests {
             format!("{mr7} <https://ontosys.io/ns/code#includesCommit> <{c1}> ."),
             format!("{mr12} <https://ontosys.io/ns/code#title> \"Add c\" ."),
             format!("{mr12} <https://ontosys.io/ns/code#form> <https://ontosys.io/ns/code#SquashSubject> ."),
+        ] {
+            assert!(nt.contains(&want), "{want}\n{nt}");
+        }
+    }
+
+    /// A section's mentions follow the section; a commit's follow its
+    /// trailers, each with where it was resolved.
+    #[test]
+    fn mention_lines_follow_trailers() {
+        let mut h = history();
+        let c2 = "2".repeat(40);
+        let commit = format!("https://ontosys.io/id/p/commit/{c2}");
+        let head = h.commits.get_mut(&c2).unwrap();
+        head.other_trailers = vec![Trailer { n: 3, key: "Approved-by".to_string(), persons: ["dddd".to_string()].into() }];
+        head.mentions = vec![Mention { resolved_at: Some(commit.clone()), ..mention(&commit, 1, Some("https://ontosys.io/id/p/file/a.md"), None, None) }];
+        let mut s = section("a.md", 0, None);
+        s.mentions = vec![mention(&s.iri, 1, None, Some(Reason::NoScope), None)];
+        let out = write_lines(&[], &Extra { text_files: Vec::new(), submodules: Vec::new(), history: Some(h), sections: vec![s], ..extra() });
+        let lines: Vec<&str> = out.lines().collect();
+        let types: Vec<String> = lines.iter().map(|l| serde_json::from_str::<Value>(l).unwrap()["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(types[..2], ["DocumentSection", "Mention"]);
+        assert_eq!(types[types.len() - 4..], ["Commit", "Trailer", "Mention", "NarrativesRead"]);
+        let m = lines[lines.len() - 2];
+        assert_eq!(keys(m).unwrap()[3..], ["text", "startOffset", "endOffset", "mentionIn", "mentions", "resolvedAt"]);
+        let nt = to_ntriples(&out).unwrap();
+        for want in [
+            format!("<{commit}/mention/1> <https://ontosys.io/ns/code#mentionIn> <{commit}> ."),
+            format!("<{commit}/mention/1> <https://ontosys.io/ns/code#resolvedAt> <{commit}> ."),
+            "<https://ontosys.io/id/p/narrative/a.md/0/mention/1> <https://ontosys.io/ns/code#unlinkedBecause> <https://ontosys.io/ns/code#NoScope> .".to_string(),
         ] {
             assert!(nt.contains(&want), "{want}\n{nt}");
         }

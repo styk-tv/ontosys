@@ -336,6 +336,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:MergeRequest", Narratives, "every request a commit names (#7, #12, #34)"),
     ("code:NarrativesRead", Narratives, "every build that reads the narratives"),
     ("code:NoMatch", Narratives, "a mention nothing in scope has the name of (`missing`; `depth` above helper, outside its scope)"),
+    ("code:NoScope", Narratives, "a bare name in a document (`f` in docs/guide.md)"),
     ("code:NotInGraph", Narratives, "a comment in a committed file the graph does not hold (src/ignored.rs)"),
     ("code:NotInHistory", Narratives, "a note on a commit the shallow file cuts off (the first)"),
     ("code:Note", Narratives, "a note (`git notes add`)"),
@@ -398,6 +399,7 @@ const CASES: &[(&str, Fixture, &str)] = &[
     ("code:refName", Narratives, "every ref"),
     ("code:refOf", Narratives, "every ref"),
     ("code:reportedBy", Narratives, "a trailer `Reported-by:` naming someone (`Third (#12)`)"),
+    ("code:resolvedAt", Narratives, "every mention in a commit message (`helper` in `Third (#12)`)"),
     ("code:reviewedBy", Narratives, "a trailer `Reviewed-by:` naming someone (`Third (#12)`)"),
     ("code:sameRunAs", Narratives, "a Go comment group the graph keeps (above `T`)"),
     ("code:shallow", Narratives, "every build that reads the narratives"),
@@ -703,7 +705,7 @@ const NARRATIVE_FILES: &[(&str, &str)] = &[
     ("gen/gen.go", RARE_GO),
     ("web/app.ts", "/** @deprecated Use B. */\nexport class A {}\n"),
     ("web/broken.ts", "class X {\n  m(: void {\n    /** In error. */\n    n() {}\n  }\n}\n"),
-    ("docs/guide.md", "---\ntitle: Guide\n---\n# Guide\n\nRead the code.\n\n```sh\n# not a heading\n```\n\nSetup\n-----\n\nRun it.\n"),
+    ("docs/guide.md", "---\ntitle: Guide\n---\n# Guide\n\nRead `f` in src/lib.rs.\n\n```sh\n# not a heading\n```\n\nSetup\n-----\n\nRun it.\n"),
     ("docs/notes.rst", "=====\nNotes\n=====\n\nSome notes.\n\nDetails\n-------\n\nMore.\n"),
 ];
 
@@ -721,7 +723,7 @@ fn narratives() -> PathBuf {
     git(&["commit", "-q", "--allow-empty", "-m", "Second."]);
     let keys = ["Signed-off-by", "Co-authored-by", "Reviewed-by", "Acked-by", "Tested-by", "Reported-by", "Suggested-by", "Helped-by", "Cc", "Approved-by"];
     let trailers: String = keys.iter().map(|key| format!("{key}: Bo Example <bo@example.org>\n")).collect();
-    git(&["commit", "-q", "--allow-empty", "-m", &format!("Third (#12)\n\n{trailers}")]);
+    git(&["commit", "-q", "--allow-empty", "-m", &format!("Third (#12)\n\nCalls `helper`.\n\n{trailers}")]);
     let root = git(&["rev-list", "--max-parents=0", "HEAD"]);
     git(&["notes", "add", "-m", "On the first commit.", &root]);
     std::fs::write(repo.join(".git/shallow"), git(&["rev-parse", "HEAD~1"]) + "\n").unwrap();

@@ -773,7 +773,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ontosys"
-version = "0.21.3"
+version = "0.21.4"
 dependencies = [
  "anyhow",
  "frunk",
@@ -799,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-cli"
-version = "0.21.3"
+version = "0.21.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -814,7 +814,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-web"
-version = "0.21.3"
+version = "0.21.4"
 dependencies = [
  "anyhow",
  "axum",

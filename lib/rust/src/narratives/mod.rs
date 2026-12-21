@@ -311,7 +311,7 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let present_docs: Vec<(&git::TreeEntry, documents::Format, &Vec<u8>)> = docs.iter().zip(&doc_blobs).filter_map(|((e, f), b)| b.as_ref().map(|b| (*e, *f, b))).collect();
     meta.documents = present_docs.len();
     meta.blobs_missing += docs.len() - present_docs.len();
-    let per_doc: Vec<(Vec<documents::Section>, check::Tally, bool)> = present_docs
+    let per_doc: Vec<(Vec<documents::Section>, check::Tally, bool, mentions_check::MentionTally)> = present_docs
         .par_iter()
         .map(|&(entry, format, blob)| {
             let changed = std::fs::read(input.repo.join(&entry.path)).is_ok_and(|w| !same_lines(&w, blob));
@@ -319,11 +319,19 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
             let d = documents::DocInput { project_id: input.project_id, path: &entry.path, blob_oid: &entry.oid, blob, changed, in_file: &in_file };
             let (mut sections, lossy) = documents::sections(&d, format, &salt, &mailmap, &facts.decorators);
             let tally = documents_check::check_sections(&entry.path, format, blob, &mut sections, &salt, &mailmap, &facts.decorators);
-            (sections, tally, lossy)
+            let scope = mentions::Scope::Document(&entry.path);
+            let mut found = mentions_check::MentionTally::default();
+            for s in &mut sections {
+                let mut m = mentions::mentions(&s.iri, &s.text, &scope, &index, changed);
+                found.add(mentions_check::check_mentions(&s.text, &scope, &lookup, changed, &mut m));
+                s.mentions = m;
+            }
+            (sections, tally, lossy, found)
         })
         .collect();
     let mut sections = Vec::new();
-    for (ss, tally, lossy) in per_doc {
+    for (ss, tally, lossy, found) in per_doc {
+        meta.absorb_mentions(found);
         meta.lossy_files += usize::from(lossy);
         meta.sections_found += tally.found.values().sum::<usize>();
         meta.sections_kept += tally.kept.values().sum::<usize>();
@@ -356,6 +364,21 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     }
     let room = FIRST_FAILURES.saturating_sub(meta.first_failures.len());
     meta.first_failures.extend(tally.failures.into_iter().take(room));
+    let built = crate::ontology::instance_iri(input.project_id, "commit", &head).as_str().to_string();
+    let per_commit: Vec<mentions_check::MentionTally> = history
+        .commits
+        .par_iter_mut()
+        .filter_map(|(id, c)| {
+            let text = c.text.as_deref()?;
+            let scope = mentions::Scope::Touched(c.touched.as_ref());
+            let mut m = mentions::mentions(crate::ontology::instance_iri(input.project_id, "commit", id).as_str(), text, &scope, &index, false);
+            let found = mentions_check::check_mentions(text, &scope, &lookup, false, &mut m);
+            m.iter_mut().for_each(|m| m.resolved_at = Some(built.clone()));
+            c.mentions = m;
+            Some(found)
+        })
+        .collect();
+    per_commit.into_iter().for_each(|t| meta.absorb_mentions(t));
     meta.timings_ms.insert("history", clock.elapsed().as_millis());
     let touched: std::collections::BTreeSet<&String> = history.commits.values().flat_map(|c| c.touched.iter().flatten()).collect();
     let head_files = tree.iter().filter(|e| matches!(e.mode.as_str(), "100644" | "100755") && touched.contains(&e.path));
@@ -363,7 +386,8 @@ fn read_checked(input: &Input) -> anyhow::Result<Option<Checked>> {
     let unheld = file_iris.keys().filter(|path| !facts.files.contains_key(*path)).cloned();
     let held_by_none = |path: &String| !facts.files.contains_key(path);
     let unheld_iris: HashMap<&str, &String> = all_files.iter().filter(|(p, _)| held_by_none(p)).map(|(p, iri)| (iri.as_str(), p)).collect();
-    let targets = narratives.iter().flat_map(|n| &n.mentions).filter_map(|m| m.target.as_deref().and_then(|t| unheld_iris.get(t))).map(|p| (*p).clone());
+    let mentioned = narratives.iter().flat_map(|n| &n.mentions).chain(sections.iter().flat_map(|s| &s.mentions));
+    let targets = mentioned.filter_map(|m| m.target.as_deref().and_then(|t| unheld_iris.get(t))).map(|p| (*p).clone());
     let text_files = narratives.iter().map(|n| &n.path).chain(sections.iter().map(|s| &s.path)).filter(|p| held_by_none(p)).cloned().chain(unheld).chain(targets).collect();
     Ok(Some(Checked { narratives, sections, text_files, submodules, project_iri: facts.project_iri, history, file_iris, meta }))
 }
@@ -465,7 +489,7 @@ mod tests {
     /// changes the set.
     #[test]
     fn every_context_entry_maps_as_it_says() {
-        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"],"tagObject":"https://ontosys.io/id/p/tag/v1","tags":"https://ontosys.io/id/p/commit/6","taggedBy":"https://ontosys.io/id/p/person/tagger","annotates":"https://ontosys.io/id/p/commit/7","inNotesRef":"https://ontosys.io/id/p/ref/refs/notes/commits","touched":["https://ontosys.io/id/p/file/a.rs"],"mentions":"https://ontosys.io/id/p/e/4","mentionIn":"https://ontosys.io/id/p/narrative/a.rs/0"}"#;
+        let line = r#"{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Comment","id":"https://ontosys.io/id/p/narrative/a.rs/1","text":"x","path":"a.rs","startLine":3,"endLine":4,"shallow":true,"fileOf":"https://ontosys.io/id/p/project","inFile":"https://ontosys.io/id/p/file/a.rs","documents":"https://ontosys.io/id/p/e/1","precedes":"https://ontosys.io/id/p/e/2","commentsInside":"https://ontosys.io/id/p/e/3","position":"Doc","kind":["Task","Caution"],"unlinkedBecause":"NotInGraph","mentionsPerson":["https://ontosys.io/id/p/person/abc"],"sameRunAs":"https://ontosys.io/id/p/narrative/a.rs/2","ofBuild":"https://ontosys.io/id/p/build/1","submoduleNotRead":"https://ontosys.io/id/p/file/sub","parent":["https://ontosys.io/id/p/commit/1"],"authoredBy":"https://ontosys.io/id/p/person/a","committedBy":"https://ontosys.io/id/p/person/b","tip":"https://ontosys.io/id/p/commit/2","refOf":"https://ontosys.io/id/p/project","builtAs":"https://ontosys.io/id/p/build/1","committedAt":"2026-12-20T20:36:25+01:30","title":["t"],"form":["SquashSubject"],"mergedAs":["https://ontosys.io/id/p/commit/3"],"includesCommit":["https://ontosys.io/id/p/commit/4"],"signedOffBy":["https://ontosys.io/id/p/person/signedoffby"],"coAuthoredBy":["https://ontosys.io/id/p/person/coauthoredby"],"reviewedBy":["https://ontosys.io/id/p/person/reviewedby"],"ackedBy":["https://ontosys.io/id/p/person/ackedby"],"testedBy":["https://ontosys.io/id/p/person/testedby"],"reportedBy":["https://ontosys.io/id/p/person/reportedby"],"suggestedBy":["https://ontosys.io/id/p/person/suggestedby"],"helpedBy":["https://ontosys.io/id/p/person/helpedby"],"cc":["https://ontosys.io/id/p/person/cc"],"trailerPerson":["https://ontosys.io/id/p/commit/5/trailer/1"],"person":["https://ontosys.io/id/p/person/t"],"tagObject":"https://ontosys.io/id/p/tag/v1","tags":"https://ontosys.io/id/p/commit/6","taggedBy":"https://ontosys.io/id/p/person/tagger","annotates":"https://ontosys.io/id/p/commit/7","inNotesRef":"https://ontosys.io/id/p/ref/refs/notes/commits","touched":["https://ontosys.io/id/p/file/a.rs"],"mentions":"https://ontosys.io/id/p/e/4","mentionIn":"https://ontosys.io/id/p/narrative/a.rs/0","resolvedAt":"https://ontosys.io/id/p/commit/8"}"#;
         let used: serde_json::Value = serde_json::from_str(line).unwrap();
         let context: serde_json::Value = serde_json::from_str(CONTEXT).unwrap();
         for term in context["@context"].as_object().unwrap().keys().filter(|t| !t.starts_with('@')) {
@@ -485,6 +509,7 @@ mod tests {
             format!("{s} <{c}inFile> <{i}file/a.rs> ."),
             format!("{s} <{c}mentions> <{i}e/4> ."),
             format!("{s} <{c}mentionIn> <{i}narrative/a.rs/0> ."),
+            format!("{s} <{c}resolvedAt> <{i}commit/8> ."),
             format!("{s} <{c}documents> <{i}e/1> ."),
             format!("{s} <{c}precedes> <{i}e/2> ."),
             format!("{s} <{c}commentsInside> <{i}e/3> ."),
@@ -666,6 +691,65 @@ mod tests {
         assert_eq!((m.verified.get("mentionSpans"), m.verified.get("mentions"), m.verified.get("unlinkedBecause").is_some()), (Some(&6), Some(&4), true));
         let read_node = out.jsonl.lines().last().unwrap();
         assert!(read_node.contains("\"sectionsKept\":0,\"mentionsFound\":6,\"mentionsKept\":6,\"mentionsLinked\":4"), "{read_node}");
+    }
+
+    /// A document's mentions resolve from its folder and the root, its bare
+    /// names in no scope; a commit's are kept to the files it touched that
+    /// the built commit holds, and record the built commit; a shallow
+    /// boundary's have no scope.
+    #[test]
+    fn documents_and_commits_link_what_they_name() {
+        let dir = tempfile::Builder::new().prefix("ontosys-narratives-scopes-").tempdir().unwrap();
+        let d = dir.path().join("src");
+        repo(&d, "/// A.\nfn f() {}\n", 1);
+        let commit = |msg: &str| git_in(&d, &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "-m", msg]);
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(d.join(path).parent().unwrap()).unwrap();
+            std::fs::write(d.join(path), text).unwrap();
+        };
+        write("README.md", "# Read\n\nSee `f`, `x.y.z`, docs/b.md, conf/run.sh and ./a.rs.\n");
+        write("conf/run.sh", "true\n");
+        write("docs/b.md", "Back to ../a.rs and ./c.md.\n");
+        write("docs/c.md", "C.\n");
+        git_in(&d, &["add", "-A"]);
+        commit("Docs.");
+        write("a.rs", "/// A.\nfn f() {}\n\n");
+        write("docs/c.md", "C, again.\n");
+        write("tmp/gone.txt", "x\n");
+        git_in(&d, &["add", "-A"]);
+        commit("Uses `f`, `g`, docs/b.md, docs/c.md and tmp/gone.txt.");
+        git_in(&d, &["rm", "-q", "tmp/gone.txt"]);
+        commit("Drops tmp/gone.txt.");
+        let graph = graph_of("A.") + "<http://example.org/data/project/p/file/a.rs/fn/f> <http://www.w3.org/2000/01/rdf-schema#label> \"f\" .\n";
+        let mention_lines = |repo: &std::path::Path| -> Vec<(String, String, String, Option<String>)> {
+            let out = read(&input(repo, &graph)).unwrap().unwrap();
+            let text_file = r#""type":"TextFile","id":"https://ontosys.io/id/p/file/conf/run.sh""#;
+            assert!(out.jsonl.contains(text_file), "what a document names has a node, shallow or not");
+            assert_eq!((out.meta.islands, out.meta.failed.values().sum::<usize>(), out.meta.mentions_found, out.meta.mentions_kept), (0, 0, out.meta.mentions_kept, out.meta.mentions_found), "{:?}", out.meta.first_failures);
+            let short = |s: &str| s.rsplit_once("/id/p/").map_or(s.to_string(), |(_, r)| r.split("/mention/").next().unwrap().to_string()).replace("http://example.org/data/project/p/", "");
+            out.jsonl.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()).filter(|l| l["type"] == "Mention").map(|l| {
+                let to = l["mentions"].as_str().map(short).or(l["unlinkedBecause"].as_str().map(String::from)).unwrap();
+                (short(l["mentionIn"].as_str().unwrap()), l["text"].as_str().unwrap().to_string(), to, l["resolvedAt"].as_str().map(short))
+            }).collect()
+        };
+        let head = format!("commit/{}", String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&d).output().unwrap().stdout).unwrap().trim());
+        let uses = format!("commit/{}", String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD~1"]).current_dir(&d).output().unwrap().stdout).unwrap().trim());
+        let got = mention_lines(&d);
+        let of = |who: &str| -> Vec<(&str, &str, Option<&str>)> { got.iter().filter(|g| g.0.starts_with(who)).map(|g| (g.1.as_str(), g.2.as_str(), g.3.as_deref())).collect() };
+        assert_eq!(of("narrative/README.md"), [("f", "NoScope", None), ("x.y.z", "NoMatch", None), ("docs/b.md", "file/docs/b.md", None), ("conf/run.sh", "file/conf/run.sh", None), ("./a.rs", "file/a.rs", None)]);
+        assert_eq!(of("narrative/docs/b.md"), [("../a.rs", "file/a.rs", None), ("./c.md", "file/docs/c.md", None)]);
+        assert_eq!(of(&uses), [("f", "file/a.rs/fn/f", Some(head.as_str())), ("g", "NoMatch", Some(head.as_str())), ("docs/b.md", "NoMatch", Some(head.as_str())), ("docs/c.md", "file/docs/c.md", Some(head.as_str())), ("tmp/gone.txt", "NoMatch", Some(head.as_str()))], "only what it touched and the built commit holds");
+        assert_eq!(of(&head), [("tmp/gone.txt", "NoMatch", Some(head.as_str()))]);
+        write("docs/b.md", "Back to ../a.rs and ./c.md, edited.\n");
+        let edited = mention_lines(&d);
+        let b: Vec<(&str, &str)> = edited.iter().filter(|g| g.0.starts_with("narrative/docs/b.md")).map(|g| (g.1.as_str(), g.2.as_str())).collect();
+        assert_eq!(b, [("../a.rs", "FileChangedSinceCommit"), ("./c.md", "FileChangedSinceCommit")], "the working copy is not the blob read");
+        write("docs/b.md", "Back to ../a.rs and ./c.md.\n");
+        let url = format!("file://{}", d.display());
+        git_in(dir.path(), &["clone", "-q", "--depth", "1", &url, "shallow"]);
+        let shallow = mention_lines(&dir.path().join("shallow"));
+        let boundary: Vec<(&str, &str)> = shallow.iter().filter(|g| g.0 == head).map(|g| (g.1.as_str(), g.2.as_str())).collect();
+        assert_eq!(boundary, [("tmp/gone.txt", "NoScope")], "a boundary's touched files were not read");
     }
 
     #[test]
