@@ -46,6 +46,12 @@ jobs:
             echo "::error::lib/js ($js, package.json $pkg) does not match the tag's version $want"
             exit 1
           fi
+          py="$(sed -n 's/^version *= *"\(.*\)"/\1/p' lib/python/Cargo.toml | head -1)"
+          echo "lib/python crate=$py"
+          if [ "$want" != "$py" ]; then
+            echo "::error::lib/python ($py) does not match the tag's version $want"
+            exit 1
+          fi
 
   build:
     needs: check
@@ -158,6 +164,102 @@ jobs:
       - name: Publish ontosys
         run: npm publish "lib/js/dist/ontosys-$(node -p "require('./lib/js/package.json').version").tgz"
 
+  # The PyPI package `ontosys`: one abi3 wheel a platform (Python 3.11 and later), each installed in a fresh virtual
+  # environment on the platform that built it and tested there before it is kept.
+  wheels:
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-22.04, target: x86_64 }
+          - { name: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-arm64, runner: macos-latest, target: aarch64 }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # On Linux the wheel is built in the manylinux container, so it runs on any glibc Linux of its age or later.
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: lib/python
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --locked --out dist
+
+      - name: Test it, installed
+        run: |
+          python -m venv "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/pip" install -q pytest lib/python/dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/test/bin/python" -m pytest -q "$GITHUB_WORKSPACE/lib/python/tests"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-wheel-${{ matrix.name }}
+          path: lib/python/dist/*.whl
+          retention-days: 1
+          if-no-files-found: error
+
+  # The source distribution, for platforms without a wheel: built, then installed from source and tested before it is
+  # kept, so what PyPI receives is known to build.
+  sdist:
+    needs: check
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: lib/python
+          command: sdist
+          args: --out dist
+
+      - name: Build it from source and test it, installed
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          python -m venv "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/pip" install -q pytest lib/python/dist/*.tar.gz
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/test/bin/python" -m pytest -q "$GITHUB_WORKSPACE/lib/python/tests"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: lib/python/dist/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  # The wheels and the source distribution go to PyPI from this job and nowhere else. PyPI trusts this workflow in the
+  # `release` environment (trusted publishing over OIDC), so no token is stored; each file carries an attestation.
+  pypi:
+    needs: [build, wheels, sdist]
+    runs-on: ubuntu-22.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: python-*
+          path: dist
+          merge-multiple: true
+
+      - run: ls -l dist
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          skip-existing: true
+
   release:
     needs: build
     runs-on: ubuntu-22.04
@@ -166,6 +268,7 @@ jobs:
       # concurrent legs cannot race to create the same release.
       - uses: actions/download-artifact@v4
         with:
+          pattern: ontosys-linux-*
           merge-multiple: true
 
       - name: Checksums

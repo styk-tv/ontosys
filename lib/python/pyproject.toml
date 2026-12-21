@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "ontosys"
+description = "A repository's code as a graph of what it does: calls, callers, loop depth, growth and what comments, documents and commits say about it, asked in SPARQL. Python bindings to the Rust library."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Peter Styk" }]
+requires-python = ">=3.11"
+dynamic = ["version"]
+
+[project.urls]
+Homepage = "https://github.com/styk-tv/ontosys"
+Repository = "https://github.com/styk-tv/ontosys"
+Changelog = "https://github.com/styk-tv/ontosys/blob/main/lib/rust/CHANGELOG.md"
+Author = "https://styk.tv"
+
+[tool.maturin]
+module-name = "ontosys._ontosys"
+features = ["pyo3/extension-module"]

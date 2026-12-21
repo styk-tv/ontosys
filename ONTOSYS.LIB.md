@@ -109,7 +109,7 @@ Part of `build-meta.json` for that build:
 ```
 
 **In memory:** the same build, from files held in memory, with nothing read from disk or written to it. It needs no
-git and no clock, so it runs in WebAssembly too; the npm package's `build` is this function.
+git and no clock, so it runs in WebAssembly too; the npm and PyPI packages' `build` is this function.
 
 ```rust
 use ontosys::commands::build;

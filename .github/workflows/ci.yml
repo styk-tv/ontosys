@@ -109,3 +109,47 @@ jobs:
 
       - name: The same answers as the command line
         run: bash tests/parity.sh target/debug/ontosys "lib/js/dist/ontosys-$(node -p "require('./lib/js/package.json').version").tgz"
+
+  # The PyPI package `ontosys`: lib/python built by maturin into a wheel, installed in a fresh virtual environment and
+  # tested there as a user installs it, then held to the command line on the same build (tests/parity.sh).
+  python:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            lib/python -> target
+          cache-on-failure: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Versions agree (workspace, lib/python crate)
+        run: |
+          ws="$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)"
+          crate="$(sed -n 's/^version *= *"\(.*\)"/\1/p' lib/python/Cargo.toml | head -1)"
+          echo "workspace=$ws lib/python=$crate"
+          [ "$ws" = "$crate" ] || { echo "::error::lib/python's version differs from the workspace's"; exit 1; }
+
+      - name: Build the wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install -q "maturin>=1.16,<2"
+          cd lib/python && "$RUNNER_TEMP/build/bin/maturin" build --locked --out dist
+
+      - name: Test it, installed
+        run: |
+          python -m venv "$RUNNER_TEMP/test"
+          "$RUNNER_TEMP/test/bin/pip" install -q pytest lib/python/dist/*.whl
+          cd "$RUNNER_TEMP" && "$RUNNER_TEMP/test/bin/python" -m pytest -q "$GITHUB_WORKSPACE/lib/python/tests"
+
+      - run: cargo build --locked -p ontosys-cli --bin ontosys
+      - name: The same answers as the command line
+        run: bash tests/parity.sh target/debug/ontosys lib/python/dist/*.whl

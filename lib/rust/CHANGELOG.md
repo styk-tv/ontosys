@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.3 — ontosys in Python
+
+- The PyPI package `ontosys` (from `lib/python`): `build(files)` and
+  `query(build, sparql)` from Python 3.11 and later, with wheels for Linux and
+  macOS. Like the npm package, every release checks that it builds the same
+  bytes as the command line and gives the same answers.
+- A query over a build held in memory no longer reserves room for a million
+  triples: in WebAssembly, a one-triple query took 167 MiB and now takes
+  8 MiB. Answers are unchanged.
+
 ## 0.22.2 — a build in memory, in browsers and Node
 
 - The npm package builds: `build(files)` takes a repository's files held in

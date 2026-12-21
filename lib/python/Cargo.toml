@@ -1,0 +1,26 @@
+# The Python bindings: built by maturin into the PyPI package `ontosys`, never published to crates.io. A standalone
+# crate: its own lockfile and target/. Its version must equal the workspace's and the release tag.
+[package]
+name = "ontosys-py"
+version = "0.22.3"
+edition = "2021"
+authors = ["Peter Styk"]
+license = "MIT"
+repository = "https://github.com/styk-tv/ontosys"
+publish = false
+description = "Python bindings for ontosys"
+
+[lib]
+name = "_ontosys"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0"
+ontosys = { path = "../rust" }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+
+[profile.release]
+lto = true
+
+# Its own workspace root, so no Cargo.toml above this folder can ever adopt it.
+[workspace]

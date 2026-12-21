@@ -20,7 +20,7 @@ use crate::ontology::ErrorLines;
 use oxigraph::io::{RdfFormat, RdfParseError, RdfParser};
 use oxigraph::model::{NamedNode, Term};
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
-use oxigraph::store::Store;
+use oxigraph::store::{BulkLoader, Store};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -363,7 +363,7 @@ fn read_from(store: &Store, from: impl Read, graph: Option<NamedNode>, record: O
     }
     let refused = Arc::new(Mutex::new(Refused::default()));
     let found = Arc::clone(&refused);
-    let mut loader = store.bulk_loader().on_parse_error(move |e| match e {
+    let mut loader = bulk_loader(store).on_parse_error(move |e| match e {
         RdfParseError::Syntax(e) => {
             let mut r = found.lock().expect("refused lines");
             r.errors += 1;
@@ -385,6 +385,17 @@ fn read_from(store: &Store, from: impl Read, graph: Option<NamedNode>, record: O
     }
     loader.commit()?;
     Ok(Some(refused.lines))
+}
+
+/// Quads held at once while loading. Left to itself, oxigraph's bulk loader reserves room for a million whatever the
+/// input, about 160 MiB in WebAssembly, whose memory never shrinks. Into the memory store a batch is only a buffer,
+/// each quad inserted in turn, so its size changes no answer.
+const LOAD_BATCH_QUADS: usize = 10_000;
+
+/// A bulk loader into `store` that holds [`LOAD_BATCH_QUADS`] at a time. oxigraph divides its batch among the threads
+/// it would use; one thread keeps the batch the same on every machine, and the memory store loads on one anyway.
+fn bulk_loader(store: &Store) -> BulkLoader<'_> {
+    store.bulk_loader().with_num_threads(1).with_max_memory_size_in_megabytes(LOAD_BATCH_QUADS / 1000)
 }
 
 /// Whether a file holds JSON-LD lines (narratives) rather than N-Triples.
@@ -423,7 +434,7 @@ fn read_lines_from(store: &Store, bytes: &[u8], graph: Option<NamedNode>, record
             q.graph_name = g.clone().into();
         }
     }
-    let mut loader = store.bulk_loader();
+    let mut loader = bulk_loader(store);
     loader.load_quads(quads)?;
     loader.commit()?;
     Ok(Some(refused))

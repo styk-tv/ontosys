@@ -53,3 +53,6 @@ _WIP/
 # The npm package's build: wasm-pack's output and Node's modules (the tarball goes to dist/).
 /lib/js/pkg/
 /lib/js/node_modules/
+
+# Python bytecode caches (the Python tests write them beside themselves)
+__pycache__/

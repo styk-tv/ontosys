@@ -1,0 +1,84 @@
+//! Python bindings for ontosys: each call is carried into the library, which does the work. Built by maturin into
+//! the module `ontosys._ontosys`; the package `ontosys` offers it to Python.
+
+use ontosys::commands::build::{from_files, FilesOptions};
+use ontosys::commands::store::Loaded;
+use ontosys::report::{Level, Sink};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+/// The library's refusal, as Python's.
+fn refused(e: anyhow::Error) -> PyErr {
+    PyValueError::new_err(e.to_string())
+}
+
+/// Build the graph of a repository's files held in memory, `files` being `(path, bytes)` pairs with each path from
+/// the root, and give the build's files as `(name, bytes)` pairs: `graph.nt`, `complexity.nt` and `build.nt`, the
+/// bytes `ontosys build` writes for the same files. An option left out takes the library's default.
+#[pyfunction]
+#[pyo3(signature = (files, project = None, languages = None, extract_docs = None, redact_emails = None, commit = None, dirty = None))]
+#[allow(clippy::too_many_arguments)]
+fn build<'py>(
+    py: Python<'py>,
+    files: Vec<(String, Vec<u8>)>,
+    project: Option<String>,
+    languages: Option<Vec<String>>,
+    extract_docs: Option<bool>,
+    redact_emails: Option<bool>,
+    commit: Option<String>,
+    dirty: Option<bool>,
+) -> PyResult<Vec<(&'static str, Bound<'py, PyBytes>)>> {
+    let mut options = FilesOptions::default();
+    if let Some(project) = project {
+        options.project = project;
+    }
+    options.languages = languages;
+    if let Some(extract_docs) = extract_docs {
+        options.extract_docs = extract_docs;
+    }
+    if let Some(redact_emails) = redact_emails {
+        options.redact_emails = redact_emails;
+    }
+    options.commit = commit;
+    options.dirty = dirty;
+    let out = py
+        .detach(|| {
+            let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+            from_files(&named, &options)
+        })
+        .map_err(refused)?;
+    Ok(out.files().into_iter().map(|(name, text)| (name, PyBytes::new(py, text.as_bytes()))).collect())
+}
+
+/// The answer to a read-only SPARQL query over a build's files, as JSON text: `kind` (select, ask or graph), then
+/// `vars` and `rows` (each IRI with its label) and `truncated`, or `boolean`. `files` is `(name, bytes)` pairs:
+/// `graph.nt` and any of `complexity.nt`, `build.nt` and `narratives.jsonl`. Rows are capped at `limit` when it is
+/// given.
+#[pyfunction]
+#[pyo3(signature = (files, sparql, limit = None))]
+fn query(py: Python<'_>, files: Vec<(String, Vec<u8>)>, sparql: &str, limit: Option<usize>) -> PyResult<String> {
+    py.detach(|| -> anyhow::Result<String> {
+        let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+        let loaded = Loaded::from_bytes(&named)?;
+        Ok(loaded.answer(sparql, limit.unwrap_or(usize::MAX))?.to_string())
+    })
+    .map_err(refused)
+}
+
+/// Where the library's progress lines go from Python: nowhere. A call answers with its value or its refusal, and
+/// writes nothing to the caller's stdout or stderr.
+struct Silent;
+
+impl Sink for Silent {
+    fn message(&self, _level: Level, _text: &str) {}
+}
+
+#[pymodule]
+fn _ontosys(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    ontosys::report::set_sink(Box::new(Silent));
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(build, m)?)?;
+    m.add_function(wrap_pyfunction!(query, m)?)?;
+    Ok(())
+}
