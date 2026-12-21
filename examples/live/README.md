@@ -2,8 +2,8 @@
 
 A page and a small relay. The relay streams a commit's archive to the page as git writes it; a Worker on the page runs
 ontosys's WebAssembly (the npm package `ontosys`) on the stream and keeps the build in the browser's private file
-system (OPFS), each file named by its SHA-256. The page then asks the build questions in SPARQL, and opens a kept
-build again on a later visit without fetching anything.
+system (OPFS), each file gzipped and named by the SHA-256 of its bytes. The build is loaded once; the page then asks
+it questions in SPARQL, and opens a kept build again on a later visit without fetching anything.
 
 It is an example, kept apart from the two other ways ontosys is used:
 
@@ -59,16 +59,19 @@ of it, and press **Build**.
 2. The Worker fetches the archive, counts the bytes received, ungzips them with `DecompressionStream` and reads the tar
    as it arrives (`web/tar.js`), into memory. Nothing is unpacked to disk.
 3. The files go to the package's `build`, which gives `graph.nt`, `complexity.nt` and `build.nt`: the same bytes
-   `ontosys build` writes for the same commit. Each is written to OPFS, in the folder `ontosys`, named by its SHA-256.
-4. Questions go to the package's `query`, over the build held in memory.
-5. The builds are listed on the page (in `localStorage`); **Open** reads one back from OPFS and checks every file
-   against its SHA-256 before using it.
+   `ontosys build` writes for the same commit. Each is gzipped with `CompressionStream` (`web/gzip.js`) and written
+   to OPFS, in the folder `ontosys`, named by the SHA-256 of its bytes. N-Triples repeat each IRI many times, so a
+   file keeps about a twentieth of its size.
+4. The build is loaded once, with the package's `load`, and every question is asked of it in memory.
+5. The builds are listed on the page (in `localStorage`); **Open** reads one back from OPFS, ungzips it, checks every
+   file against its SHA-256, and loads it. A file kept unpacked by an earlier version of this page is read as it is.
 
 The tiles show the bytes received and read, the files and their size, the time spent inside ontosys, the module's
 memory (`WebAssembly.Memory.buffer.byteLength`, exact and the same on every machine for the same input), and what is
 kept. The archive's files are held in memory while ontosys builds, so a repository needs a few times its source size
-in memory: the library's own source (99 files, 2.3 MiB) built in about 5 seconds and grew the module to 273 MiB; a
-folder of 14 small files took 8 MiB.
+in memory. Measured in Chromium on the library's own source (99 files, 2.3 MiB): built and loaded in 5.8 seconds,
+the module grew to 273 MiB, and the build's 47.5 MiB were kept as 2.2 MiB; each question took 3 to 21 ms. Opening
+it again from OPFS took 0.7 seconds, nearly all of it the load, and the module grew to 144 MiB.
 
 ## The Worker's contract
 
@@ -79,10 +82,10 @@ the same tools can run it.
 | Function | What it does |
 |---|---|
 | `version()` | The version of ontosys the package carries. |
-| `build({ url, strip, project, languages })` | Streams the archive at `url` into a build, keeps its files by digest, and gives the commit, the files read and each output's name, size and SHA-256. `strip` takes leading folders off every path (GitHub's tarballs have one). |
-| `load({ digests })` | Takes a kept build back from the store, refusing any file whose SHA-256 is not its name. |
-| `query({ sparql, limit })` | A read-only SPARQL query over the build held. |
-| `output({ name })` | A copy of one of the build's files, to save. |
+| `build({ url, strip, project, languages })` | Streams the archive at `url` into a build, keeps its files gzipped by digest, loads it, and gives the commit, the files read and each output's name, size, size kept and SHA-256. `strip` takes leading folders off every path (GitHub's tarballs have one). |
+| `load({ digests })` | Takes a kept build back from the store and loads it, refusing any file that cannot be unpacked or whose SHA-256 is not its name. |
+| `query({ sparql, limit })` | A read-only SPARQL query over the build loaded. |
+| `output({ name })` | One of the build's files, read back from the store, to save. |
 
 The tools are `watchMemory` (a memory the measures read), `core` (time counted as ontosys's), `send` (a message to the
 page) and `openStore` (the store by digest).
@@ -96,8 +99,9 @@ node --test examples/live/test/live.test.mjs
 
 They run in Node, on the package `lib/js/npm.sh` builds: the tar reader (ustar and pax paths, a stream read seven
 bytes at a time, archives cut short, paths that climb out), the relay (the archive of a commit and of a folder, every
-refusal, and the repository left as it was), and the job (the build streamed through the relay is the build the
-package makes from the same files, kept and read back by digest, and changed bytes refused). CI runs them. The
+refusal, and the repository left as it was), gzip both ways, and the job (the build streamed through the relay is
+the build the package makes from the same files, kept gzipped and read back by digest; a file kept unpacked is read;
+changed bytes, packed or not, and a file cut short are refused). CI runs them. The
 Worker, the runner and OPFS exist only in a browser; they were run in Chromium on a folder of this repository: built,
 asked, reloaded and opened again from OPFS.
 
@@ -111,5 +115,6 @@ asked, reloaded and opened again from OPFS.
 | `web/runner.js` | The Worker: runs the job and gives it its tools. |
 | `web/ontosys-job.js` | The job: build, load, query, output. |
 | `web/tar.js` | The tar reader. |
+| `web/gzip.js` | Gzip both ways, with the platform's own streams. |
 | `web/store.js` | The store in OPFS, by SHA-256. |
 | `test/live.test.mjs` | The tests. |

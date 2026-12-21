@@ -20,6 +20,17 @@ export type Answer =
 /** Run a read-only SPARQL query over a build's files, held in memory. `limit` caps the rows. */
 export function query(files: BuildFiles, sparql: string, options?: { limit?: number }): Answer;
 
+/** A build's files loaded once: it answers each question as `query` does, without loading the files again. */
+export interface LoadedBuild {
+  /** Run a read-only SPARQL query over the build. `limit` caps the rows. */
+  query(sparql: string, options?: { limit?: number }): Answer;
+  /** Give the build's memory back at once; a freed build refuses every question. */
+  free(): void;
+}
+
+/** Load a build's files once, to ask them many questions. Its memory is held until `free()`, or until it is collected. */
+export function load(files: BuildFiles): LoadedBuild;
+
 /** A repository's files, by path from the root. */
 export type SourceFiles =
   | Record<string, Uint8Array | ArrayBuffer | string>

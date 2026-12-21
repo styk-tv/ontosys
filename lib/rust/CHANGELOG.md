@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.5 — a build loaded once, kept gzipped in the browser
+
+- npm and PyPI: `load(build)` loads a build's files once and answers many
+  questions without loading them again; each answer is the one `query` gives.
+  In JavaScript, `free()` gives its memory back at once.
+- `examples/live`: the build is loaded once, so a question takes milliseconds,
+  and its files are kept gzipped, about a twentieth of their size. Files kept
+  unpacked by the previous version are still read.
+
 ## 0.22.4 — a repository built in a browser Worker
 
 - `examples/live`: a page and a small relay. The relay streams a commit's

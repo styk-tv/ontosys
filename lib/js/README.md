@@ -247,6 +247,11 @@ const slow = query(shop, `
   - It returns `{ kind: "select", vars, rows, truncated }`, `{ kind: "graph", vars, rows, truncated }` for
     `CONSTRUCT` and `DESCRIBE`, or `{ kind: "ask", boolean }`. Each IRI in a row carries its `label` from the
     graph; `limit` caps the rows, and `truncated` says when it did.
+- `load(build)` loads a build once, as `query` takes it, to ask it many questions: its `query(sparql, { limit })`
+  answers as `query` does, without loading the files again. It holds its store in the module's memory until
+  `free()` gives it back, or until it is collected; a freed build refuses every question. Over this repository's
+  own library (47 MiB of build), each question through `query` took about 0.7 s in a browser, and 3 to 21 ms once
+  loaded.
 - `version` is the version of ontosys this package carries.
 
 In Node the module reads its WebAssembly from disk. In browsers and bundlers it is loaded from beside the module.

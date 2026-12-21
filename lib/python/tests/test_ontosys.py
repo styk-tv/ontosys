@@ -1,5 +1,6 @@
 """The PyPI package, installed from its wheel: its version is the package's; a repository's files held in memory
-build a build's files, which answer SPARQL with each IRI's label; what is not a repository or a build is refused."""
+build a build's files, which answer SPARQL with each IRI's label; a build loaded once answers each question as `query`
+does; what is not a repository or a build is refused."""
 
 from importlib.metadata import version
 
@@ -109,6 +110,41 @@ def test_refusals_name_what_is_wrong():
         ontosys.build({"a.py": "x"}, languages="go")
 
 
-def test_build_and_query_write_nothing_to_stdout_or_stderr(capfd):
+def test_build_query_and_load_write_nothing_to_stdout_or_stderr(capfd):
     ontosys.query(ontosys.build(SHOP), "ASK { ?s ?p ?o }")
+    ontosys.load(ontosys.build(SHOP)).query("ASK { ?s ?p ?o }")
     assert capfd.readouterr() == ("", "")
+
+
+QUESTIONS = [
+    (f"SELECT ?f ?d WHERE {{ ?f <{DEPTH}> ?d }}", None),
+    (f"ASK {{ <http://e/f2> <{CALLS}> <http://e/f1> }}", None),
+    (f"CONSTRUCT {{ ?s <urn:named> ?l }} WHERE {{ ?s <{LABEL}> ?l }}", None),
+    ("SELECT * WHERE { ?s ?p ?o }", 1),
+]
+
+
+def test_a_build_loaded_once_answers_each_question_as_query_does():
+    files = {"graph.nt": GRAPH, "complexity.nt": COMPLEXITY}
+    loaded = ontosys.load(files)
+    for sparql, limit in QUESTIONS:
+        assert loaded.query(sparql, limit=limit) == ontosys.query(files, sparql, limit=limit), sparql
+        assert loaded.query(sparql, limit=limit) == ontosys.query(files, sparql, limit=limit), f"{sparql}, asked again"
+
+
+def test_a_loaded_build_holds_its_own_copy_bytes_changed_after_load_change_no_answer():
+    data = bytearray(GRAPH.encode())
+    loaded = ontosys.load({"graph.nt": data})
+    data[:] = b" " * len(data)
+    assert len(loaded.query(f"SELECT ?s WHERE {{ ?s <{LABEL}> ?l }}")["rows"]) == 2
+
+
+def test_load_refuses_what_query_refuses():
+    with pytest.raises(ValueError, match=r"^docs\.json: not a file of a build \(graph\.nt, complexity\.nt, build\.nt, narratives\.jsonl\)$"):
+        ontosys.load({"graph.nt": GRAPH, "docs.json": "{}"})
+    with pytest.raises(ValueError, match="^graph.nt is missing$"):
+        ontosys.load({"complexity.nt": COMPLEXITY})
+    with pytest.raises(TypeError):
+        ontosys.load({"graph.nt": 7})
+    with pytest.raises(ValueError, match="^syntax: "):
+        ontosys.load({"graph.nt": GRAPH}).query("SELECT nonsense")

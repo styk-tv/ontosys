@@ -1,7 +1,7 @@
-// A store in the browser's private file system for this origin (OPFS): each value is a file named by the SHA-256 of
-// its bytes. Files are written and read through a SyncAccessHandle, which a browser gives only in a dedicated Worker;
-// where the browser has Web Locks, every use of a file holds a lock named for it, so a second tab waits for the first.
-// The job checks what it reads against the name.
+// A store in the browser's private file system for this origin (OPFS): each value is a file named by its digest, which
+// the job gives (the SHA-256 of the bytes the value holds, kept gzipped). Files are written and read through a
+// SyncAccessHandle, which a browser gives only in a dedicated Worker; where the browser has Web Locks, every use of a
+// file holds a lock named for it, so a second tab waits for the first. The job checks what it reads against the name.
 
 const HEX = /^[0-9a-f]{64}$/;
 

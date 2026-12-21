@@ -2,7 +2,7 @@
 
 Rust does the work; this package carries calls into it (ontosys._ontosys). `build` turns a repository's files, held
 in memory, into a build's files: the bytes `ontosys build` writes for the same files. `query` asks a build a
-read-only SPARQL question. A refusal is a ValueError naming what is wrong.
+read-only SPARQL question; `load` loads a build once, to ask it many. A refusal is a ValueError naming what is wrong.
 """
 
 import json
@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping
 from ontosys import _ontosys
 from ontosys._ontosys import __version__
 
-__all__ = ["__version__", "build", "query"]
+__all__ = ["LoadedBuild", "__version__", "build", "load", "query"]
 
 
 def _pairs(files: Mapping) -> list[tuple[str, bytes]]:
@@ -61,3 +61,22 @@ def query(build: Mapping, sparql: str, *, limit: int | None = None) -> dict:
     `limit` caps the rows.
     """
     return json.loads(_ontosys.query(_pairs(build), sparql, limit))
+
+
+class LoadedBuild:
+    """A build's files loaded once: it answers each question as `query` does, without loading the files again. Its
+    memory is given back when it is collected."""
+
+    __slots__ = ("_held",)
+
+    def __init__(self, held: _ontosys.Loaded) -> None:
+        self._held = held
+
+    def query(self, sparql: str, *, limit: int | None = None) -> dict:
+        """Run a read-only SPARQL query over the build, as `query` answers it. `limit` caps the rows."""
+        return json.loads(self._held.query(sparql, limit))
+
+
+def load(build: Mapping) -> LoadedBuild:
+    """Load a build's files once, as `query` takes them, to ask them many questions."""
+    return LoadedBuild(_ontosys.load(_pairs(build)))

@@ -253,9 +253,12 @@ SELECT ?function WHERE { ?estimate code:estimates ?function ; code:upperClass co
   - It returns `{"kind": "select", "vars", "rows", "truncated"}`, `{"kind": "graph", …}` for `CONSTRUCT` and
     `DESCRIBE`, or `{"kind": "ask", "boolean"}`. Each IRI in a row carries its `label` from the graph; a variable
     left unbound is absent from its row. `limit` caps the rows, and `truncated` says when it did.
+- `load(build)` loads a build once, as `query` takes it, to ask it many questions: it gives a `LoadedBuild`, whose
+  `query(sparql, *, limit)` answers as `query` does, without loading the files again. Its memory is given back when
+  it is collected.
 - `__version__` is the version of ontosys this package carries.
 
-Neither call writes to stdout or stderr. Python 3.11 or later: one wheel a platform serves every version from 3.11
+No call writes to stdout or stderr. Python 3.11 or later: one wheel a platform serves every version from 3.11
 on. Wheels are built for Linux (x86_64 and aarch64) and macOS (Apple silicon and Intel); elsewhere pip builds the
 source distribution, which needs Rust and a C compiler.
 

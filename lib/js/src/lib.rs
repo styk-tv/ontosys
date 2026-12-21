@@ -17,9 +17,37 @@ pub fn version() -> String {
 /// at `limit` when it is given.
 #[wasm_bindgen]
 pub fn query(files: js_sys::Array, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
+    answer(&loaded(files)?, sparql, limit)
+}
+
+/// A build's files loaded once into a store this value holds in the module's memory: it answers each question as
+/// [`query`] does, without loading the files again. `free()` gives its memory back.
+#[wasm_bindgen(js_name = Loaded)]
+pub struct LoadedBuild(Loaded);
+
+/// Load a build's files once, `files` as [`query`] takes them, to answer many questions.
+#[wasm_bindgen]
+pub fn load(files: js_sys::Array) -> Result<LoadedBuild, JsError> {
+    Ok(LoadedBuild(loaded(files)?))
+}
+
+#[wasm_bindgen(js_class = Loaded)]
+impl LoadedBuild {
+    /// The answer to a read-only SPARQL query over the build, as [`query`] gives it.
+    pub fn query(&self, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
+        answer(&self.0, sparql, limit)
+    }
+}
+
+/// A build's files, `[name, bytes]` pairs, loaded into a store.
+fn loaded(files: js_sys::Array) -> Result<Loaded, JsError> {
     let owned = owned(files)?;
     let named: Vec<(&str, &[u8])> = owned.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-    let loaded = Loaded::from_bytes(&named).map_err(|e| JsError::new(&e.to_string()))?;
+    Loaded::from_bytes(&named).map_err(|e| JsError::new(&e.to_string()))
+}
+
+/// The answer to a read-only SPARQL query over `loaded`, as JSON text, its rows capped at `limit` when it is given.
+fn answer(loaded: &Loaded, sparql: &str, limit: Option<u32>) -> Result<String, JsError> {
     let limit = limit.map_or(usize::MAX, |l| l as usize);
     let answer = loaded.answer(sparql, limit).map_err(|e| JsError::new(&e.to_string()))?;
     Ok(answer.to_string())

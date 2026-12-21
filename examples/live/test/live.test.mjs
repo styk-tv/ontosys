@@ -1,6 +1,6 @@
 // The live example's parts that run outside a browser: the tar reader, the relay, and the job.
 //
-//   node --test examples/live/test/
+//   node --test examples/live/test/live.test.mjs
 //
 // The package is the one lib/js/npm.sh builds (lib/js/pkg). The Worker, its runner and the private file system are
 // the browser's; README.md says how they were checked.
@@ -16,6 +16,7 @@ import { gunzipSync } from "node:zlib";
 import http from "node:http";
 
 import { Untar } from "../web/tar.js";
+import { pack, unpack } from "../web/gzip.js";
 import { startRelay } from "../server.mjs";
 import job from "../web/ontosys-job.js";
 
@@ -202,7 +203,19 @@ test("the relay streams a commit's archive, refuses what it does not hold, and l
   rmSync(repo, { recursive: true, force: true });
 });
 
-test("the job builds a streamed commit to the bytes the package builds from its files, and keeps them by digest", async () => {
+test("pack gives gzip that unpack takes back; bytes that are not gzip pass unpack as they are", async () => {
+  const nt = new TextEncoder().encode(`<http://e/a> <http://e/b> "c" .\n`.repeat(1000));
+  const packed = await pack(nt);
+  assert.deepEqual([...packed.subarray(0, 2)], [0x1f, 0x8b], "gzip's magic");
+  assert.ok(packed.length * 10 < nt.length, `${packed.length} bytes packed from ${nt.length}`);
+  assert.deepEqual(Buffer.from(await unpack(packed)), Buffer.from(nt));
+  assert.deepEqual(gunzipSync(packed), Buffer.from(nt), "any gzip reader takes it");
+  assert.deepEqual(Buffer.from(await unpack(nt)), Buffer.from(nt), "kept unpacked by an earlier version");
+  assert.deepEqual(Buffer.from(await unpack(new Uint8Array())), Buffer.alloc(0));
+  await assert.rejects(unpack(packed.subarray(0, packed.length - 8)));
+});
+
+test("the job builds a streamed commit to the bytes the package builds from its files, and keeps them by digest, packed", async () => {
   const ontosys = await import(entry);
   const head = git(root, "rev-parse", "HEAD").toString().trim();
   const relay = await startRelay({ port: 0, repos: { ontosys: root } });
@@ -217,11 +230,17 @@ test("the job builds a streamed commit to the bytes the package builds from its 
     for (const o of built.outputs) {
       assert.equal(o.digest, sha256(expected[o.name]), o.name);
       assert.equal(o.bytes, expected[o.name].length, o.name);
-      assert.equal(sha256(tools.store.get(o.digest)), o.digest, o.name);
+      const stored = tools.store.get(o.digest);
+      assert.deepEqual([...stored.subarray(0, 2)], [0x1f, 0x8b], `${o.name} is kept packed`);
+      assert.equal(o.stored, stored.length, o.name);
+      assert.equal(sha256(gunzipSync(stored)), o.digest, o.name);
     }
     assert.ok(tools.sent.some((m) => m.type === "progress" && m.files > 0), "progress was sent");
     const answer = await api.query({ sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }" });
     assert.ok(Number(answer.rows[0].n.value) > 0);
+    assert.deepEqual(await api.query({ sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }" }), answer, "asked again");
+    assert.deepEqual(Buffer.from(await api.output({ name: "graph.nt" })), Buffer.from(expected["graph.nt"]));
+    await assert.rejects(api.output({ name: "constructor" }), { message: "the build has no constructor" });
 
     // A second job reads the build back from the store by its digests, and answers the same.
     const again = await job({ module: entry }, tools);
@@ -230,9 +249,26 @@ test("the job builds a streamed commit to the bytes the package builds from its 
     assert.deepEqual(await again.query({ sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }" }), answer);
     assert.deepEqual(Buffer.from(await again.output({ name: "graph.nt" })), Buffer.from(expected["graph.nt"]));
 
-    // Bytes changed in the store are refused, never read as the build.
-    tools.store.set(digests["graph.nt"], new TextEncoder().encode("<a> <b> <c> .\n"));
-    await assert.rejects(job({ module: entry }, tools).then((j) => j.load({ digests })), /graph\.nt: the bytes stored as [0-9a-f]{64} have the SHA-256 [0-9a-f]{64}/);
+    // A file an earlier version kept unpacked is read as it is.
+    tools.store.set(digests["graph.nt"], expected["graph.nt"]);
+    const older = await job({ module: entry }, tools);
+    await older.load({ digests });
+    assert.deepEqual(await older.query({ sparql: "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }" }), answer);
+
+    // Bytes changed in the store, packed or not, are refused, never read as the build.
+    const refused = /graph\.nt: the bytes stored as [0-9a-f]{64} have the SHA-256 [0-9a-f]{64}/;
+    for (const changed of [new TextEncoder().encode("<a> <b> <c> .\n"), await pack(new TextEncoder().encode("<a> <b> <c> .\n"))]) {
+      tools.store.set(digests["graph.nt"], changed);
+      await assert.rejects(job({ module: entry }, tools).then((j) => j.load({ digests })), refused);
+    }
+    const whole = await pack(expected["graph.nt"]);
+    tools.store.set(digests["graph.nt"], whole.subarray(0, whole.length - 8));
+    await assert.rejects(job({ module: entry }, tools).then((j) => j.load({ digests })),
+      /graph\.nt: the bytes stored as [0-9a-f]{64} could not be unpacked: /);
+
+    // A store that fails is reported in its own words, not as bytes that could not be unpacked.
+    const failing = { ...tools, openStore: async () => ({ get: async () => { throw new Error("the disk is gone"); } }) };
+    await assert.rejects(job({ module: entry }, failing).then((j) => j.load({ digests })), { message: "the disk is gone" });
   } finally {
     await relay.close();
   }

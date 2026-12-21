@@ -93,10 +93,11 @@ function show(build, measure) {
     const save = el("button", { textContent: "Save", type: "button" });
     save.onclick = () => saveOutput(o.name).catch((e) => status(e.message));
     return el("tr", {}, el("td", {}, el("code", { textContent: o.name })), el("td", { textContent: bytes(o.bytes) }),
+      el("td", { textContent: bytes(o.stored ?? o.bytes) }),
       el("td", {}, el("code", { textContent: o.digest, title: "SHA-256: the file's name in this browser's storage" })),
       el("td", {}, save));
   }));
-  setTile("stored", bytes(build.outputs.reduce((a, o) => a + o.bytes, 0)));
+  setTile("stored", bytes(build.outputs.reduce((a, o) => a + (o.stored ?? o.bytes), 0)));
   if (measure) {
     setTile("core", ms(measure.ms.core));
     setTile("memory", bytes(measure.memory.end));

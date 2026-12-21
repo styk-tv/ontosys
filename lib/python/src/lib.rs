@@ -58,12 +58,38 @@ fn build<'py>(
 #[pyfunction]
 #[pyo3(signature = (files, sparql, limit = None))]
 fn query(py: Python<'_>, files: Vec<(String, Vec<u8>)>, sparql: &str, limit: Option<usize>) -> PyResult<String> {
-    py.detach(|| -> anyhow::Result<String> {
-        let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
-        let loaded = Loaded::from_bytes(&named)?;
-        Ok(loaded.answer(sparql, limit.unwrap_or(usize::MAX))?.to_string())
-    })
-    .map_err(refused)
+    py.detach(|| answer(&loaded(&files)?, sparql, limit)).map_err(refused)
+}
+
+/// A build's files loaded once into a store this value holds: it answers each question as `query` does, without
+/// loading the files again. Its memory is given back when it is collected.
+#[pyclass(frozen, module = "ontosys._ontosys", name = "Loaded")]
+struct LoadedBuild(Loaded);
+
+#[pymethods]
+impl LoadedBuild {
+    /// The answer to a read-only SPARQL query over the build, as `query` gives it.
+    #[pyo3(signature = (sparql, limit = None))]
+    fn query(&self, py: Python<'_>, sparql: &str, limit: Option<usize>) -> PyResult<String> {
+        py.detach(|| answer(&self.0, sparql, limit)).map_err(refused)
+    }
+}
+
+/// Load a build's files once, `files` as `query` takes them, to answer many questions.
+#[pyfunction]
+fn load(py: Python<'_>, files: Vec<(String, Vec<u8>)>) -> PyResult<LoadedBuild> {
+    py.detach(|| loaded(&files)).map(LoadedBuild).map_err(refused)
+}
+
+/// A build's files, `(name, bytes)` pairs, loaded into a store.
+fn loaded(files: &[(String, Vec<u8>)]) -> anyhow::Result<Loaded> {
+    let named: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    Loaded::from_bytes(&named)
+}
+
+/// The answer to a read-only SPARQL query over `loaded`, as JSON text, its rows capped at `limit` when it is given.
+fn answer(loaded: &Loaded, sparql: &str, limit: Option<usize>) -> anyhow::Result<String> {
+    Ok(loaded.answer(sparql, limit.unwrap_or(usize::MAX))?.to_string())
 }
 
 /// Where the library's progress lines go from Python: nowhere. A call answers with its value or its refusal, and
@@ -80,5 +106,7 @@ fn _ontosys(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(build, m)?)?;
     m.add_function(wrap_pyfunction!(query, m)?)?;
+    m.add_function(wrap_pyfunction!(load, m)?)?;
+    m.add_class::<LoadedBuild>()?;
     Ok(())
 }
