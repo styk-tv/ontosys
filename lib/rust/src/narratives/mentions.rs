@@ -1,9 +1,9 @@
 //! Mentions: the code names a text writes in code spans, resolved against
 //! the graph by scope. A bare name resolves only in its text's own scope; a
-//! qualified one anywhere, as `Owner.member` or as a Python module path from
-//! the repository root. Exactly one candidate links; more is ambiguous;
-//! none is no match. Nothing is guessed: never the first of several, never
-//! a wider scope.
+//! qualified one anywhere, as `Owner.member` or, written with dots alone, as a
+//! Python module path from the repository root. Exactly one candidate links;
+//! more is ambiguous; none is no match. Nothing is guessed: never the first
+//! of several, never a wider scope.
 
 use super::facts::GraphFacts;
 use super::link::Reason;
@@ -212,8 +212,8 @@ pub(crate) enum Scope<'a> {
     File(&'a str, &'a [&'a str]),
     /// A section's document: bare names have no scope there.
     Document(&'a str),
-    /// A commit's touched files that are in the built commit; None when its
-    /// touched files were not read.
+    /// A commit's touched files, as read (only those the built commit holds
+    /// can resolve); None when they were not read.
     Touched(Option<&'a BTreeSet<String>>),
 }
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.0 — narratives: documents and the code they name
+
+- With `--narratives`, the built commit's documents are read by section,
+  and the names and paths that comments, documents and commit messages
+  write are mentions: linked when exactly one thing in scope has the name
+  or the path, never a guess, and found and resolved again by a separate
+  reading before they are written. This sums up 0.21.1 to 0.21.4; nothing
+  behaves differently since 0.21.4.
+
 ## 0.21.4 — narratives: documents and commits name the code
 
 - Documents and commit messages have mentions too. A document's bare names

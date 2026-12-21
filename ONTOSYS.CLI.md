@@ -86,11 +86,19 @@ addresses in a text are replaced by ids, never stored. The last line counts what
 A name a comment writes in backticks is a `Mention` line after the comment's, at its bytes in the text. A bare name
 (`` `total` ``) links (`mentions`) only when exactly one thing in the comment's own file has it; a qualified one
 (`` `Order.total` ``, `` `shop.orders.total` ``) when exactly one thing anywhere does, as an owner's member or, written
-with dots alone, a Python module path (`` `shop::orders` `` is none). In a function's doc or body, a bare name that is one of its parameters names that parameter and nothing
-else, as the language reads it; `` `self.total` `` still names the member. A path, in backticks or plain text
-(`orders/total.py:12`), links the built commit's file with that path from the root, and `:12` or `:12-20` after it is
-`mentionsLine` and `mentionsEndLine`; a URL is no path. More than one is `AmbiguousMention`, with `candidateCount`;
-none is `NoMatch`.
+with dots alone, a Python module path (`` `shop::orders` `` is none). In a function's doc or body, a bare name that is
+one of its parameters names that parameter and nothing else, as the language reads it; `` `self.total` `` still names
+the member. A path, in backticks or plain text (`orders/total.py:12`), links the built commit's file with that path
+from the root, and `:12` or `:12-20` after it is `mentionsLine` and `mentionsEndLine`; a URL is no path. More than one
+is `AmbiguousMention`, with `candidateCount`; none is `NoMatch`.
+
+Documents are read by section: each heading starts a `DocumentSection` line, with its `heading`, `level`, lines and
+bytes, and a document with no heading is one section. A README's second section, and the name it writes:
+
+```json
+{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"DocumentSection","id":"https://ontosys.io/id/shop/narrative/README.md/1f70d827c644","text":"## Totals\n\nCall `orders.total` with the prices of an order.\n","heading":"Totals","level":2,"blob":"350e57cf67c89a3d553044e42233b18c7cb8a3d8","startLine":3,"endLine":5,"startByte":8,"endByte":68,"inFile":"https://ontosys.io/id/shop/file/README.md"}
+{"@context":"https://ontosys.io/ns/narratives.jsonld","type":"Mention","id":"https://ontosys.io/id/shop/narrative/README.md/1f70d827c644/mention/1","text":"orders.total","startOffset":17,"endOffset":29,"mentionIn":"https://ontosys.io/id/shop/narrative/README.md/1f70d827c644","mentions":"http://example.org/data/project/shop/file/orders.py/fn/total"}
+```
 
 Documents and commit messages have mentions too. In a document a bare name has no scope (`NoScope`), a qualified one
 links as in a comment, and a path is read from the root and from the document's folder (`./setup.md`, `../README.md`).
