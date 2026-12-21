@@ -494,14 +494,14 @@ code:sectionsKept a owl:DatatypeProperty ;
 
 code:Mention a owl:Class ;
     rdfs:label "mention" ;
-    rdfs:comment "A name a text writes in a code span (one or two backticks, on one line, outside fenced blocks): identifiers joined by . or ::, with an optional @ before and () after. A bare name resolves only in its text's own scope (a comment's file); a qualified one anywhere, as Owner.member or as a Python module path from the repository root. Exactly one candidate links; more is code:AmbiguousMention, none code:NoMatch." .
+    rdfs:comment "A name or a path a text writes, outside fenced blocks. A name is in a code span (one or two backticks, on one line): identifiers joined by . or ::, with an optional @ before and () after. A bare name resolves only in its text's own scope (a comment's file, and first the parameters of the function it documents or sits inside); a qualified one anywhere, as Owner.member or as a Python module path from the repository root. A path is a code span that is wholly one, or a run in plain text with a / and a final . extension, not part of a URL, a scheme or an address, optionally followed by :line or :line-line; it resolves to the built commit's file with that path from the root. Exactly one candidate links; more is code:AmbiguousMention, none code:NoMatch." .
 
 code:AmbiguousMention a owl:NamedIndividual, code:UnlinkedReason ;
     rdfs:label "ambiguous mention" ;
     rdfs:comment "More than one candidate in the mention's scope has its name; code:candidateCount says how many. None of them is linked." .
 code:NoMatch a owl:NamedIndividual, code:UnlinkedReason ;
     rdfs:label "no match" ;
-    rdfs:comment "Nothing in the mention's scope has its name: imports, impl blocks, parameters and comments are no candidates." .
+    rdfs:comment "Nothing in the mention's scope has its name (imports, impl blocks, comments and parameters of other functions are no candidates), or no file of the built commit has its path." .
 
 code:mentions a owl:ObjectProperty ;
     rdfs:label "mentions" ;
@@ -510,6 +510,16 @@ code:mentions a owl:ObjectProperty ;
 code:mentionIn a owl:ObjectProperty ;
     rdfs:label "mention in" ;
     rdfs:comment "From a mention to the narrative whose text holds it." .
+
+code:mentionsLine a owl:DatatypeProperty ;
+    rdfs:label "mentions line" ;
+    rdfs:comment "The first line a path mention names, as written after its path (:12 or :3-5), 1-based." ;
+    rdfs:range xsd:integer .
+
+code:mentionsEndLine a owl:DatatypeProperty ;
+    rdfs:label "mentions end line" ;
+    rdfs:comment "The last line a path mention names: the second number of :3-5, or the first again." ;
+    rdfs:range xsd:integer .
 
 code:candidateCount a owl:DatatypeProperty ;
     rdfs:label "candidate count" ;
@@ -528,7 +538,7 @@ code:endOffset a owl:DatatypeProperty ;
 
 code:mentionsFound a owl:DatatypeProperty ;
     rdfs:label "mentions found" ;
-    rdfs:comment "Names the checker's own reading finds in the texts' code spans." ;
+    rdfs:comment "Names and paths the checker's own reading finds in the texts." ;
     rdfs:range xsd:integer .
 
 code:mentionsKept a owl:DatatypeProperty ;

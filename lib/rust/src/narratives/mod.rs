@@ -642,10 +642,12 @@ mod tests {
     #[test]
     fn comments_link_the_code_they_name() {
         let dir = tempfile::Builder::new().prefix("ontosys-narratives-mentions-").tempdir().unwrap();
-        let doc = "Calls `f`, `g`, `n` and `pkg.m`.";
+        let doc = "Calls `f`, `g`, `n` and `pkg.m`; reads conf/x.json:2 and conf/gone.json.";
         repo(dir.path(), &format!("/// {doc}\nfn f(n: u8) {{}}\n"), 0);
         std::fs::create_dir_all(dir.path().join("pkg")).unwrap();
         std::fs::write(dir.path().join("pkg/m.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("conf")).unwrap();
+        std::fs::write(dir.path().join("conf/x.json"), "{\n}\n").unwrap();
         git_in(dir.path(), &["add", "-A"]);
         git_in(dir.path(), &["-c", "user.name=Ann Example", "-c", "user.email=ann@example.org", "commit", "-q", "-m", "Code."]);
         let f = "http://example.org/data/project/p/file/a.rs/fn/f";
@@ -654,12 +656,16 @@ mod tests {
         let lines: Vec<serde_json::Value> = out.jsonl.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let got: Vec<(&str, &str)> = lines.iter().filter(|l| l["type"] == "Mention").map(|l| (l["text"].as_str().unwrap(), l["mentions"].as_str().or(l["unlinkedBecause"].as_str()).unwrap())).collect();
         let param = format!("{f}/param/0");
-        assert_eq!(got, [("f", f), ("g", "NoMatch"), ("n", param.as_str()), ("pkg.m", "https://ontosys.io/id/p/file/pkg/m.py")], "`n` is f's parameter: the doc documents f");
+        let json = "https://ontosys.io/id/p/file/conf/x.json";
+        assert_eq!(got, [("f", f), ("g", "NoMatch"), ("n", param.as_str()), ("pkg.m", "https://ontosys.io/id/p/file/pkg/m.py"), ("conf/x.json:2", json), ("conf/gone.json", "NoMatch")], "`n` is f's parameter: the doc documents f");
+        let path = lines.iter().find(|l| l["text"] == "conf/x.json:2").unwrap();
+        assert_eq!((&path["mentionsLine"], &path["mentionsEndLine"]), (&serde_json::json!(2), &serde_json::json!(2)));
+        assert!(lines.iter().any(|l| l["type"] == "TextFile" && l["id"] == json), "a path's file the graph does not hold is written as a TextFile");
         let m = &out.meta;
-        assert_eq!((m.mentions_found, m.mentions_kept, m.mentions_linked, m.islands, m.failed.values().sum::<usize>()), (4, 4, 3, 0, 0), "{:?}", m.first_failures);
-        assert_eq!((m.verified.get("mentionSpans"), m.verified.get("mentions"), m.verified.get("unlinkedBecause").is_some()), (Some(&4), Some(&3), true));
+        assert_eq!((m.mentions_found, m.mentions_kept, m.mentions_linked, m.islands, m.failed.values().sum::<usize>()), (6, 6, 4, 0, 0), "{:?}", m.first_failures);
+        assert_eq!((m.verified.get("mentionSpans"), m.verified.get("mentions"), m.verified.get("unlinkedBecause").is_some()), (Some(&6), Some(&4), true));
         let read_node = out.jsonl.lines().last().unwrap();
-        assert!(read_node.contains("\"sectionsKept\":0,\"mentionsFound\":4,\"mentionsKept\":4,\"mentionsLinked\":3"), "{read_node}");
+        assert!(read_node.contains("\"sectionsKept\":0,\"mentionsFound\":6,\"mentionsKept\":6,\"mentionsLinked\":4"), "{read_node}");
     }
 
     #[test]

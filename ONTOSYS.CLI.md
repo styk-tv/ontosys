@@ -87,8 +87,10 @@ A name a comment writes in backticks is a `Mention` line after the comment's, at
 (`` `total` ``) links (`mentions`) only when exactly one thing in the comment's own file has it; a qualified one
 (`` `Order.total` ``, `` `shop.orders.total` ``) when exactly one thing anywhere does, as an owner's member or a Python
 module path. In a function's doc or body, a bare name that is one of its parameters names that parameter and nothing
-else, as the language reads it; `` `self.total` `` still names the member. More than one is `AmbiguousMention`, with
-`candidateCount`; none is `NoMatch`.
+else, as the language reads it; `` `self.total` `` still names the member. A path, in backticks or plain text
+(`orders/total.py:12`), links the built commit's file with that path from the root, and `:12` or `:12-20` after it is
+`mentionsLine` and `mentionsEndLine`; a URL is no path. More than one is `AmbiguousMention`, with `candidateCount`;
+none is `NoMatch`.
 
 The history is in the same file. A commit, by one person with another as co-author, is one line:
 

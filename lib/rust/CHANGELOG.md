@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.21.3 — narratives: comments name files
+
+- A path a comment writes, in backticks or in plain text, is a mention too:
+  linked to the built commit's file with that path, and a line or a range
+  of lines after it is recorded. A URL is no path. Paths are found and
+  resolved again by a separate reading before they are written.
+
 ## 0.21.2 — narratives: comments name the code
 
 - A name a comment writes in backticks is a mention: linked to what it

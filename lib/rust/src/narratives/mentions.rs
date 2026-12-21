@@ -13,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(crate) const LITERALS: [&str; 14] = ["None", "True", "False", "null", "nil", "true", "false", "undefined", "NaN", "self", "Self", "cls", "this", "super"];
 
 /// How a mention is written.
-#[allow(dead_code)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Written {
     /// A name's segments, and whether a receiver before them was dropped.
@@ -31,9 +30,10 @@ pub(crate) struct Found {
     pub written: Written,
 }
 
-/// The names a text writes in code spans: one or two backticks, closed on
-/// the same line by as many; a run of three or more opens nothing. Lines in
-/// a fenced block hold none.
+/// The names and paths a text writes, in text order: a code span (one or
+/// two backticks, closed on the same line by as many; a run of three or
+/// more opens nothing) that holds a name or is wholly a path, and a path in
+/// plain text. Lines in a fenced block hold none.
 pub(crate) fn scan(text: &str) -> Vec<Found> {
     let mut out = Vec::new();
     let mut fence: Option<(u8, usize)> = None;
@@ -54,16 +54,67 @@ pub(crate) fn scan(text: &str) -> Vec<Found> {
             fence = Some((c, n));
             continue;
         }
-        for (s, e) in code_spans(line.as_bytes()) {
+        let spans = code_spans(line.as_bytes());
+        let mut found = Vec::new();
+        for &(s, e) in &spans {
             let raw = &line[s..e];
             let content = raw.trim();
             let start = at + s + (raw.len() - raw.trim_start().len());
-            if let Some(written) = name_of(content) {
-                out.push(Found { start, end: start + content.len(), written });
+            let path = path_at(content.as_bytes(), 0).filter(|&(end, _)| end == content.len()).map(|(_, w)| w);
+            if let Some(written) = path.or_else(|| name_of(content)) {
+                found.push(Found { start, end: start + content.len(), written });
+            }
+        }
+        let b = line.as_bytes();
+        for i in 0..b.len() {
+            let opens = path_byte(b[i]) && (i == 0 || !path_byte(b[i - 1]) && !matches!(b[i - 1], b':' | b'@'));
+            if !opens || spans.iter().any(|&(s, e)| (s..e).contains(&i)) {
+                continue;
+            }
+            if let Some((end, written)) = path_at(b, i) {
+                found.push(Found { start: at + i, end: at + end, written });
+            }
+        }
+        found.sort_by_key(|f| f.start);
+        out.extend(found);
+    }
+    out
+}
+
+/// The bytes a path is made of.
+fn path_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'/' | b'+' | b'-')
+}
+
+/// The path whose run starts at `i`, and where it ends: the run of path
+/// bytes, trailing `.` dropped, with a `/`, not starting `//`, and a final
+/// `.` extension of letters and digits; then `:<n>` or `:<n>-<m>` (n at least
+/// 1, m at least n) for its lines.
+fn path_at(b: &[u8], i: usize) -> Option<(usize, Written)> {
+    let run = b[i..].iter().take_while(|&&c| path_byte(c)).count();
+    let path = std::str::from_utf8(&b[i..i + run]).ok()?.trim_end_matches('.');
+    let last = &path[path.rfind('/')? + 1..];
+    let ext = &last[last.rfind('.')? + 1..];
+    if path.starts_with("//") || ext.is_empty() || !ext.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut end = i + path.len();
+    let number = |from: usize| -> Option<(usize, usize)> {
+        let n = b.get(from..)?.iter().take_while(|c| c.is_ascii_digit()).count();
+        Some((std::str::from_utf8(&b[from..from + n]).ok()?.parse().ok()?, from + n))
+    };
+    let mut lines = None;
+    if b.get(end) == Some(&b':') {
+        if let Some((first, after)) = number(end + 1).filter(|&(n, _)| n >= 1) {
+            let range = (b.get(after) == Some(&b'-')).then(|| number(after + 1)).flatten();
+            match range {
+                Some((last, to)) if last >= first => (lines, end) = (Some((first, last)), to),
+                Some(_) => {}
+                None => (lines, end) = (Some((first, first)), after),
             }
         }
     }
-    out
+    Some((end, Written::Path { path: path.to_string(), lines }))
 }
 
 /// The bytes a comment's markers and indent are made of, before a fence.
@@ -225,13 +276,16 @@ impl<'f> Index<'f> {
     /// `Owner.member` anywhere and as a module path; more as a module path
     /// only. A commit's candidates are kept to its touched files.
     pub(crate) fn resolve(&self, scope: &Scope, w: &Written) -> Resolved {
-        let Written::Name { segs, receiver } = w else { return Resolved::NoMatch };
         let touched = match scope {
             Scope::Touched(None) => return Resolved::NoScope,
             Scope::Touched(Some(t)) => Some(*t),
             _ => None,
         };
         let keep = |path: &str| touched.is_none_or(|t| t.contains(path));
+        let (segs, receiver) = match w {
+            Written::Name { segs, receiver } => (segs, receiver),
+            Written::Path { path, .. } => return self.files.get_key_value(path.as_str()).filter(|(p, _)| keep(p)).map_or(Resolved::NoMatch, |(_, iri)| Resolved::One(iri.clone())),
+        };
         let named = |label: &str| self.names.get(label).into_iter().flatten().filter(|c| keep(c.path));
         let mut found: BTreeSet<&str> = BTreeSet::new();
         match &segs[..] {
@@ -309,7 +363,11 @@ pub(crate) fn mentions(of: &str, text: &str, scope: &Scope, index: &Index, chang
         .into_iter()
         .enumerate()
         .map(|(i, f)| {
-            let mut m = Mention { iri: format!("{of}/mention/{}", i + 1), text: text[f.start..f.end].to_string(), start: f.start, end: f.end, target: None, unlinked: None, candidates: None, lines: None, resolved_at: None };
+            let lines = match f.written {
+                Written::Path { lines, .. } => lines,
+                Written::Name { .. } => None,
+            };
+            let mut m = Mention { iri: format!("{of}/mention/{}", i + 1), text: text[f.start..f.end].to_string(), start: f.start, end: f.end, target: None, unlinked: None, candidates: None, lines, resolved_at: None };
             if changed {
                 m.unlinked = Some(Reason::FileChangedSinceCommit);
                 return m;
@@ -368,6 +426,52 @@ pub(crate) mod tests {
     #[test]
     fn a_person_token_is_no_mention() {
         assert!(scan("By [person:0123456789abcdef] and `[person:0123456789abcdef]`.").is_empty());
+    }
+
+    /// Texts with paths, URLs and names, read by the scanner here and by the
+    /// checker's own reading in `mentions_check`.
+    pub(crate) const PATH_TEXTS: [&str; 5] = [
+        "See src/a.rs:12, docs/x.md:3-5 and (lib/b.py).",
+        "Ends a/b.py. Not src/, a/b, a.rs, x/y.c-d or a/b.; a/b.rs:0, c/d.rs:5-2 and e/f.rs:7-x.",
+        "https://example.org/a/b.py and http://x/y.md, `file:///a/b.c`, me@host/a.b and //a/b.c",
+        "`a.b` then `src/a.rs`, `src/a.rs:2` and x/y.rs; `cat a/b.rs` is code.",
+        "```\nin/a.rs\n```\nout/b.rs",
+    ];
+
+    /// Each path a text writes: its span's text, the path and its lines.
+    fn paths(text: &str) -> Vec<(&str, String, Option<(usize, usize)>)> {
+        scan(text)
+            .into_iter()
+            .map(|f| {
+                let Written::Path { path, lines } = f.written else { panic!("{:?} is no path", &text[f.start..f.end]) };
+                (&text[f.start..f.end], path, lines)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plain_text_paths_and_lines() {
+        let p = |s: &str, path: &str, lines: Option<(usize, usize)>| (s.to_string(), path.to_string(), lines);
+        let got = |text: &str| paths(text).into_iter().map(|(s, path, lines)| (s.to_string(), path, lines)).collect::<Vec<_>>();
+        assert_eq!(got(PATH_TEXTS[0]), [p("src/a.rs:12", "src/a.rs", Some((12, 12))), p("docs/x.md:3-5", "docs/x.md", Some((3, 5))), p("lib/b.py", "lib/b.py", None)]);
+        assert_eq!(got(PATH_TEXTS[1]), [p("a/b.py", "a/b.py", None), p("a/b.rs", "a/b.rs", None), p("c/d.rs", "c/d.rs", None), p("e/f.rs:7", "e/f.rs", Some((7, 7)))], "trailing dots dropped; no extension of letters and digits, no path; a line is 1 or more, a range never falls");
+        assert_eq!(got(PATH_TEXTS[4]), [p("out/b.rs", "out/b.rs", None)], "a fenced block holds none");
+    }
+
+    #[test]
+    fn a_url_is_not_a_path_mention() {
+        assert!(scan(PATH_TEXTS[2]).is_empty());
+    }
+
+    #[test]
+    fn a_code_span_path_is_a_path() {
+        let text = PATH_TEXTS[3];
+        let found = scan(text);
+        let spans: Vec<&str> = found.iter().map(|f| &text[f.start..f.end]).collect();
+        assert_eq!(spans, ["a.b", "src/a.rs", "src/a.rs:2", "x/y.rs"], "in text order, a span that is not wholly a path is no path");
+        assert_eq!(found[1].written, Written::Path { path: "src/a.rs".into(), lines: None });
+        assert_eq!(found[2].written, Written::Path { path: "src/a.rs".into(), lines: Some((2, 2)) });
+        assert!(matches!(found[0].written, Written::Name { .. }));
     }
 
     pub(crate) fn entity(file: &str, label: &str, line: usize, ty: &str, owner: Option<&str>) -> Entity {
@@ -483,6 +587,23 @@ pub(crate) mod tests {
         let got: Vec<(&str, Option<&str>)> = m.iter().map(|m| (m.text.as_str(), m.target.as_deref())).collect();
         let param = format!("{search}/param/2");
         assert_eq!(got, [("start", Some(param.as_str())), ("start()", Some(param.as_str())), ("self.start", Some("f:a.rs/Field/start~2")), ("Found.start", Some("f:a.rs/Field/start~2"))], "a receiver names no parameter");
+    }
+
+    #[test]
+    fn a_path_resolves_only_to_a_file_of_the_built_commit() {
+        let (g, mut files) = graph(&[("src/a.rs", &[("main", 1, "Function", None)])]);
+        files.insert("docs/guide.md".into(), "t:docs/guide.md".into());
+        let index = Index::new(&g, &files);
+        let m = mentions("n:1", "See src/a.rs:2, docs/guide.md, src/gone.rs and src/; also `./src/a.rs`.", &Scope::File("x.rs", &[]), &index, false);
+        let got: Vec<(&str, Option<&str>, Option<Reason>, Option<(usize, usize)>)> = m.iter().map(|m| (m.text.as_str(), m.target.as_deref(), m.unlinked, m.lines)).collect();
+        assert_eq!(got, [
+            ("src/a.rs:2", Some("f:src/a.rs"), None, Some((2, 2))),
+            ("docs/guide.md", Some("t:docs/guide.md"), None, None),
+            ("src/gone.rs", None, Some(Reason::NoMatch), None),
+            ("./src/a.rs", None, Some(Reason::NoMatch), None),
+        ], "the exact path from the root, the graph's File or a TextFile; a file not in the built commit is none");
+        let touched: BTreeSet<String> = ["docs/guide.md".to_string()].into();
+        assert_eq!(index.resolve(&Scope::Touched(Some(&touched)), &Written::Path { path: "src/a.rs".into(), lines: None }), Resolved::NoMatch, "a commit's paths are kept to its touched files");
     }
 
     #[test]
