@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.7 — the site on every package page
+
+- npm, PyPI and crates.io name https://ontosys.io as the homepage, beside the
+  repository and its issues, with more keywords, PyPI classifiers, and docs.rs
+  documenting every feature.
+
 ## 0.22.6 — a build as one HDT file
 
 - `ontosys export --format hdt` writes every triple a build holds as one HDT

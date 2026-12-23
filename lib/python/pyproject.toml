@@ -11,10 +11,30 @@ license-files = ["LICENSE"]
 authors = [{ name = "Peter Styk" }]
 requires-python = ">=3.11"
 dynamic = ["version"]
+keywords = [
+    "rdf", "sparql", "code-graph", "knowledge-graph", "code-analysis", "static-analysis", "call-graph",
+    "complexity", "tree-sitter", "ontology", "semantic-web", "linked-data", "hdt",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Typing :: Typed",
+]
 
 [project.urls]
-Homepage = "https://github.com/styk-tv/ontosys"
+Homepage = "https://ontosys.io"
+Documentation = "https://github.com/styk-tv/ontosys/blob/main/lib/python/README.md"
 Repository = "https://github.com/styk-tv/ontosys"
+Issues = "https://github.com/styk-tv/ontosys/issues"
 Changelog = "https://github.com/styk-tv/ontosys/blob/main/lib/rust/CHANGELOG.md"
 Author = "https://styk.tv"
 

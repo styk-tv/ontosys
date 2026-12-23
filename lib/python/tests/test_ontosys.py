@@ -2,7 +2,7 @@
 build a build's files, which answer SPARQL with each IRI's label; a build loaded once answers each question as `query`
 does, and so does its HDT file; what is not a repository, a build or HDT is refused."""
 
-from importlib.metadata import version
+from importlib.metadata import metadata, version
 from pathlib import Path
 
 import pytest
@@ -40,6 +40,13 @@ SHOP = {
 
 def test_the_version_is_the_packages():
     assert ontosys.__version__ == version("ontosys")
+
+
+def test_the_packages_homepage_is_the_site_beside_its_repository_and_issues():
+    urls = dict(u.split(", ", 1) for u in metadata("ontosys").get_all("Project-URL"))
+    assert urls["Homepage"] == "https://ontosys.io"
+    assert urls["Repository"] == "https://github.com/styk-tv/ontosys"
+    assert urls["Issues"] == "https://github.com/styk-tv/ontosys/issues"
 
 
 def test_a_select_names_its_rows_iris_by_their_labels_across_the_builds_files():

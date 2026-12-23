@@ -6,11 +6,11 @@ members = ["lib/rust", "cli", "web"]
 default-members = ["lib/rust", "cli"]
 
 [workspace.package]
-version = "0.22.6"
+version = "0.22.7"
 edition = "2021"
 license = "MIT"
 authors = ["Peter Styk"]
-homepage = "https://styk.tv"
+homepage = "https://ontosys.io"
 repository = "https://github.com/styk-tv/ontosys"
 
 # Tuned for a small single-file release binary that still builds fast in CI.

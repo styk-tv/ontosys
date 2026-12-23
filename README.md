@@ -1,5 +1,6 @@
 # ontosys
 
+[![site: ontosys.io](https://img.shields.io/badge/site-ontosys.io-0b7285.svg)](https://ontosys.io)
 [![crates.io](https://img.shields.io/crates/v/ontosys.svg?logo=rust)](https://crates.io/crates/ontosys)
 [![npm](https://img.shields.io/npm/v/ontosys.svg?logo=npm)](https://www.npmjs.com/package/ontosys)
 [![PyPI](https://img.shields.io/pypi/v/ontosys.svg?logo=pypi&logoColor=white)](https://pypi.org/project/ontosys/)

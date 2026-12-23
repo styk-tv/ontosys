@@ -6,16 +6,21 @@ license.workspace = true
 authors.workspace = true
 homepage.workspace = true
 repository.workspace = true
-description = "Multi-language code knowledge graph system - extracts semantic information from repositories into RDF"
+description = "A repository's code as a graph of what it does: calls, callers, loop depth, growth, and what comments, documents and commits say about it, as RDF asked in SPARQL."
 readme = "../../README.md"
-keywords = ["rdf", "knowledge-graph", "ast", "code-analysis", "ontology"]
-categories = ["development-tools"]
+documentation = "https://docs.rs/ontosys"
+keywords = ["rdf", "sparql", "knowledge-graph", "code-analysis", "tree-sitter"]
+categories = ["development-tools", "wasm"]
 # The release-binary installer is not part of the library.
 exclude = ["install.sh"]
 
+# docs.rs documents every feature, so the `hdt` module is on its pages.
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
-# NOTE: C is parsed with tree-sitter (src/lang_c/); Rust/Python/TypeScript are
-# still line-based (src/parser/). RDF is emitted by hand (src/ontology/triples.rs).
+# NOTE: every language is parsed with its tree-sitter grammar (src/lang_c/,
+# src/parser/). RDF is emitted by hand (src/ontology/triples.rs).
 # Re-add a crate in the same commit that first uses it.
 
 # Serialization

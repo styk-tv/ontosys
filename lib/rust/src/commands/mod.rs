@@ -149,6 +149,13 @@ impl std::str::FromStr for Language {
 mod tests {
     use super::*;
 
+    /// crates.io shows these: the site, then the repository.
+    #[test]
+    fn the_crates_homepage_is_the_site_and_its_repository_is_github() {
+        assert_eq!(env!("CARGO_PKG_HOMEPAGE"), "https://ontosys.io");
+        assert_eq!(env!("CARGO_PKG_REPOSITORY"), "https://github.com/styk-tv/ontosys");
+    }
+
     #[test]
     fn go_is_a_language_by_extension_and_by_name() {
         assert_eq!(Language::from_extension("go"), Some(Language::Go));
