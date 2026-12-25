@@ -68,8 +68,10 @@ fn counts_datatypes_and_node_kinds() {
     assert_eq!(found(&r).len(), 3, "a language string, an IRI and an integer are not xsd:string: {:?}", found(&r));
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype rdf:langString ] .", ":a :p \"y\"@en .");
     assert_eq!(r.verdict(), Verdict::Conforms);
-    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype xsd:date ] .", ":a :p \"2026-12-25\"^^xsd:date .");
-    assert_eq!(unread(&r), ["<a> sh:Datatype: the text of a <http://www.w3.org/2001/XMLSchema#date> literal is not checked"]);
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype xsd:date ] .", ":a :p \"2026-12-25\"^^xsd:date , \"2026-02-29\"^^xsd:date .");
+    assert_eq!(found(&r), ["<a> sh:Datatype \"2026-02-29\"^^<http://www.w3.org/2001/XMLSchema#date>"], "a day its month does not have");
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype xsd:duration ] .", ":a :p \"P1D\"^^xsd:duration .");
+    assert_eq!(unread(&r), ["<a> sh:Datatype: the text of a <http://www.w3.org/2001/XMLSchema#duration> literal is not checked"]);
     assert_eq!(r.verdict(), Verdict::Unevaluated);
 
     let data = ":a :p :b , _:x , \"l\" .";
@@ -130,6 +132,18 @@ fn ranges_compare_exactly_by_fastwsp_and_never_round() {
     assert_eq!(found(&r), ["<a> sh:MinExclusive \"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive 2 ] .", ":a :p 2.5e0 .");
     assert_eq!(unread(&r), ["<a> sh:MinInclusive: xsd:double values are rounded and are not compared"]);
+    // a string bound orders strings by code point, and no number
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive \"b\" ] .", ":a :p \"c\" , \"a\" , 3 .");
+    assert_eq!(found(&r), ["<a> sh:MinInclusive \"3\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<a> sh:MinInclusive \"a\""]);
+    // W3C's minInclusive-002: no order within 14 hours where one has a timezone and the other none
+    let r = check(
+        ":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive \"2002-10-10T12:00:00-05:00\"^^xsd:dateTime ] .",
+        ":a :p \"2002-10-10T12:00:00-05:00\"^^xsd:dateTime , \"2002-10-10T12:00:01-05:00\"^^xsd:dateTime , \"2002-10-09T12:00:00-05:00\"^^xsd:dateTime , \"2002-10-10T12:00:00\"^^xsd:dateTime , :b .",
+    );
+    let mut got = found(&r);
+    got.sort();
+    assert_eq!(got.len(), 3, "a day before, the one without a timezone, and the IRI: {got:?}");
+    assert!(got[0].contains("2002-10-09T12:00:00-05:00") && got[1].contains("2002-10-10T12:00:00\"") && got[2].ends_with("<b>"), "{got:?}");
 }
 
 #[test]

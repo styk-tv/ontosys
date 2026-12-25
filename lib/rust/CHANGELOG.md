@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.14 — dates and times
+
+- `sh:datatype` checks the texts of XSD's nine date and time types
+  (`xsd:dateTime`, `xsd:dateTimeStamp`, `xsd:date`, `xsd:time` and the `g`
+  types) by XSD 1.1's patterns and the days of each month, and `rdf:HTML`,
+  whose lexical space is every string. Before, each was unevaluated.
+- The four ranges, `sh:lessThan` and `sh:lessThanOrEquals` order
+  `xsd:dateTime` by XSD's partial order, with oxsdatatypes. A bound may now
+  be a string or a boolean too.
+- Values of two datatypes that no SPARQL operator compares, such as a date and
+  a number, are a result, not unevaluated.
+
 ## 0.22.13 — patterns with digits, subtraction and flags
 
 - `sh:pattern` reads `\d` and `\D` (Unicode 17.0's decimal digits, carried as

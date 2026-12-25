@@ -38,6 +38,7 @@ mod graph;
 mod ir;
 mod number;
 mod regex;
+mod time;
 mod unicode;
 #[cfg(test)]
 mod tests;

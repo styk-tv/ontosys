@@ -748,7 +748,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ontosys"
-version = "0.22.13"
+version = "0.22.14"
 dependencies = [
  "anyhow",
  "fastwsp",
@@ -758,6 +758,7 @@ dependencies = [
  "jiff",
  "libc",
  "oxigraph",
+ "oxsdatatypes",
  "rayon",
  "serde",
  "serde_json",
@@ -774,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-py"
-version = "0.22.13"
+version = "0.22.14"
 dependencies = [
  "anyhow",
  "ontosys",
