@@ -57,3 +57,25 @@ fn with_no_build_there_is_nothing_to_check() {
     let out = validate(&dir, &[]);
     assert!(!out.status.success() && said(&out).contains("No graph at"), "{}", said(&out));
 }
+
+#[test]
+fn the_caller_names_the_severities_that_break_conformance() {
+    let dir = std::env::temp_dir().join(format!("ontosys-validate-disallow-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    // W3C's conformance-disallows-001: a warning, and only violations break conformance
+    fs::write(dir.join("shapes.ttl"), "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://e/S> sh:targetNode <http://e/a> ; sh:severity sh:Warning ; sh:nodeKind sh:Literal .\n").unwrap();
+    fs::write(dir.join("data.nt"), "<http://e/a> <http://e/p> \"1\" .\n").unwrap();
+    let out = validate(&dir, &["data.nt", "--shapes", "shapes.ttl"]);
+    assert!(!out.status.success() && said(&out).contains("Does not conform: 1 results"), "{}", said(&out));
+    let out = validate(&dir, &["data.nt", "--shapes", "shapes.ttl", "--disallow", "sh:Violation", "--out", "report.ttl"]);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(said(&out).contains("conformance is broken only by: sh:Violation"), "{}", said(&out));
+    let report = fs::read_to_string(dir.join("report.ttl")).unwrap();
+    assert!(report.contains("<http://www.w3.org/ns/shacl#conformanceDisallows> <http://www.w3.org/ns/shacl#Violation> ."), "{report}");
+    // a bare name and a full IRI name SHACL's severities too; a text that is no IRI is refused
+    let out = validate(&dir, &["data.nt", "--shapes", "shapes.ttl", "--disallow", "Violation", "--disallow", "http://www.w3.org/ns/shacl#Info"]);
+    assert!(out.status.success(), "{}", said(&out));
+    let out = validate(&dir, &["data.nt", "--shapes", "shapes.ttl", "--disallow", "a b"]);
+    assert!(!out.status.success() && said(&out).contains("--disallow a b: not an IRI"), "{}", said(&out));
+    fs::remove_dir_all(&dir).unwrap();
+}

@@ -335,7 +335,7 @@ fn class_rules_past_fastwsps_limit_leave_the_classes_unevaluated() {
     let data = format!("{PREFIXES}:Dog rdfs:subClassOf :Animal . :rex a :Dog . :a :p :rex .");
     let (s, d) = (Shapes::read_turtle(&[&shapes]).unwrap(), Data::read_turtle(&[&data]).unwrap());
     assert_eq!(validate(&s, &d).verdict(), Verdict::Conforms, "within the limit");
-    let r = super::validate_within(&s, &d, 2);
+    let r = super::validate_within(&s, &d, 2, &DISALLOWED);
     let why = "1 rdfs:subClassOf rules are past fastwsp's 2 atom occurrences: the classes are not closed";
     assert_eq!(unread(&r), [format!("- -: {why}"), format!("<a> sh:Class: {why}")]);
     assert_eq!(r.verdict(), Verdict::Unevaluated);
@@ -773,7 +773,7 @@ fn single_lines_subsets_some_values_and_root_classes() {
     let many: String = (0..40).map(|i| format!(":C{i} rdfs:subClassOf :C{} . ", i + 1)).collect();
     let r = Shapes::read_turtle(&[&format!("{PREFIXES}:S sh:rootClass :Top ; sh:targetNode :C0 .")]).unwrap();
     let d = Data::read_turtle(&[&format!("{PREFIXES}{many}")]).unwrap();
-    let report = validate_within(&r, &d, 8);
+    let report = validate_within(&r, &d, 8, &DISALLOWED);
     assert!(report.unevaluated().iter().any(|u| u.reason.contains("past fastwsp's 8 atom occurrences")), "{:?}", report.unevaluated());
 }
 
@@ -890,4 +890,33 @@ fn node_kinds_may_be_a_list_any_of_which_will_do() {
         let r = check(&format!(":S sh:targetNode :a ; sh:nodeKind {c} ."), ":a :p 1 .");
         assert!(unread(&r)[0].contains(why), "{c}: {:?}", unread(&r));
     }
+}
+
+#[test]
+fn a_callers_disallowed_set_decides_conformance_everywhere_and_is_reported() {
+    let s = |t: &str| Shapes::read_turtle(&[&format!("{PREFIXES}{t}")]).unwrap();
+    let d = Data::read_turtle(&[&format!("{PREFIXES}:a :p 1 .")]).unwrap();
+    let warning = s(":S sh:targetNode :a ; sh:severity sh:Warning ; sh:nodeKind sh:Literal .");
+    let violation = format!("{SH}Violation");
+    // W3C's conformance-disallows-001
+    let r = validate_disallowing(&warning, &d, &[&violation]).unwrap();
+    assert_eq!((r.results().len(), r.verdict()), (1, Verdict::Conforms));
+    assert!(r.turtle().contains(&format!("<{SH}conformanceDisallows> <{violation}> .")), "{}", r.turtle());
+    assert!(r.text(5).contains("conformance is broken only by: sh:Violation"), "{}", r.text(5));
+    assert_eq!(r.json()["conformanceDisallows"], serde_json::json!([violation]));
+    assert_eq!(r.disallowed(), [violation.as_str()]);
+    // the default set, however given, is never named
+    let r = validate(&warning, &d);
+    assert_eq!(r.verdict(), Verdict::Violated);
+    assert!(!r.turtle().contains("conformanceDisallows") && !r.text(5).contains("broken only by"));
+    let shuffled = [DISALLOWED[2], DISALLOWED[0], DISALLOWED[1], DISALLOWED[0]];
+    assert!(!validate_disallowing(&warning, &d, &shuffled).unwrap().turtle().contains("conformanceDisallows"));
+    let other = [DISALLOWED[0], DISALLOWED[1], "http://www.w3.org/ns/shacl#Debug"];
+    assert!(validate_disallowing(&warning, &d, &other).unwrap().turtle().contains("conformanceDisallows"), "three, but not the default three");
+    // nested checks use the same set: a warning inside sh:not no longer fails it
+    let nested = s(":S sh:targetNode :a ; sh:not [ sh:severity sh:Warning ; sh:nodeKind sh:Literal ] .");
+    assert_eq!(validate(&nested, &d).verdict(), Verdict::Conforms);
+    assert_eq!(validate_disallowing(&nested, &d, &[&violation]).unwrap().verdict(), Verdict::Violated);
+    // a set with nothing in it cannot be reported, so it is refused
+    assert!(validate_disallowing(&warning, &d, &[]).unwrap_err().to_string().contains("needs at least one severity"));
 }

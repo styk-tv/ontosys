@@ -11,7 +11,7 @@ use oxigraph::model::{NamedNode, Term};
 use super::graph::Graph;
 use super::ir::{Allowed, Bound, Component, NodeKind, Pair, Path, Shape, Target, Walk};
 use super::number::{self, Compared};
-use super::{regex, DISALLOWED, RDF, RDFS, SH};
+use super::{regex, RDF, RDFS, SH};
 
 /// Whether a node conforms to a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,8 @@ pub struct Engine<'a> {
     rules: Vec<(Vec<u32>, u32)>,
     supers: HashMap<u32, Result<BTreeSet<u32>, String>>,
     stack: Vec<(usize, u32)>,
+    /// The severities whose results break conformance.
+    disallowed: &'a BTreeSet<String>,
     /// `sh:uniqueValuesFor`'s keys, by shape and properties, computed once.
     keys: HashMap<(usize, Vec<NamedNode>), Rc<Result<Keys, String>>>,
     /// The most atom occurrences the class rules may hold: fastwsp's own
@@ -81,7 +83,7 @@ pub struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(shapes: &'a [Shape], g: &'a Graph, limit: usize) -> Engine<'a> {
+    pub fn new(shapes: &'a [Shape], g: &'a Graph, limit: usize, disallowed: &'a BTreeSet<String>) -> Engine<'a> {
         let mut e = Engine {
             shapes,
             g,
@@ -93,6 +95,7 @@ impl<'a> Engine<'a> {
             rules: Vec::new(),
             supers: HashMap::new(),
             stack: Vec::new(),
+            disallowed,
             keys: HashMap::new(),
             limit,
             checks: 0,
@@ -445,11 +448,11 @@ impl<'a> Engine<'a> {
     }
 
     /// Whether `v` conforms to shape `si`: no result of a disallowed
-    /// severity, as for the report, and nothing unevaluated.
+    /// severity, the report's set, and nothing unevaluated.
     fn conforms(&mut self, si: usize, v: u32) -> Tri {
         let mut inner = Sink::default();
         self.validate(si, v, &mut inner);
-        if inner.found.iter().any(|f| DISALLOWED.contains(&self.shapes[f.shape].severity.as_str())) {
+        if inner.found.iter().any(|f| self.disallowed.contains(self.shapes[f.shape].severity.as_str())) {
             Tri::No
         } else if !inner.unread.is_empty() {
             Tri::Unknown

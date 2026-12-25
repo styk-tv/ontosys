@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.22.19 — the caller's conformance-disallow set
+
+- `ontosys validate --disallow SEVERITY` (repeatable) and
+  `shapes::validate_disallowing` name the severities whose results break
+  conformance, in place of SHACL 1.2's default set. The set holds for nested
+  checks too, and the W3C report names it by `sh:conformanceDisallows`. The
+  JSON report lists the set used.
+
 ## 0.22.18 — where targets, unique values and lists of node kinds
 
 - `sh:targetWhere` is evaluated: a shape targets every node of the data that

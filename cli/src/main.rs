@@ -215,6 +215,12 @@ enum Commands {
         /// Also write the report as JSON
         #[arg(long)]
         json: Option<PathBuf>,
+
+        /// A severity whose results break conformance, repeatable, in place of
+        /// SHACL 1.2's default set (sh:Violation, sh:Warning, sh:Info):
+        /// `sh:Violation`, `Violation` or a full IRI
+        #[arg(long, value_name = "SEVERITY")]
+        disallow: Vec<String>,
     },
 
     /// Read every .ontosys/ under the roots into a private ledger, read-only;
@@ -283,7 +289,7 @@ fn main() -> anyhow::Result<()> {
             cmd::impact::run(&old, &new, hops, max, history.then_some(history_commits), meaning, out, json)
         }
         Commands::Claims { out, json, all } => cmd::meaning::run_claims(&repo_path, json, out, all),
-        Commands::Validate { files, shapes, out, json } => cmd::validate::run(&repo_path, &shapes, &files, out, json),
+        Commands::Validate { files, shapes, out, json, disallow } => cmd::validate::run(&repo_path, &shapes, &files, out, json, &disallow),
         Commands::Survey { roots, depth, report, rebuild, ledger } => {
             cmd::survey::run(roots, depth, report, rebuild, ledger)
         }

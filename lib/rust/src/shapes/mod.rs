@@ -43,6 +43,7 @@ mod unicode;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use oxigraph::io::RdfFormat;
@@ -136,8 +137,8 @@ pub const DISALLOWED: [&str; 3] = ["http://www.w3.org/ns/shacl#Violation", "http
 /// What a check found, as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// No result of a [disallowed](DISALLOWED) severity, and nothing
-    /// unevaluated.
+    /// No result of a disallowed severity ([`DISALLOWED`], or the caller's
+    /// set), and nothing unevaluated.
     Conforms,
     /// At least one result of a disallowed severity.
     Violated,
@@ -208,24 +209,41 @@ pub struct Report {
     pub closures: usize,
     results: Vec<Finding>,
     unevaluated: Vec<Unevaluated>,
+    /// The severities whose results break conformance.
+    disallowed: BTreeSet<String>,
 }
 
 /// Every shape on every node it targets.
 pub fn validate(shapes: &Shapes, data: &Data) -> Report {
-    validate_within(shapes, data, MAX_RULE_OCCURRENCES)
+    validate_within(shapes, data, MAX_RULE_OCCURRENCES, &DISALLOWED)
 }
 
-/// [`validate`], with the class rules held to `limit` atom occurrences.
-pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Report {
+/// [`validate`], with the caller's conformance-disallow set in place of
+/// SHACL 1.2's default: the severities (IRIs) whose results break
+/// conformance, in the report and in every nested check (`sh:node`,
+/// `sh:not`, conditions and the rest). The report names the set by
+/// `sh:conformanceDisallows` when it is not the default. An empty set is
+/// refused: a report that names none means the default.
+pub fn validate_disallowing(shapes: &Shapes, data: &Data, disallowed: &[&str]) -> anyhow::Result<Report> {
+    if disallowed.is_empty() {
+        anyhow::bail!("a conformance-disallow set needs at least one severity: a report that names none means the default set");
+    }
+    Ok(validate_within(shapes, data, MAX_RULE_OCCURRENCES, disallowed))
+}
+
+/// [`validate`], with the class rules held to `limit` atom occurrences and
+/// the severities `disallowed` breaking conformance.
+pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize, disallowed: &[&str]) -> Report {
+    let disallowed: BTreeSet<String> = disallowed.iter().map(|d| d.to_string()).collect();
     if !shapes.refusals.is_empty() {
         let unevaluated = shapes
             .refusals
             .iter()
             .map(|reason| Unevaluated { focus: None, shape: "(the shapes graph)".to_string(), component: None, reason: reason.clone(), source: String::new() })
             .collect();
-        return Report { shapes: shapes.len(), triples: data.triples(), checks: 0, closures: 0, results: Vec::new(), unevaluated };
+        return Report { shapes: shapes.len(), triples: data.triples(), checks: 0, closures: 0, results: Vec::new(), unevaluated, disallowed };
     }
-    let mut engine = engine::Engine::new(&shapes.shapes, &data.graph, limit);
+    let mut engine = engine::Engine::new(&shapes.shapes, &data.graph, limit, &disallowed);
     let mut sink = engine::Sink::default();
     engine.run(&mut sink);
     let source = |si: usize| match &shapes.shapes[si].node {
@@ -271,7 +289,8 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Rep
     unevaluated.extend(unread_shape_names(shapes, data));
     unevaluated.sort();
     unevaluated.dedup();
-    Report { shapes: shapes.len(), triples: data.triples(), checks: engine.checks, closures: engine.closures, results, unevaluated }
+    let (checks, closures) = (engine.checks, engine.closures);
+    Report { shapes: shapes.len(), triples: data.triples(), checks, closures, results, unevaluated, disallowed }
 }
 
 /// The nodes the data names by `sh:shape` a shape that was not read: the
@@ -345,13 +364,23 @@ fn path_rdf(p: &Path, result: usize, out: &mut Vec<[String; 3]>) -> String {
 impl Report {
     /// Conforms, violated or unevaluated: never folded.
     pub fn verdict(&self) -> Verdict {
-        if self.results.iter().any(|r| DISALLOWED.contains(&r.severity.as_str())) {
+        if self.results.iter().any(|r| self.disallowed.contains(&r.severity)) {
             Verdict::Violated
         } else if !self.unevaluated.is_empty() {
             Verdict::Unevaluated
         } else {
             Verdict::Conforms
         }
+    }
+
+    /// The severities whose results break conformance, sorted.
+    pub fn disallowed(&self) -> Vec<&str> {
+        self.disallowed.iter().map(String::as_str).collect()
+    }
+
+    /// Whether the conformance-disallow set is SHACL 1.2's default.
+    fn default_set(&self) -> bool {
+        self.disallowed.len() == DISALLOWED.len() && DISALLOWED.iter().all(|d| self.disallowed.contains(*d))
     }
 
     /// The results, sorted.
@@ -378,6 +407,11 @@ impl Report {
         line(report, &format!("<{RDF}type>"), &sh("ValidationReport"));
         let conforms = self.verdict() == Verdict::Conforms;
         line(report, &sh("conforms"), &format!("\"{conforms}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+        if !self.default_set() {
+            for d in &self.disallowed {
+                line(report, &sh("conformanceDisallows"), &format!("<{d}>"));
+            }
+        }
         for (i, r) in self.results.iter().enumerate() {
             let node = format!("_:shResult{}", i + 1);
             line(report, &sh("result"), &node);
@@ -438,6 +472,9 @@ impl Report {
             self.results.len(),
             self.unevaluated.len()
         );
+        if !self.default_set() {
+            let _ = writeln!(out, "  conformance is broken only by: {}", self.disallowed.iter().map(|d| short(d)).collect::<Vec<_>>().join(", "));
+        }
         for r in self.results.iter().take(limit) {
             let _ = write!(out, "  result {} {}", r.focus, short(&r.component));
             if let Some(p) = &r.path {
@@ -474,6 +511,7 @@ impl Report {
             "closures": self.closures,
             "digest": self.digest(),
             "fastwsp": FASTWSP_CAPABILITIES,
+            "conformanceDisallows": self.disallowed,
             "results": self.results.iter().map(|r| serde_json::json!({
                 "focus": r.focus, "path": r.path, "value": r.value, "component": r.component,
                 "shape": r.shape, "severity": r.severity, "messages": r.messages,

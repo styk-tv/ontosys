@@ -401,9 +401,8 @@ results of a severity that breaks conformance, as the report is: a `sh:Debug` re
 A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated: an `sh:`
 term `validate` does not know. It is never read as a constraint, and never skipped.
 An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
-(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 162 of 173, and leaves none unevaluated. One test sets its own list of the
-severities that break conformance, which `validate` does not take yet. The other 10 are written in RDF 1.2 syntax,
-which it does not read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
+(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 163 of 173, and leaves none unevaluated. The other 10
+are written in RDF 1.2 syntax, which it does not read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
 conformance, as SHACL 1.2 has it.
 
 Any N-Triples can be checked against any shapes: `ontosys validate data.nt --shapes shapes.ttl`.
@@ -503,6 +502,7 @@ made, is an error.
 | `--shapes FILE` | Turtle shapes to check against, repeatable (default: the shapes ontosys ships) |
 | `-o, --out FILE` | Write the W3C validation report (N-Triples, also Turtle); checks not made are `code:UnevaluatedCheck` |
 | `--json FILE` | Also write the report as JSON |
+| `--disallow SEVERITY` | A severity whose results break conformance, repeatable, in place of SHACL 1.2's default set (`sh:Violation`, `sh:Warning`, `sh:Info`); `sh:Warning`, `Warning` or a full IRI. It holds for nested checks too, and the report names it by `sh:conformanceDisallows` |
 
 **`ontosys diff OLD NEW`**: what changed between two builds. `OLD` and `NEW` are each a repository built with
 ontosys, or a `graph.nt` file.
