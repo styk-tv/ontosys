@@ -366,12 +366,15 @@ reads SHACL Core's targets, every SHACL path, and the components `class`, `datat
 `minCount`, `maxCount`, the four ranges, `minLength`, `maxLength`, `pattern`, `in`, `hasValue`, `node`, `property`,
 `and`, `or`, `not`, `xone`, `equals`, `disjoint`, `lessThan`, `lessThanOrEquals`, `languageIn`, `uniqueLang`, `closed`
 (with `ignoredProperties`, and SHACL 1.2's `sh:ByTypes`) and `qualifiedValueShape` (its counts, and disjoint from its
-siblings). `lessThan` and the ranges order numbers exactly, strings by code point, booleans, and `xsd:dateTime`
-by XSD's partial order (oxsdatatypes, oxigraph's own): a time without a timezone within 14 hours of one with a
+siblings). `lessThan` and the ranges order integers and decimals exactly, strings by code point, booleans, and
+`xsd:dateTime` by XSD's partial order (oxsdatatypes, oxigraph's own): a time without a timezone within 14 hours of one with a
 timezone has no order, so it is a result, as W3C's tests have it. Values of two datatypes no SPARQL operator
-compares, such as a date and a number, are a result too. A pair of dates, of doubles or of language-tagged strings
-is not ordered yet, so it is unevaluated. `datatype` checks the texts of the integer types, `xsd:decimal`,
-`xsd:boolean`, the strings, `rdf:HTML` and XSD's nine date and time types (by XSD 1.1's patterns, and the days of
+compares, such as a date and a number, are a result too. An `xsd:double` or `xsd:float` text is read exactly and
+rounded to its nearest double by fastwsp, as XSD 1.1 maps it, and numbers of two types are compared as XPath
+promotes them (a decimal compared with a double becomes a double); `NaN` has no order. A float whose nearest double
+lies halfway between two floats is unevaluated: the double cannot say which float it is. A pair of dates or of
+language-tagged strings is not ordered yet, so it is unevaluated. `datatype` checks the texts of the integer
+types, `xsd:decimal`, `xsd:double`, `xsd:float`, `xsd:boolean`, the strings, `rdf:HTML` and XSD's nine date and time types (by XSD 1.1's patterns, and the days of
 each month). A switch such as `sh:closed` is on only for
 the term `true`, as the W3C tests read it. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
 datatypes (any one will do), and constant `sh:values` and `sh:defaultValue`.

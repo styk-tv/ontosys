@@ -1,7 +1,8 @@
 //! Numbers in literals, read exactly by fastwsp (WIDE-INTEGER, WIDE-RATIONAL):
 //! `xsd:integer`, the integer types derived from it and `xsd:decimal`, at any
-//! size a budget of limbs holds. `xsd:double` and `xsd:float` are never
-//! compared: their values are rounded, and a rounded comparison is no answer.
+//! size a budget of limbs holds. `xsd:double` and `xsd:float` texts are read
+//! exactly too, then rounded to their nearest double by fastwsp, as XSD 1.1
+//! maps them; numbers of two types are compared as XPath promotes them.
 //! Terms are ordered as SPARQL's `<` orders them, dates and times by
 //! [`super::time`].
 
@@ -36,12 +37,15 @@ const INTEGERS: [(&str, Option<i128>, Option<i128>); 13] = [
 ];
 
 /// What a term is as a number.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Number {
     /// Its exact value.
     Exact(WideRational),
-    /// A number of a type whose values are not compared, or past the budget:
-    /// why.
+    /// The value of an `xsd:double`.
+    Double(f64),
+    /// The value of an `xsd:float`.
+    Float(f32),
+    /// A number past the budget, or whose value is not known here: why.
     Unread(String),
     /// A literal of a numeric type whose text is not of that type.
     IllFormed,
@@ -85,6 +89,98 @@ fn decimal(text: &str) -> Result<Option<WideRational>, String> {
     WideRational::parse(&text, BUDGET).map(Some).map_err(|e| format!("fastwsp refused the decimal: {e}"))
 }
 
+/// A double or float text, read exactly.
+#[derive(Debug, Clone, PartialEq)]
+enum Floating {
+    /// Its exact value (a negative zero is zero).
+    Exact(WideRational),
+    /// `INF`, `-INF` or `NaN`.
+    Special(f64),
+}
+
+/// How far from the point a double or float text's first digit may be before
+/// its value is past every float (at least 10^400) or nearer zero than any
+/// (below 10^-400).
+const FAR: i128 = 400;
+
+/// `(\+|-)?([0-9]+(\.[0-9]*)?|\.[0-9]+)([Ee](\+|-)?[0-9]+)?|(\+|-)?INF|NaN`,
+/// XSD 1.1's lexical space of `xsd:double` and `xsd:float`, read exactly by
+/// fastwsp; `Ok(None)` where the text is not of it.
+fn floating(text: &str) -> Result<Option<Floating>, String> {
+    match text {
+        "NaN" => return Ok(Some(Floating::Special(f64::NAN))),
+        "INF" | "+INF" => return Ok(Some(Floating::Special(f64::INFINITY))),
+        "-INF" => return Ok(Some(Floating::Special(f64::NEG_INFINITY))),
+        _ => {}
+    }
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(at) => (&text[..at], Some(&text[at + 1..])),
+        None => (text, None),
+    };
+    let exponent = match exponent.map(integer_text) {
+        None => 0,
+        // an exponent past an i64 is past every float, or nearer zero than any: its sign says which
+        Some(Some(e)) => e.parse::<i64>().map_or(if e.starts_with('-') { -i128::from(i64::MAX) } else { i128::from(i64::MAX) }, i128::from),
+        Some(None) => return Ok(None),
+    };
+    let (sign, body) = match mantissa.as_bytes().first() {
+        Some(b'-') => ("-", &mantissa[1..]),
+        Some(b'+') => ("", &mantissa[1..]),
+        _ => ("", mantissa),
+    };
+    let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
+        return Ok(None);
+    }
+    // the value is 0.d × 10^point, d the digits without their leading and trailing zeros
+    let all = format!("{whole}{fraction}");
+    let d = all.trim_matches('0');
+    let point = whole.len() as i128 - (all.len() - all.trim_start_matches('0').len()) as i128 + exponent;
+    let text = if d.is_empty() || point < -FAR {
+        "0".to_string()
+    } else if point > FAR {
+        let infinity = if sign == "-" { f64::NEG_INFINITY } else { f64::INFINITY };
+        return Ok(Some(Floating::Special(infinity)));
+    } else if point <= 0 {
+        format!("{sign}0.{}{d}", "0".repeat(point.unsigned_abs() as usize))
+    } else if point as usize >= d.len() {
+        format!("{sign}{d}{}", "0".repeat(point as usize - d.len()))
+    } else {
+        let (a, b) = d.split_at(point as usize);
+        format!("{sign}{a}.{b}")
+    };
+    WideRational::parse(&text, BUDGET).map(|r| Some(Floating::Exact(r))).map_err(|e| format!("fastwsp refused the number: {e}"))
+}
+
+/// The double nearest `r`, ties to even, by fastwsp; past the greatest
+/// double, an infinity, as IEEE 754 rounds (fastwsp refuses exactly those).
+fn nearest_double(r: &WideRational) -> f64 {
+    r.nearest_f64().unwrap_or(if r.numerator().signum() < 0 { f64::NEG_INFINITY } else { f64::INFINITY })
+}
+
+/// The float nearest `r`, ties to even; past the greatest float, an
+/// infinity. It is the double nearest `r` rounded again to a float, unless
+/// that double lies halfway between two floats: `r` may then lie on either
+/// side of it, and the float is not known here.
+fn nearest_float(r: &WideRational) -> Result<f32, String> {
+    let d = nearest_double(r);
+    let m = d.abs();
+    if m.is_infinite() {
+        return Ok(d as f32);
+    }
+    // the float nearest m, and (where m is not one) the float on m's other side; past the greatest float, 2^128
+    let g = m as f32;
+    let back = if g.is_infinite() { 2f64.powi(128) } else { f64::from(g) };
+    if back != m {
+        let other = f64::from(f32::from_bits(if back < m { g.to_bits() + 1 } else { g.to_bits() - 1 }));
+        if (other - m).abs() == (back - m).abs() {
+            return Err(format!("the value {r} is nearest a double halfway between two floats, so its float is not known here"));
+        }
+    }
+    Ok(if d.is_sign_negative() { -g } else { g })
+}
+
 /// The value of a literal of a numeric XSD type.
 pub fn literal(l: &Literal) -> Number {
     let datatype = l.datatype();
@@ -112,7 +208,14 @@ pub fn literal(l: &Literal) -> Number {
             Ok(None) => Number::IllFormed,
             Err(why) => Number::Unread(why),
         },
-        "double" | "float" => Number::Unread(format!("xsd:{local} values are rounded and are not compared")),
+        "double" | "float" => match (floating(l.value()), local == "double") {
+            (Ok(None), _) => Number::IllFormed,
+            (Err(why), _) => Number::Unread(why),
+            (Ok(Some(Floating::Special(v))), true) => Number::Double(v),
+            (Ok(Some(Floating::Special(v))), false) => Number::Float(v as f32),
+            (Ok(Some(Floating::Exact(r))), true) => Number::Double(nearest_double(&r)),
+            (Ok(Some(Floating::Exact(r))), false) => nearest_float(&r).map_or_else(Number::Unread, Number::Float),
+        },
         _ => Number::NotNumeric,
     }
 }
@@ -144,9 +247,42 @@ pub fn compare(value: &Term, bound: &Term) -> Compared {
 /// The family of the numeric types, each promoted to the other's to compare.
 const NUMERIC: &str = "numeric";
 
+/// A number as XPath's promotion compares it.
+enum Numeric {
+    Exact(WideRational),
+    /// A double's value, or a float's held exactly as a double: the value and
+    /// whether it is a double.
+    Rounded(f64, bool),
+}
+
+impl Numeric {
+    /// The value, rounded to a double (`double`) or to a float.
+    fn at(&self, double: bool) -> Result<f64, String> {
+        match self {
+            Numeric::Rounded(v, _) => Ok(*v),
+            Numeric::Exact(r) if double => Ok(nearest_double(r)),
+            Numeric::Exact(r) => nearest_float(r).map(f64::from),
+        }
+    }
+}
+
+/// Two numbers as XPath compares them: exactly where both are integers or
+/// decimals; else promoted to doubles where either is a double, to floats
+/// where not. `NaN` has no order.
+fn numbers(a: &Numeric, b: &Numeric) -> Compared {
+    if let (Numeric::Exact(x), Numeric::Exact(y)) = (a, b) {
+        return Compared::Ordered(x.cmp(y));
+    }
+    let double = [a, b].iter().any(|n| matches!(n, Numeric::Rounded(_, true)));
+    match (a.at(double), b.at(double)) {
+        (Ok(x), Ok(y)) => x.partial_cmp(&y).map_or(Compared::Incomparable, Compared::Ordered),
+        (Err(why), _) | (_, Err(why)) => Compared::Unread(why),
+    }
+}
+
 /// What SPARQL's `<` orders a term as.
 enum Kind {
-    Number(WideRational),
+    Number(Numeric),
     Text(String),
     Boolean(bool),
     DateTime(DateTime),
@@ -174,7 +310,9 @@ impl Kind {
 fn kind(t: &Term) -> Option<Kind> {
     let Term::Literal(l) = t else { return None };
     match literal(l) {
-        Number::Exact(v) => return Some(Kind::Number(v)),
+        Number::Exact(v) => return Some(Kind::Number(Numeric::Exact(v))),
+        Number::Double(v) => return Some(Kind::Number(Numeric::Rounded(v, true))),
+        Number::Float(v) => return Some(Kind::Number(Numeric::Rounded(f64::from(v), false))),
         Number::Unread(why) => return Some(Kind::Unread(NUMERIC.to_string(), why)),
         Number::IllFormed => return None,
         Number::NotNumeric => {}
@@ -210,7 +348,7 @@ fn ordered(a: &Kind, b: &Kind) -> Compared {
                 Compared::Incomparable
             }
         }
-        (Kind::Number(x), Kind::Number(y)) => Compared::Ordered(x.cmp(y)),
+        (Kind::Number(x), Kind::Number(y)) => numbers(x, y),
         // UTF-8's byte order is code point order
         (Kind::Text(x), Kind::Text(y)) => Compared::Ordered(x.cmp(y)),
         (Kind::Boolean(x), Kind::Boolean(y)) => Compared::Ordered(x.cmp(y)),
@@ -249,8 +387,11 @@ pub fn well_formed(l: &Literal) -> Result<bool, String> {
     if let Some(ok) = xsd_local(datatype).and_then(|local| time::well_formed(local, l.value())) {
         return Ok(ok);
     }
+    if let Some("double" | "float") = xsd_local(datatype) {
+        return Ok(!matches!(floating(l.value()), Ok(None)));
+    }
     match literal(l) {
-        Number::Exact(_) => Ok(true),
+        Number::Exact(_) | Number::Double(_) | Number::Float(_) => Ok(true),
         Number::IllFormed => Ok(false),
         Number::Unread(why) => Err(why),
         Number::NotNumeric => Err(format!("the text of a <{datatype}> literal is not checked")),
@@ -297,10 +438,9 @@ mod tests {
     }
 
     #[test]
-    fn rounded_types_and_other_bounds_are_unread_never_guessed() {
+    fn bounds_not_read_and_numbers_past_the_budget_are_unread_never_guessed() {
         let two = typed("2", "integer");
-        assert!(matches!(compare(&typed("2.5", "double"), &two), Compared::Unread(w) if w.contains("xsd:double")));
-        assert!(matches!(compare(&two, &typed("2.5", "float")), Compared::Unread(w) if w.starts_with("the bound: xsd:float")));
+        assert!(matches!(compare(&two, &typed("1.000000059604644775390625", "float")), Compared::Unread(w) if w.starts_with("the bound: the value")));
         assert!(matches!(compare(&two, &typed("2026-01-01", "date")), Compared::Unread(w) if w.starts_with("the bound: values of <http://www.w3.org/2001/XMLSchema#date>")));
         assert!(matches!(compare(&two, &typed("x", "integer")), Compared::Unread(w) if w.contains("ill-formed")));
         assert!(matches!(compare(&two, &Term::NamedNode(NamedNode::new_unchecked("http://e/x"))), Compared::Unread(w) if w.contains("not a literal")));
@@ -334,13 +474,89 @@ mod tests {
         assert_eq!(order(&typed("2002-02-30", "date"), &date), Compared::Incomparable, "an ill-formed date");
         assert_eq!(order(&typed("2.5", "double"), &date), Compared::Incomparable, "a double is a number");
         assert_eq!(order(&typed("true", "boolean"), &typed("2.5", "double")), Compared::Incomparable, "a boolean is no number");
-        assert!(matches!(order(&typed("2.5", "double"), &typed("1", "integer")), Compared::Unread(w) if w.contains("rounded")));
+        assert!(matches!(order(&typed(&"9".repeat(2000), "integer"), &typed("1", "double")), Compared::Unread(w) if w.contains("fastwsp refused")));
         let other = Term::Literal(Literal::new_typed_literal("1", NamedNode::new_unchecked("http://e/t")));
         assert_eq!(order(&other, &typed("1", "integer")), Compared::Incomparable, "no operator orders a datatype with another");
         assert!(matches!(order(&other, &other), Compared::Unread(w) if w.contains("<http://e/t> are not ordered here")));
         let en = Term::Literal(Literal::new_language_tagged_literal_unchecked("a", "en"));
         assert!(matches!(order(&en, &en), Compared::Unread(w) if w.contains("language-tagged")));
         assert_eq!(order(&en, &Term::Literal(Literal::new_simple_literal("a"))), Compared::Incomparable);
+    }
+
+    fn double(text: &str) -> Number {
+        literal(&lit(text, "double"))
+    }
+
+    fn float(text: &str) -> Number {
+        literal(&lit(text, "float"))
+    }
+
+    #[test]
+    fn doubles_and_floats_are_read_exactly_then_rounded_by_fastwsp() {
+        let d = |text: &str, v: f64| assert_eq!(double(text), Number::Double(v), "{text}");
+        d("0.1", 0.1);
+        d("+1.5E+2", 150.0);
+        d(".5e1", 5.0);
+        d("1.", 1.0);
+        d("00012.3400e-1", 1.234);
+        d("-0.0", 0.0);
+        d("0e99999999999999999999", 0.0);
+        d("4.9e-324", f64::from_bits(1));
+        d("1e-400", 0.0);
+        d("1e-500", 0.0);
+        d("-1e-99999999999999999999", 0.0);
+        d("1e309", f64::INFINITY);
+        d("-1e309", f64::NEG_INFINITY);
+        d("1e500", f64::INFINITY);
+        d("-1e500", f64::NEG_INFINITY);
+        d("1e99999999999999999999", f64::INFINITY);
+        d("INF", f64::INFINITY);
+        d("+INF", f64::INFINITY);
+        d("-INF", f64::NEG_INFINITY);
+        assert!(matches!(double("NaN"), Number::Double(v) if v.is_nan()));
+        for bad in ["inf", "nan", "Infinity", "+NaN", "1e", "e5", "1.5e+", "", "+", "1 ", "0x10", ".", "1e5.0", "1e5e3", "--1"] {
+            assert_eq!(double(bad), Number::IllFormed, "{bad:?}");
+        }
+        assert!(matches!(double(&format!("1.{}1", "0".repeat(2000))), Number::Unread(w) if w.starts_with("fastwsp refused the number")));
+        // a float is the float nearest the text, never the double rounded again across a midpoint
+        let f = |text: &str, v: f32| assert_eq!(float(text), Number::Float(v), "{text}");
+        f("0.1", 0.1);
+        f("-0.1", -0.1);
+        f("1e-46", 0.0);
+        f("1e39", f32::INFINITY);
+        f("340282350000000000000000000000000000000", f32::MAX);
+        f("-INF", f32::NEG_INFINITY);
+        f("1e400", f32::INFINITY);
+        for midpoint in [
+            "1.000000059604644775390625",
+            "-1.000000059604644775390625",
+            "1.0000000596046448",
+            "340282356779733661637539395458142568448",
+            "7.00649232162408535461864791644958065640130970938257885878534141944895541342930300743319094181060791015625E-46",
+        ] {
+            assert!(matches!(float(midpoint), Number::Unread(w) if w.contains("halfway between two floats")), "{midpoint}");
+        }
+    }
+
+    #[test]
+    fn numbers_of_two_types_compare_as_xpath_promotes_them() {
+        let two = typed("2", "integer");
+        let big = format!("1{}", "0".repeat(400));
+        assert_eq!(compare(&typed("2.5", "double"), &two), Compared::Ordered(Ordering::Greater));
+        assert_eq!(compare(&two, &typed("2.5", "float")), Compared::Ordered(Ordering::Less));
+        assert_eq!(compare(&typed("0.1", "float"), &typed("0.1", "decimal")), Compared::Ordered(Ordering::Equal), "the decimal promoted to a float");
+        assert_eq!(compare(&typed("0.1", "float"), &typed("0.1", "double")), Compared::Ordered(Ordering::Greater), "the float promoted to a double exactly");
+        assert_eq!(compare(&typed("-0.1", "float"), &typed("-0.1", "decimal")), Compared::Ordered(Ordering::Equal));
+        assert_eq!(compare(&typed(&big, "integer"), &typed("INF", "double")), Compared::Ordered(Ordering::Equal), "past every double is infinite");
+        assert_eq!(compare(&typed(&format!("-{big}"), "integer"), &typed("-INF", "double")), Compared::Ordered(Ordering::Equal));
+        assert_eq!(compare(&typed(&big, "integer"), &typed("INF", "float")), Compared::Ordered(Ordering::Equal));
+        assert_eq!(compare(&typed("1e39", "float"), &typed("INF", "float")), Compared::Ordered(Ordering::Equal));
+        assert_eq!(compare(&typed("-0.0", "double"), &typed("0", "integer")), Compared::Ordered(Ordering::Equal));
+        assert_eq!(compare(&typed("NaN", "double"), &two), Compared::Incomparable, "NaN has no order");
+        assert_eq!(order(&typed("NaN", "float"), &typed("NaN", "float")), Compared::Incomparable);
+        assert_eq!(compare(&typed("1e", "double"), &two), Compared::Incomparable, "ill-formed");
+        assert!(matches!(compare(&typed("1.000000059604644775390625", "decimal"), &typed("1", "float")), Compared::Unread(w) if w.contains("halfway")));
+        assert_eq!(compare(&typed("1.000000059604644775390625", "decimal"), &typed("1", "double")), Compared::Ordered(Ordering::Greater), "as a double it is exact");
     }
 
     #[test]
@@ -359,7 +575,10 @@ mod tests {
         let html = Literal::new_typed_literal("<p>unclosed", NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#HTML"));
         assert_eq!(well_formed(&html), Ok(true), "rdf:HTML's lexical space is every string");
         assert!(matches!(well_formed(&lit("P1D", "duration")), Err(w) if w.contains("is not checked")));
-        assert!(matches!(well_formed(&lit("1.0", "double")), Err(w) if w.contains("rounded")));
+        assert_eq!(well_formed(&lit("1.0e3", "double")), Ok(true));
+        assert_eq!(well_formed(&lit("1,0", "float")), Ok(false));
+        assert_eq!(well_formed(&lit(&format!("1.{}1", "0".repeat(2000)), "double")), Ok(true), "well-formed, though past the budget");
+        assert!(matches!(well_formed(&lit(&"9".repeat(2000), "integer")), Err(w) if w.starts_with("fastwsp refused the integer")), "an integer's range needs its value");
         assert_eq!(literal(&Literal::new_typed_literal("1", NamedNode::new_unchecked("http://e/t"))), Number::NotNumeric);
     }
 }

@@ -130,8 +130,11 @@ fn ranges_compare_exactly_by_fastwsp_and_never_round() {
     assert!(got.iter().filter(|f| f.contains("\"7\"")).count() == 2, "a string compares with neither bound");
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:maxInclusive 3 ; sh:minExclusive 0 ] .", ":a :p 3 , 0 .");
     assert_eq!(found(&r), ["<a> sh:MinExclusive \"0\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
-    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive 2 ] .", ":a :p 2.5e0 .");
-    assert_eq!(unread(&r), ["<a> sh:MinInclusive: xsd:double values are rounded and are not compared"]);
+    // doubles and floats by XPath's promotion, NaN below nothing and above nothing
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive 2 ] .", ":a :p 2.5e0 , 1.5e0 , \"NaN\"^^xsd:double , \"2\"^^xsd:float .");
+    assert_eq!(found(&r), ["<a> sh:MinInclusive \"1.5e0\"^^<http://www.w3.org/2001/XMLSchema#double>", "<a> sh:MinInclusive \"NaN\"^^<http://www.w3.org/2001/XMLSchema#double>"]);
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype xsd:double ] .", ":a :p 1.5e3 , \"1,5\"^^xsd:double , \"-INF\"^^xsd:double .");
+    assert_eq!(found(&r), ["<a> sh:Datatype \"1,5\"^^<http://www.w3.org/2001/XMLSchema#double>"]);
     // a string bound orders strings by code point, and no number
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive \"b\" ] .", ":a :p \"c\" , \"a\" , 3 .");
     assert_eq!(found(&r), ["<a> sh:MinInclusive \"3\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<a> sh:MinInclusive \"a\""]);
@@ -617,7 +620,7 @@ fn property_pairs_compare_the_value_nodes_with_another_path() {
     for (v, o, why) in [
         ("\"2020-01-01\"^^xsd:date", "\"2021-01-01\"^^xsd:date", "values of <http://www.w3.org/2001/XMLSchema#date> are not ordered here"),
         ("\"a\"@en", "\"b\"@en", "language-tagged strings are not ordered here"),
-        ("1", "\"2.5\"^^xsd:double", "xsd:double values are rounded"),
+        ("\"1.000000059604644775390625\"^^xsd:float", "2", "halfway between two floats"),
     ] {
         let r = check(&p("sh:lessThan :q"), &format!(":a :p {v} . :a :q {o} ."));
         assert_eq!(r.verdict(), Verdict::Unevaluated, "{v} {o}");

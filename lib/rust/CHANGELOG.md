@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.15 — doubles and floats
+
+- `xsd:double` and `xsd:float` texts are read exactly (XSD 1.1's lexical form,
+  with `INF`, `-INF` and `NaN`) and rounded to their nearest value by fastwsp.
+  The ranges and `sh:lessThan` compare them with other numbers as XPath
+  promotes them. Before, each such comparison was unevaluated.
+- `sh:datatype` checks the texts of `xsd:double` and `xsd:float`.
+- A float whose nearest double lies halfway between two floats is unevaluated.
+
 ## 0.22.14 — dates and times
 
 - `sh:datatype` checks the texts of XSD's nine date and time types
