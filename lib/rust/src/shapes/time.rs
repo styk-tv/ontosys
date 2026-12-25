@@ -1,16 +1,17 @@
 //! XSD's dates and times: their texts checked against XSD 1.1's lexical
 //! patterns, compiled by `sh:pattern`'s own reader into fastwsp's automata,
-//! and against the days of each month; `xsd:dateTime` and
-//! `xsd:dateTimeStamp` valued and ordered by oxsdatatypes, oxigraph's own,
-//! as SPARQL orders them (XSD's partial order: a time with a timezone and
-//! one without, within 14 hours of each other, have none). A well-formed
-//! value oxsdatatypes cannot hold is not ordered, never guessed.
+//! and against the days of each month; each kind valued and ordered by
+//! oxsdatatypes, oxigraph's own, as SPARQL orders them (XSD's partial order:
+//! a value with a timezone and one without, within 14 hours of each other,
+//! have none). A well-formed value oxsdatatypes cannot hold is not ordered,
+//! never guessed.
 
+use std::cmp::Ordering;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
 use fastwsp::ground::pattern::Automaton;
-use oxsdatatypes::DateTime;
+use oxsdatatypes::{Date, DateTime, GDay, GMonth, GMonthDay, GYear, GYearMonth, Time};
 
 use super::regex;
 
@@ -82,10 +83,67 @@ pub fn well_formed(kind: &str, text: &str) -> Option<bool> {
     Some(date.is_none_or(|(year, month, day)| day.parse::<u32>().is_ok_and(|d| d <= days(year, month))))
 }
 
-/// The value of a well-formed `xsd:dateTime` or `xsd:dateTimeStamp`, or why
-/// it is not held.
-pub fn date_time(text: &str) -> Result<DateTime, String> {
-    DateTime::from_str(text).map_err(|e| format!("oxsdatatypes does not hold the date and time {text}: {e}"))
+/// A date or time value of one of XSD's kinds. Values of two kinds have no
+/// order; `xsd:dateTimeStamp` is an `xsd:dateTime` whose timezone is required.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Moment {
+    DateTime(DateTime),
+    Date(Date),
+    Time(Time),
+    GYearMonth(GYearMonth),
+    GYear(GYear),
+    GMonthDay(GMonthDay),
+    GDay(GDay),
+    GMonth(GMonth),
+}
+
+impl Moment {
+    /// The family of datatypes SPARQL orders the value among: its kind's
+    /// local name, `dateTime` for both kinds of date and time.
+    pub fn family(&self) -> &'static str {
+        match self {
+            Moment::DateTime(_) => "dateTime",
+            Moment::Date(_) => "date",
+            Moment::Time(_) => "time",
+            Moment::GYearMonth(_) => "gYearMonth",
+            Moment::GYear(_) => "gYear",
+            Moment::GMonthDay(_) => "gMonthDay",
+            Moment::GDay(_) => "gDay",
+            Moment::GMonth(_) => "gMonth",
+        }
+    }
+
+    /// XSD's partial order of two values of one kind; `None` between kinds,
+    /// and where XSD has no order.
+    pub fn partial_cmp(&self, other: &Moment) -> Option<Ordering> {
+        match (self, other) {
+            (Moment::DateTime(a), Moment::DateTime(b)) => a.partial_cmp(b),
+            (Moment::Date(a), Moment::Date(b)) => a.partial_cmp(b),
+            (Moment::Time(a), Moment::Time(b)) => a.partial_cmp(b),
+            (Moment::GYearMonth(a), Moment::GYearMonth(b)) => a.partial_cmp(b),
+            (Moment::GYear(a), Moment::GYear(b)) => a.partial_cmp(b),
+            (Moment::GMonthDay(a), Moment::GMonthDay(b)) => a.partial_cmp(b),
+            (Moment::GDay(a), Moment::GDay(b)) => a.partial_cmp(b),
+            (Moment::GMonth(a), Moment::GMonth(b)) => a.partial_cmp(b),
+            _ => None,
+        }
+    }
+}
+
+/// The value of a well-formed literal of the date or time kind `kind` (one
+/// of [`KINDS`]), or why oxsdatatypes does not hold it.
+pub fn moment(kind: &str, text: &str) -> Result<Moment, String> {
+    let held = |e: String| format!("oxsdatatypes does not hold the {kind} {text}: {e}");
+    match kind {
+        "dateTime" | "dateTimeStamp" => DateTime::from_str(text).map(Moment::DateTime).map_err(|e| held(e.to_string())),
+        "date" => Date::from_str(text).map(Moment::Date).map_err(|e| held(e.to_string())),
+        "time" => Time::from_str(text).map(Moment::Time).map_err(|e| held(e.to_string())),
+        "gYearMonth" => GYearMonth::from_str(text).map(Moment::GYearMonth).map_err(|e| held(e.to_string())),
+        "gYear" => GYear::from_str(text).map(Moment::GYear).map_err(|e| held(e.to_string())),
+        "gMonthDay" => GMonthDay::from_str(text).map(Moment::GMonthDay).map_err(|e| held(e.to_string())),
+        "gDay" => GDay::from_str(text).map(Moment::GDay).map_err(|e| held(e.to_string())),
+        _ => GMonth::from_str(text).map(Moment::GMonth).map_err(|e| held(e.to_string())),
+    }
 }
 
 #[cfg(test)]
@@ -130,12 +188,31 @@ mod tests {
     }
 
     #[test]
-    fn date_times_are_ordered_as_xsd_orders_them() {
-        let t = |s: &str| date_time(s).unwrap();
-        assert!(t("2002-10-10T12:00:00-05:00") < t("2002-10-10T12:00:01-05:00"));
-        assert_eq!(t("2002-10-10T17:00:00Z").partial_cmp(&t("2002-10-10T12:00:00-05:00")), Some(std::cmp::Ordering::Equal));
-        assert_eq!(t("2002-10-10T12:00:00").partial_cmp(&t("2002-10-10T12:00:00-05:00")), None, "within 14 hours, no order");
-        assert!(t("2002-10-09T12:00:00-05:00") < t("2002-10-10T12:00:00"), "a day before is before, timezone or not");
-        assert!(date_time("2002-10-10T12:00:00.123456789012345678901234Z").is_err(), "past oxsdatatypes' fractions");
+    fn dates_and_times_are_ordered_as_xsd_orders_them() {
+        let at = |k: &str, s: &str| moment(k, s).unwrap();
+        let cmp = |a: Moment, b: Moment| a.partial_cmp(&b);
+        let t = |s: &str| at("dateTime", s);
+        assert_eq!(cmp(t("2002-10-10T12:00:00-05:00"), t("2002-10-10T12:00:01-05:00")), Some(Ordering::Less));
+        assert_eq!(cmp(t("2002-10-10T17:00:00Z"), t("2002-10-10T12:00:00-05:00")), Some(Ordering::Equal));
+        assert_eq!(cmp(t("2002-10-10T12:00:00"), t("2002-10-10T12:00:00-05:00")), None, "within 14 hours, no order");
+        assert_eq!(cmp(t("2002-10-09T12:00:00-05:00"), t("2002-10-10T12:00:00")), Some(Ordering::Less), "a day before is before, timezone or not");
+        let err = moment("dateTime", "2002-10-10T12:00:00.123456789012345678901234Z").unwrap_err();
+        assert!(err.starts_with("oxsdatatypes does not hold the dateTime 2002-10-10T12:00:00.123456789012345678901234Z: "), "past oxsdatatypes' fractions: {err}");
+        assert_eq!(at("dateTimeStamp", "2002-10-10T12:00:00Z").family(), "dateTime");
+        // each other kind, in its own family
+        for (kind, low, high) in [
+            ("date", "2023-12-31", "2024-01-01"),
+            ("time", "09:00:00", "17:30:00"),
+            ("gYearMonth", "2023-12", "2024-01"),
+            ("gYear", "1999", "2000"),
+            ("gMonthDay", "--02-28", "--02-29"),
+            ("gDay", "---01", "---31"),
+            ("gMonth", "--01", "--12"),
+        ] {
+            let (a, b) = (at(kind, low), at(kind, high));
+            assert_eq!((a.family(), cmp(a, b), cmp(b, a)), (kind, Some(Ordering::Less), Some(Ordering::Greater)), "{kind}");
+            assert_eq!(cmp(a, t("2002-10-10T12:00:00Z")), None, "{kind} has no order with a dateTime");
+            assert!(moment(kind, &format!("{low}+15:00")).unwrap_err().starts_with(&format!("oxsdatatypes does not hold the {kind} ")), "{kind}");
+        }
     }
 }

@@ -266,6 +266,22 @@ the W3C form, JSON, and a digest. `Verdict::Unevaluated` is never a pass: see
 [the command](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-it-against-its-shapes) for what is
 read.
 
+A SHACL 1.2 node expression can be evaluated on its own, on a focus node and in a scope of variables, each term
+written as N-Triples writes one:
+
+```rust
+use ontosys::shapes::{evaluate, Data, Evaluation, Shapes};
+
+let data = Data::read_ntriples(&["<http://e/a> <http://e/p> <http://e/b> ."])?;
+let shapes = Shapes::read_turtle(&["@prefix shnex: <http://www.w3.org/ns/shacl-node-expr#> .
+    _:e shnex:count [ shnex:pathValues <http://e/p> ] ."])?;
+match evaluate(&shapes, &data, "_:e", Some("<http://e/a>"), &[])? {
+    Evaluation::Nodes(nodes) => println!("{nodes:?}"),   // ["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]
+    Evaluation::Failure(why) => eprintln!("{why}"),      // an evaluation failure, as SHACL defines one
+    Evaluation::Unevaluated(why) => eprintln!("{why}"),  // one ontosys cannot finish
+}
+```
+
 ## 3. What gets in a library user's way (measured on v0.17)
 
 1. **A build needs git.** A plain folder is refused ("Not a git repository"). A bare `git init` is enough: no commit and

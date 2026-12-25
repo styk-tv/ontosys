@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use fastwsp::know::infer::{horn_check, horn_closure, HornRules};
-use oxigraph::model::{NamedNode, Term};
+use oxigraph::model::{Literal, NamedNode, Term};
 
+use super::eval::Scope;
+use super::expr::Expr;
 use super::graph::Graph;
-use super::ir::{Allowed, Bound, Component, NodeKind, Pair, Path, Shape, Target, Walk};
+use super::ir::{Allowed, Bound, Component, Deactivated, NodeKind, Pair, Path, Shape, Target, Walk};
 use super::number::{self, Compared};
 use super::{regex, RDF, RDFS, SH};
 
@@ -55,9 +57,18 @@ struct Keys {
     counts: HashMap<Vec<Vec<u32>>, usize>,
 }
 
+/// The most shape checks and node expressions one inside another: a shape
+/// that reaches itself along a chain of nodes, or a custom function that calls
+/// itself, nests a level for each step. Each level takes up to about 20 KB of
+/// stack in a debug build, so 64 of them stay inside a 2 MB thread; past them
+/// the check is not made.
+pub(super) const MAX_NESTING: usize = 64;
+
 pub struct Engine<'a> {
-    shapes: &'a [Shape],
-    g: &'a Graph,
+    pub(super) shapes: &'a [Shape],
+    /// The body of each custom node expression function.
+    pub(super) functions: &'a [Rc<Expr>],
+    pub(super) g: &'a Graph,
     /// Terms a shape names that the data does not hold, numbered after it.
     extra: Vec<Term>,
     extra_ids: HashMap<Term, u32>,
@@ -73,6 +84,13 @@ pub struct Engine<'a> {
     disallowed: &'a BTreeSet<String>,
     /// `sh:uniqueValuesFor`'s keys, by shape and properties, computed once.
     keys: HashMap<(usize, Vec<NamedNode>), Rc<Result<Keys, String>>>,
+    /// Each shape whose node is an IRI, by it.
+    pub(super) named: HashMap<Term, usize>,
+    /// The predicates of property shapes that derive values by `sh:values`
+    /// or `sh:defaultValue`.
+    pub(super) derived: HashSet<NamedNode>,
+    /// Node expressions being evaluated, one inside another.
+    pub(super) depth: usize,
     /// The most atom occurrences the class rules may hold: fastwsp's own
     /// limit for Horn rules, checked here first so the reason is plain.
     limit: usize,
@@ -83,9 +101,17 @@ pub struct Engine<'a> {
 }
 
 impl<'a> Engine<'a> {
-    pub fn new(shapes: &'a [Shape], g: &'a Graph, limit: usize, disallowed: &'a BTreeSet<String>) -> Engine<'a> {
+    pub fn new(shapes: &'a [Shape], functions: &'a [Rc<Expr>], g: &'a Graph, limit: usize, disallowed: &'a BTreeSet<String>) -> Engine<'a> {
+        let named = shapes.iter().enumerate().filter(|(_, s)| matches!(s.node, Term::NamedNode(_))).map(|(i, s)| (s.node.clone(), i)).collect();
+        let derived = shapes
+            .iter()
+            .filter(|s| s.values.is_some() || s.default_value.is_some())
+            // `sh:values` and `sh:defaultValue` are read only on a predicate path; on any other the shape is unknown
+            .filter_map(|s| if let Some(Ok(Path::Predicate(p))) = &s.path { Some(p.clone()) } else { None })
+            .collect();
         let mut e = Engine {
             shapes,
+            functions,
             g,
             extra: Vec::new(),
             extra_ids: HashMap::new(),
@@ -97,6 +123,9 @@ impl<'a> Engine<'a> {
             stack: Vec::new(),
             disallowed,
             keys: HashMap::new(),
+            named,
+            derived,
+            depth: 0,
             limit,
             checks: 0,
             closures: 0,
@@ -121,7 +150,7 @@ impl<'a> Engine<'a> {
         a
     }
 
-    fn id(&mut self, t: &Term) -> u32 {
+    pub(super) fn id(&mut self, t: &Term) -> u32 {
         if let Some(id) = self.g.id(t) {
             return id;
         }
@@ -134,7 +163,7 @@ impl<'a> Engine<'a> {
         id
     }
 
-    fn term(&self, id: u32) -> Term {
+    pub(super) fn term(&self, id: u32) -> Term {
         match (id as usize).checked_sub(self.g.terms()) {
             None => self.g.term(id).clone(),
             Some(i) => self.extra[i].clone(),
@@ -169,7 +198,7 @@ impl<'a> Engine<'a> {
 
     /// The value nodes of `path` from `focus`: one step looked up, a longer
     /// path walked over (node, state) pairs by its automaton, each pair once.
-    fn values(&self, focus: u32, path: &Path, walk: Option<&Walk>) -> Vec<u32> {
+    pub(super) fn values(&self, focus: u32, path: &Path, walk: Option<&Walk>) -> Vec<u32> {
         let g = self.g;
         if let Some((p, inverse)) = path.step() {
             return match (self.in_data(focus), g.iri(p.as_str())) {
@@ -252,29 +281,55 @@ impl<'a> Engine<'a> {
         Ok(false)
     }
 
+    /// The SHACL instances of `class` in the data, into `out`, and why some
+    /// types were not closed.
+    pub(super) fn instances(&mut self, class: &Term, out: &mut BTreeSet<u32>, why: &mut Vec<String>) {
+        let g = self.g;
+        let (Some(c), Some(ty)) = (g.id(class), self.rdf_type) else { return };
+        let rows = g.with_predicate(ty);
+        let mut i = 0;
+        while i < rows.len() {
+            let t = rows[i][1];
+            let n = rows[i..].iter().take_while(|r| r[1] == t).count();
+            match self.supers(t) {
+                Ok(s) if s.contains(&c) => out.extend(rows[i..i + n].iter().map(|r| r[2])),
+                Ok(_) => {}
+                Err(e) => why.push(e),
+            }
+            i += n;
+        }
+    }
+
+    /// The nodes of the data that conform to shape `si`, and how many could
+    /// not be checked against it.
+    pub(super) fn conforming(&mut self, si: usize) -> (Vec<u32>, usize) {
+        let (mut yes, mut unknown) = (Vec::new(), 0);
+        for n in self.g.nodes() {
+            match self.conforms(si, n) {
+                Tri::Yes => yes.push(n),
+                Tri::Unknown => unknown += 1,
+                Tri::No => {}
+            }
+        }
+        (yes, unknown)
+    }
+
     fn focus_nodes(&mut self, si: usize) -> (BTreeSet<u32>, Vec<String>) {
         let (g, shapes) = (self.g, self.shapes);
         let mut out = BTreeSet::new();
         let mut why = Vec::new();
         for target in &shapes[si].targets {
             match target {
-                Target::Class(c) => {
-                    let (Some(c), Some(ty)) = (g.id(c), self.rdf_type) else { continue };
-                    let rows = g.with_predicate(ty);
-                    let mut i = 0;
-                    while i < rows.len() {
-                        let t = rows[i][1];
-                        let n = rows[i..].iter().take_while(|r| r[1] == t).count();
-                        match self.supers(t) {
-                            Ok(s) if s.contains(&c) => out.extend(rows[i..i + n].iter().map(|r| r[2])),
-                            Ok(_) => {}
-                            Err(e) => why.push(e),
-                        }
-                        i += n;
-                    }
-                }
+                Target::Class(c) => self.instances(c, &mut out, &mut why),
                 Target::Node(t) => {
                     out.insert(self.id(t));
+                }
+                Target::Expr(e) => {
+                    let s = self.id(&shapes[si].node);
+                    match self.eval(e, Some(s), &Scope::default()) {
+                        Ok(nodes) => out.extend(nodes),
+                        Err(stop) => why.push(stop.reason("sh:targetNode")),
+                    }
                 }
                 Target::SubjectsOf(p) => {
                     if let Some(p) = g.iri(p.as_str()) {
@@ -287,16 +342,8 @@ impl<'a> Engine<'a> {
                     }
                 }
                 Target::Where(w) => {
-                    let mut unknown = 0;
-                    for n in g.nodes() {
-                        match self.conforms(*w, n) {
-                            Tri::Yes => {
-                                out.insert(n);
-                            }
-                            Tri::Unknown => unknown += 1,
-                            Tri::No => {}
-                        }
-                    }
+                    let (yes, unknown) = self.conforming(*w);
+                    out.extend(yes);
                     if unknown > 0 {
                         why.push(format!("{unknown} nodes could not be checked against the sh:targetWhere shape, so its targets are not known"));
                     }
@@ -354,7 +401,7 @@ impl<'a> Engine<'a> {
     pub fn run(&mut self, sink: &mut Sink) {
         let shapes = self.shapes;
         for (si, shape) in shapes.iter().enumerate() {
-            if shape.deactivated {
+            if matches!(shape.deactivated, Deactivated::Yes) {
                 continue;
             }
             if !shape.unknown.is_empty() {
@@ -378,14 +425,41 @@ impl<'a> Engine<'a> {
     }
 
     /// The results of shape `si` on `focus`, into `sink`.
+    /// Why a check or an evaluation one level deeper is not made, if it is not.
+    pub(super) fn too_deep(&self) -> Option<String> {
+        (self.stack.len() + self.depth >= MAX_NESTING).then(|| format!("shape checks and node expressions nest past {MAX_NESTING} levels"))
+    }
+
     fn validate(&mut self, si: usize, focus: u32, sink: &mut Sink) {
         let shapes = self.shapes;
         let shape = &shapes[si];
-        if shape.deactivated {
-            return;
+        match &shape.deactivated {
+            Deactivated::No => {}
+            Deactivated::Yes => return,
+            Deactivated::Expr(e) => {
+                let (yes, no) = (self.id(&Term::Literal(Literal::from(true))), self.id(&Term::Literal(Literal::from(false))));
+                match self.eval(e, Some(focus), &Scope::default()) {
+                    Ok(out) if out == [yes] => return,
+                    Ok(out) if out == [no] => {}
+                    Ok(out) => {
+                        let gave: Vec<String> = out.iter().map(|&n| self.term(n).to_string()).collect();
+                        let reason = format!("sh:deactivated: evaluation failure: its node expression gave ({}), not true or false alone", gave.join(" "));
+                        sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason });
+                        return;
+                    }
+                    Err(stop) => {
+                        sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: stop.reason("sh:deactivated") });
+                        return;
+                    }
+                }
+            }
         }
         if !shape.unknown.is_empty() {
             sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: shape.unknown.join("; ") });
+            return;
+        }
+        if let Some(reason) = self.too_deep() {
+            sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason });
             return;
         }
         if self.stack.contains(&(si, focus)) {
@@ -401,14 +475,22 @@ impl<'a> Engine<'a> {
             None => vec![focus],
             Some(Ok(p)) => {
                 let mut values = self.values(focus, p, shape.walk.as_ref());
-                if let Some(c) = &shape.values {
-                    let c = self.id(c);
-                    if !values.contains(&c) {
-                        values.push(c);
+                // the output nodes of sh:values, then where there are no value nodes those of sh:defaultValue
+                for (what, e) in [("sh:values", &shape.values), ("sh:defaultValue", &shape.default_value)] {
+                    let Some(e) = e.as_ref().filter(|_| what == "sh:values" || values.is_empty()) else { continue };
+                    match self.eval(e, Some(focus), &Scope::default()) {
+                        Ok(out) => {
+                            for x in out {
+                                if !values.contains(&x) {
+                                    values.push(x);
+                                }
+                            }
+                        }
+                        Err(stop) => {
+                            sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: stop.reason(what) });
+                            return;
+                        }
                     }
-                }
-                if let (true, Some(d)) = (values.is_empty(), &shape.default_value) {
-                    values.push(self.id(d));
                 }
                 values
             }
@@ -449,7 +531,7 @@ impl<'a> Engine<'a> {
 
     /// Whether `v` conforms to shape `si`: no result of a disallowed
     /// severity, the report's set, and nothing unevaluated.
-    fn conforms(&mut self, si: usize, v: u32) -> Tri {
+    pub(super) fn conforms(&mut self, si: usize, v: u32) -> Tri {
         let mut inner = Sink::default();
         self.validate(si, v, &mut inner);
         if inner.found.iter().any(|f| self.disallowed.contains(self.shapes[f.shape].severity.as_str())) {
@@ -808,6 +890,35 @@ impl<'a> Engine<'a> {
                     }
                 }
             },
+            Component::Expression(e) => {
+                let yes = self.id(&Term::Literal(Literal::from(true)));
+                for &v in values {
+                    let scope = Scope { vars: vec![("value".to_string(), v)], args: Vec::new() };
+                    match self.eval(e, Some(focus), &scope) {
+                        Ok(out) if out == [yes] => {}
+                        Ok(_) => found(sink, Some(self.term(v))),
+                        Err(stop) => unread(sink, stop.reason("sh:expression")),
+                    }
+                }
+            }
+            Component::NodeByExpression(e) => {
+                for &v in values {
+                    match self.eval(e, Some(v), &Scope::default()) {
+                        Ok(out) => {
+                            for s in out {
+                                match self.named.get(&self.term(s)).copied() {
+                                    Some(t) => {
+                                        let answer = self.conforms(t, v);
+                                        self.answer(answer, si, focus, v, c, sink);
+                                    }
+                                    None => unread(sink, format!("sh:nodeByExpression: evaluation failure: {} is not the IRI of a shape", self.term(s))),
+                                }
+                            }
+                        }
+                        Err(stop) => unread(sink, stop.reason("sh:nodeByExpression")),
+                    }
+                }
+            }
             Component::Unevaluated { reason, .. } => unread(sink, reason.clone()),
         }
     }

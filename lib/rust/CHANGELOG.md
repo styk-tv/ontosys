@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.22.20 — node expressions
+
+- SHACL 1.2's node expressions are evaluated: the `shnex:` library and the
+  custom functions a shapes graph declares, in `sh:values`, `sh:defaultValue`,
+  `sh:targetNode`, `sh:deactivated`, `sh:expression` and
+  `sh:nodeByExpression`. `shapes::evaluate` evaluates one on its own. SPARQL's
+  functions (`sparql:`) are unevaluated. Before, each was unevaluated, except
+  that a blank `sh:targetNode` was read as a constant, and
+  `sh:deactivated "true"` (a string) deactivated its shape.
+- `sh:lessThan` and the ranges order each of XSD's date and time types against
+  its own kind. Before, only `xsd:dateTime` was ordered.
+- Shape checks and node expressions nested past 64 levels are unevaluated.
+  Before, a shape that reaches itself along a long enough chain of nodes
+  overflowed the stack.
+
 ## 0.22.19 — the caller's conformance-disallow set
 
 - `ontosys validate --disallow SEVERITY` (repeatable) and

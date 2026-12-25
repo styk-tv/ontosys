@@ -177,6 +177,11 @@ fn nested_shapes_answer_in_three_values() {
     // a shape that reaches itself on the same node
     let r = check(":S sh:targetNode :a ; sh:node :S .", ":a :p 1 .");
     assert_eq!(unread(&r), ["<a> sh:Node: a nested shape could not be evaluated on <a>"]);
+    // and along a chain of nodes past the levels a stack holds, on a thread of the default stack
+    let chain: Vec<String> = (0..500).map(|i| format!(":n{i} :next :n{} .", i + 1)).collect();
+    let r = check(":S sh:targetNode :n0 ; sh:property [ sh:path :next ; sh:node :S ] .", &chain.join(" "));
+    assert_eq!(unread(&r), ["<n0> sh:Node: a nested shape could not be evaluated on <n1>"]);
+    assert_eq!(check(":S sh:targetNode :n480 ; sh:property [ sh:path :next ; sh:node :S ] .", &chain.join(" ")).verdict(), Verdict::Conforms, "a chain of 20 nodes is checked");
 }
 
 #[test]
@@ -289,7 +294,7 @@ fn shapes_that_do_not_read_are_an_error() {
 fn the_shipped_shapes_read_whole_and_check_a_build_fragment() {
     let s = Shapes::shipped();
     assert!(s.len() > 17, "17 node shapes and their property shapes: {}", s.len());
-    let unread_parts: Vec<&ir::Component> = s.shapes.iter().flat_map(|x| &x.components).filter(|c| matches!(c, ir::Component::Unevaluated { .. } | ir::Component::Pattern(Err(_)))).collect();
+    let unread_parts: Vec<&ir::Component> = s.compiled.shapes.iter().flat_map(|x| &x.components).filter(|c| matches!(c, ir::Component::Unevaluated { .. } | ir::Component::Pattern(Err(_)))).collect();
     assert!(unread_parts.is_empty(), "every shipped constraint is evaluated here: {unread_parts:?}");
     let oc = crate::ontology::OC.prefix();
     let est = |basis: &str, upper: &str| {
@@ -458,7 +463,7 @@ fn values_and_default_values_add_their_constants_to_the_value_nodes() {
     assert_eq!(found(&r), ["<a> sh:MaxCount -"], "a value added to the data's");
     assert_eq!(check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:values 1 ; sh:maxCount 1 ] .", ":a :p 1 .").verdict(), Verdict::Conforms, "a set: once");
     for (c, want) in [
-        ("sh:path :p ; sh:values [ :x :y ]", "sh:values is a node expression, not evaluated here"),
+        ("sh:path :p ; sh:values [ :x :y ]", "sh:values: _:"),
         ("sh:path [ sh:inversePath :p ] ; sh:defaultValue 1", "sh:defaultValue is on a shape with no predicate path"),
         ("sh:path :p ; sh:defaultValue 1 , 2", "sh:defaultValue has more than one value"),
     ] {
@@ -623,9 +628,10 @@ fn property_pairs_compare_the_value_nodes_with_another_path() {
     assert_eq!(check(&p("sh:lessThanOrEquals :q"), ":a :p 2 . :a :q 2 .").verdict(), Verdict::Conforms);
     assert_eq!(check(&p("sh:lessThan :q"), ":a :p 2 . :a :q 2 .").verdict(), Verdict::Violated);
     assert_eq!(check(&p("sh:lessThanOrEquals :q"), ":a :p true . :a :q false .").verdict(), Verdict::Violated);
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p \"2020-01-01\"^^xsd:date . :a :q \"2021-01-01\"^^xsd:date .").verdict(), Verdict::Conforms, "dates of one kind are ordered");
     // kinds not ordered here are unevaluated, never guessed
     for (v, o, why) in [
-        ("\"2020-01-01\"^^xsd:date", "\"2021-01-01\"^^xsd:date", "values of <http://www.w3.org/2001/XMLSchema#date> are not ordered here"),
+        ("\"P1D\"^^xsd:duration", "\"P2D\"^^xsd:duration", "values of <http://www.w3.org/2001/XMLSchema#duration> are not ordered here"),
         ("\"a\"@en", "\"b\"@en", "language-tagged strings are not ordered here"),
         ("\"1.000000059604644775390625\"^^xsd:float", "2", "halfway between two floats"),
     ] {

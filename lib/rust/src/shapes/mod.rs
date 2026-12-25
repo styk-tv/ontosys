@@ -23,6 +23,14 @@
 //! here) leaves its whole shape unevaluated, and an
 //! `sh:entailment` not supported leaves every shape so.
 //!
+//! **Node expressions** (SHACL 1.2 Node Expressions) are read with the
+//! shapes and evaluated on the data: at `sh:values`, `sh:defaultValue`,
+//! `sh:targetNode`, `sh:deactivated`, `sh:expression` and
+//! `sh:nodeByExpression`, and alone by [`evaluate`]. The library's functions
+//! and custom ones are evaluated; SPARQL's (`sparql:`) are not, and are
+//! unevaluated. An evaluation has three outcomes, never folded: its output
+//! nodes, SHACL's evaluation failure, or not evaluated here.
+//!
 //! ```
 //! use ontosys::shapes::{validate, Data, Shapes, Verdict};
 //! let shapes = Shapes::read_turtle(&["@prefix sh: <http://www.w3.org/ns/shacl#> .
@@ -34,6 +42,8 @@
 //! ```
 
 mod engine;
+mod eval;
+mod expr;
 mod graph;
 mod ir;
 mod number;
@@ -42,15 +52,20 @@ mod time;
 mod unicode;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_expr;
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::str::FromStr;
 
 use oxigraph::io::RdfFormat;
 use oxigraph::model::{Literal, Term};
 
+use eval::{Scope, Stop};
+use expr::Expr;
 use graph::Graph;
-use ir::{Path, Shape};
+use ir::Path;
 
 /// The SHACL namespace.
 pub const SH: &str = "http://www.w3.org/ns/shacl#";
@@ -72,10 +87,11 @@ pub const MAX_RULE_OCCURRENCES: usize = 1 << 24;
 /// A shapes graph, read.
 #[derive(Debug)]
 pub struct Shapes {
-    shapes: Vec<Shape>,
-    /// Why no shape is evaluated, when the graph forbids it.
-    refusals: Vec<String>,
-    /// The shapes graph, for the shapes the data names by `sh:shape`.
+    /// Its shapes, why none is evaluated where the graph forbids it, and its
+    /// custom node expression functions.
+    compiled: ir::Compiled,
+    /// The shapes graph, for the shapes the data names by `sh:shape` and the
+    /// node expressions [`evaluate`] reads.
     graph: Graph,
 }
 
@@ -84,8 +100,7 @@ impl Shapes {
     pub fn read_turtle(texts: &[&str]) -> anyhow::Result<Shapes> {
         let texts: Vec<(&str, RdfFormat)> = texts.iter().map(|t| (*t, RdfFormat::Turtle)).collect();
         let graph = Graph::read(&texts)?;
-        let ir::Compiled { shapes, refusals } = ir::compile(&graph);
-        Ok(Shapes { shapes, refusals, graph })
+        Ok(Shapes { compiled: ir::compile(&graph), graph })
     }
 
     /// The shapes ontosys ships ([`SHIPPED`]).
@@ -95,12 +110,12 @@ impl Shapes {
 
     /// How many shapes, nested ones included.
     pub fn len(&self) -> usize {
-        self.shapes.len()
+        self.compiled.shapes.len()
     }
 
     /// Whether there are no shapes.
     pub fn is_empty(&self) -> bool {
-        self.shapes.is_empty()
+        self.compiled.shapes.is_empty()
     }
 }
 
@@ -235,18 +250,19 @@ pub fn validate_disallowing(shapes: &Shapes, data: &Data, disallowed: &[&str]) -
 /// the severities `disallowed` breaking conformance.
 pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize, disallowed: &[&str]) -> Report {
     let disallowed: BTreeSet<String> = disallowed.iter().map(|d| d.to_string()).collect();
-    if !shapes.refusals.is_empty() {
-        let unevaluated = shapes
+    let (compiled, shapes_graph) = (&shapes.compiled, &shapes.graph);
+    if !compiled.refusals.is_empty() {
+        let unevaluated = compiled
             .refusals
             .iter()
             .map(|reason| Unevaluated { focus: None, shape: "(the shapes graph)".to_string(), component: None, reason: reason.clone(), source: String::new() })
             .collect();
         return Report { shapes: shapes.len(), triples: data.triples(), checks: 0, closures: 0, results: Vec::new(), unevaluated, disallowed };
     }
-    let mut engine = engine::Engine::new(&shapes.shapes, &data.graph, limit, &disallowed);
+    let mut engine = engine::Engine::new(&compiled.shapes, &compiled.functions, &data.graph, limit, &disallowed);
     let mut sink = engine::Sink::default();
     engine.run(&mut sink);
-    let source = |si: usize| match &shapes.shapes[si].node {
+    let source = |si: usize| match &compiled.shapes[si].node {
         Term::NamedNode(n) => format!("<{}>", n.as_str()),
         _ => format!("_:shShape{si}"),
     };
@@ -254,7 +270,7 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize, disall
         .found
         .into_iter()
         .map(|f| {
-            let s = &shapes.shapes[f.shape];
+            let s = &compiled.shapes[f.shape];
             let path = match f.path {
                 Some(p) => Some(Path::Predicate(p)),
                 None => s.path.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
@@ -280,13 +296,13 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize, disall
         .into_iter()
         .map(|u| Unevaluated {
             focus: u.focus.map(|f| f.to_string()),
-            shape: shapes.shapes[u.shape].name.clone(),
+            shape: compiled.shapes[u.shape].name.clone(),
             component: u.component,
             reason: u.reason,
             source: source(u.shape),
         })
         .collect();
-    unevaluated.extend(unread_shape_names(shapes, data));
+    unevaluated.extend(unread_shape_names(compiled, shapes_graph, data));
     unevaluated.sort();
     unevaluated.dedup();
     let (checks, closures) = (engine.checks, engine.closures);
@@ -297,17 +313,16 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize, disall
 /// value is not an IRI, or names a node the shapes graph says something about
 /// in SHACL's terms without it being read as a shape. A value the shapes
 /// graph says nothing about is no shape, and so no target.
-fn unread_shape_names(shapes: &Shapes, data: &Data) -> Vec<Unevaluated> {
+fn unread_shape_names(compiled: &ir::Compiled, sg: &Graph, data: &Data) -> Vec<Unevaluated> {
     let g = &data.graph;
     let Some(p) = g.iri(&format!("{SH}shape")) else { return Vec::new() };
-    let read: std::collections::HashSet<&Term> = shapes.shapes.iter().map(|s| &s.node).collect();
+    let read: std::collections::HashSet<&Term> = compiled.shapes.iter().map(|s| &s.node).collect();
     let mut out = Vec::new();
     for &[_, o, n] in g.with_predicate(p) {
         let (named, focus) = (g.term(o), g.term(n).to_string());
         let reason = match named {
             Term::NamedNode(_) if read.contains(named) => continue,
             Term::NamedNode(_) => {
-                let sg = &shapes.graph;
                 let says = sg.id(named).is_some_and(|s| sg.about(s).iter().any(|t| matches!(sg.term(t[1]), Term::NamedNode(x) if x.as_str().starts_with(SH))));
                 if !says {
                     continue;
@@ -319,6 +334,59 @@ fn unread_shape_names(shapes: &Shapes, data: &Data) -> Vec<Unevaluated> {
         out.push(Unevaluated { focus: Some(focus), shape: named.to_string(), component: None, reason, source: String::new() });
     }
     out
+}
+
+/// What a node expression evaluated to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Evaluation {
+    /// Its output nodes, in order, as N-Triples writes them.
+    Nodes(Vec<String>),
+    /// SHACL's evaluation failure, with why.
+    Failure(String),
+    /// Not evaluated here, with why.
+    Unevaluated(String),
+}
+
+/// The output nodes of the node expression `expression` of the shapes graph,
+/// with `data` as the focus graph, as SHACL 1.2 Node Expressions' `evalExpr`
+/// gives them: on `focus`, or on no focus node, with `scope`'s nodes for
+/// `shnex:var`. Terms are given as N-Triples writes them, a blank node by the
+/// label the shapes text gives it (so a text in N-Triples keeps its labels).
+/// A term that does not read is an error.
+///
+/// ```
+/// use ontosys::shapes::{evaluate, Data, Evaluation, Shapes};
+/// let shapes = Shapes::read_turtle(&["_:e <http://www.w3.org/ns/shacl-node-expr#count> _:l .
+///     _:l <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://e/a> .
+///     _:l <http://www.w3.org/1999/02/22-rdf-syntax-ns#rest> <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> ."]).unwrap();
+/// let data = Data::read_ntriples(&[]).unwrap();
+/// let count = evaluate(&shapes, &data, "_:e", None, &[]).unwrap();
+/// assert_eq!(count, Evaluation::Nodes(vec!["\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string()]));
+/// ```
+pub fn evaluate(shapes: &Shapes, data: &Data, expression: &str, focus: Option<&str>, scope: &[(&str, &str)]) -> anyhow::Result<Evaluation> {
+    let term = |t: &str| Term::from_str(t).map_err(|e| anyhow::anyhow!("{t} is not a term as N-Triples writes one: {e}"));
+    let at = term(expression)?;
+    let focus = focus.map(term).transpose()?;
+    let scope: Vec<(&str, Term)> = scope.iter().map(|(k, v)| term(v).map(|v| (*k, v))).collect::<anyhow::Result<_>>()?;
+    if !shapes.compiled.refusals.is_empty() {
+        return Ok(Evaluation::Unevaluated(shapes.compiled.refusals.join("; ")));
+    }
+    let mut compiled = shapes.compiled.clone();
+    let e = match (shapes.graph.id(&at), &at) {
+        (Some(n), _) => ir::compile_expression(&shapes.graph, &mut compiled, n),
+        // a blank node the shapes graph says nothing of is the empty expression
+        (None, Term::BlankNode(_)) => Expr::Empty,
+        (None, _) => Expr::Constant(at),
+    };
+    let disallowed: BTreeSet<String> = DISALLOWED.iter().map(|d| d.to_string()).collect();
+    let mut engine = engine::Engine::new(&compiled.shapes, &compiled.functions, &data.graph, MAX_RULE_OCCURRENCES, &disallowed);
+    let focus = focus.map(|f| engine.id(&f));
+    let vars = scope.iter().map(|(k, v)| (k.to_string(), engine.id(v))).collect();
+    Ok(match engine.eval(&e, focus, &Scope { vars, args: Vec::new() }) {
+        Ok(nodes) => Evaluation::Nodes(nodes.into_iter().map(|n| engine.term(n).to_string()).collect()),
+        Err(Stop::Failure(why)) => Evaluation::Failure(why),
+        Err(Stop::Unread(why)) => Evaluation::Unevaluated(why),
+    })
 }
 
 /// A path as RDF, in SHACL's own syntax: a predicate as itself, anything else

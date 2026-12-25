@@ -4,15 +4,15 @@
 //! exactly too, then rounded to their nearest double by fastwsp, as XSD 1.1
 //! maps them; numbers of two types are compared as XPath promotes them.
 //! Terms are ordered as SPARQL's `<` orders them, dates and times by
-//! [`super::time`].
+//! [`super::time`], and as `ORDER BY` sorts them ([`sort_order`]); integers
+//! and decimals are summed exactly, as `SUM` adds them ([`sum`]).
 
 use std::cmp::Ordering;
 
 use fastwsp::ground::wide::{WideInteger, WideRational};
-use oxigraph::model::{Literal, Term};
-use oxsdatatypes::DateTime;
+use oxigraph::model::{Literal, NamedNode, Term};
 
-use super::time;
+use super::time::{self, Moment};
 
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
@@ -285,7 +285,7 @@ enum Kind {
     Number(Numeric),
     Text(String),
     Boolean(bool),
-    DateTime(DateTime),
+    Moment(Moment),
     /// A literal not ordered here: the family of datatypes SPARQL orders it
     /// among (its datatype's IRI, or [`NUMERIC`]), and why.
     Unread(String, String),
@@ -299,7 +299,7 @@ impl Kind {
             Kind::Number(_) => NUMERIC,
             Kind::Text(_) => "string",
             Kind::Boolean(_) => "boolean",
-            Kind::DateTime(_) => "dateTime",
+            Kind::Moment(m) => m.family(),
             Kind::Unread(family, _) => family,
         }
     }
@@ -329,11 +329,10 @@ fn kind(t: &Term) -> Option<Kind> {
             _ => None,
         },
         // xsd:dateTimeStamp is xsd:dateTime with its timezone required
-        Some(local @ ("dateTime" | "dateTimeStamp")) => match time::well_formed(local, l.value()) {
-            Some(true) => Some(time::date_time(l.value()).map_or_else(|why| Kind::Unread("dateTime".to_string(), why), Kind::DateTime)),
+        Some(local) if time::KINDS.contains(&local) => match time::well_formed(local, l.value()) {
+            Some(true) => Some(time::moment(local, l.value()).map_or_else(|why| Kind::Unread(if local == "dateTimeStamp" { "dateTime" } else { local }.to_string(), why), Kind::Moment)),
             _ => None,
         },
-        Some(local) if time::well_formed(local, l.value()) == Some(false) => None,
         _ => Some(Kind::Unread(datatype.to_string(), format!("values of {} are not ordered here", l.datatype()))),
     }
 }
@@ -352,24 +351,111 @@ fn ordered(a: &Kind, b: &Kind) -> Compared {
         // UTF-8's byte order is code point order
         (Kind::Text(x), Kind::Text(y)) => Compared::Ordered(x.cmp(y)),
         (Kind::Boolean(x), Kind::Boolean(y)) => Compared::Ordered(x.cmp(y)),
-        // XSD's partial order: none within 14 hours where one has a timezone and the other none
-        (Kind::DateTime(x), Kind::DateTime(y)) => x.partial_cmp(y).map_or(Compared::Incomparable, Compared::Ordered),
+        // XSD's partial order within a kind: none within 14 hours where one has a timezone and the other none
+        (Kind::Moment(x), Kind::Moment(y)) => x.partial_cmp(y).map_or(Compared::Incomparable, Compared::Ordered),
         _ => Compared::Incomparable,
     }
 }
 
 /// `a` against `b` by SPARQL's `<`, as `sh:lessThan` compares a value node
 /// with another node: numbers exactly, strings by code point, `false` before
-/// `true`, dates and times by XSD's partial order. A pair SPARQL has no order
-/// for (an IRI, a blank node, an ill-formed literal, kinds of two families,
-/// or two dates and times of which one has a timezone and is within 14
-/// hours of the other) cannot be compared; a pair of one family not ordered
-/// here, such as two dates, is unread.
+/// `true`, dates and times of one kind by XSD's partial order. A pair SPARQL
+/// has no order for (an IRI, a blank node, an ill-formed literal, kinds of
+/// two families, or two dates and times of which one has a timezone and is
+/// within 14 hours of the other) cannot be compared; a pair of one family not
+/// ordered here, such as two durations, is unread.
 pub fn order(a: &Term, b: &Term) -> Compared {
     match (kind(a), kind(b)) {
         (Some(x), Some(y)) => ordered(&x, &y),
         _ => Compared::Incomparable,
     }
+}
+
+/// Two terms, or no term (`None`, unbound), as SPARQL's `ORDER BY` sorts
+/// them: unbound first, then blank nodes, IRIs and literals; IRIs by their
+/// text; literals by [`order`] where it orders them. Where SPARQL leaves the
+/// order to the implementation it is a fixed one here: two blank nodes by
+/// label, two literals `<` has no order for by datatype, language tag and
+/// text. A pair `<` orders that is not ordered here is unread: why.
+pub fn sort_order(a: Option<&Term>, b: Option<&Term>) -> Result<Ordering, String> {
+    let rank = |t: Option<&Term>| match t {
+        None => 0,
+        Some(Term::BlankNode(_)) => 1,
+        Some(Term::NamedNode(_)) => 2,
+        Some(_) => 3,
+    };
+    match (a, b) {
+        (Some(Term::BlankNode(x)), Some(Term::BlankNode(y))) => Ok(x.as_str().cmp(y.as_str())),
+        (Some(Term::NamedNode(x)), Some(Term::NamedNode(y))) => Ok(x.as_str().cmp(y.as_str())),
+        (Some(x @ Term::Literal(l)), Some(y @ Term::Literal(m))) => match order(x, y) {
+            Compared::Ordered(o) => Ok(o),
+            Compared::Unread(why) => Err(why),
+            Compared::Incomparable => Ok((l.datatype().as_str(), l.language(), l.value()).cmp(&(m.datatype().as_str(), m.language(), m.value()))),
+        },
+        _ => Ok(rank(a).cmp(&rank(b))),
+    }
+}
+
+/// What SPARQL's `SUM` gives for some terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sum {
+    /// The sum, in XSD's canonical text.
+    Value(Literal),
+    /// A term that is not a number: SPARQL's error, with why.
+    Error(String),
+    /// Not summed here: why.
+    Unread(String),
+}
+
+/// `terms` added as SPARQL's `SUM` adds them, by XPath's `op:numeric-add`
+/// from 0: exactly, by fastwsp, where each is an integer or a decimal; an
+/// `xsd:integer` where every term is of an integer type, else an
+/// `xsd:decimal`. A sum with a double or a float is not taken here.
+pub fn sum(terms: &[Term]) -> Sum {
+    let mut total = WideRational::integer(&WideInteger::new(0, BUDGET).expect("0 is within any budget"));
+    let mut integer = true;
+    for t in terms {
+        let Term::Literal(l) = t else { return Sum::Error(format!("{t} is not a number")) };
+        match literal(l) {
+            Number::Exact(r) => {
+                integer &= xsd_local(l.datatype().as_str()).is_some_and(|local| INTEGERS.iter().any(|(name, ..)| *name == local));
+                match total.checked_add(&r) {
+                    Ok(x) => total = x,
+                    Err(e) => return Sum::Unread(format!("fastwsp refused the sum: {e}")),
+                }
+            }
+            Number::Double(_) | Number::Float(_) => return Sum::Unread(format!("a sum with a double or a float is not taken here: {t}")),
+            Number::Unread(why) => return Sum::Unread(why),
+            Number::IllFormed | Number::NotNumeric => return Sum::Error(format!("{t} is not a number")),
+        }
+    }
+    let xsd = |local: &str| NamedNode::new_unchecked(format!("{XSD}{local}"));
+    if integer {
+        return Sum::Value(Literal::new_typed_literal(total.numerator().to_string(), xsd("integer")));
+    }
+    // a total of readable decimals has a text within the budget; kept fallible all the same
+    decimal_text(&total).map_or_else(Sum::Unread, |text| Sum::Value(Literal::new_typed_literal(text, xsd("decimal"))))
+}
+
+/// XSD 1.1's canonical text of a decimal value: its digits with a point and
+/// at least one digit after it, no other leading or trailing zero. The value
+/// is scaled by ten until it is whole: one with no finite decimal text grows
+/// past fastwsp's budget instead, an `Err`.
+fn decimal_text(r: &WideRational) -> Result<String, String> {
+    let ten = WideRational::integer(&WideInteger::new(10, BUDGET).expect("10 is within any budget"));
+    let (mut scaled, mut places) = (r.clone(), 0usize);
+    while scaled.denominator().to_string() != "1" {
+        scaled = scaled.checked_mul(&ten).map_err(|e| format!("fastwsp refused the decimal text of {r}: {e}"))?;
+        places += 1;
+    }
+    let n = scaled.numerator().to_string();
+    let (sign, digits) = n.strip_prefix('-').map_or(("", n.as_str()), |d| ("-", d));
+    if places == 0 {
+        return Ok(format!("{sign}{digits}.0"));
+    }
+    let digits = format!("{digits:0>width$}", width = places + 1);
+    let (whole, fraction) = digits.split_at(digits.len() - places);
+    Ok(format!("{sign}{whole}.{fraction}"))
 }
 
 /// Whether a literal's text is of the datatype it names, for the datatypes
@@ -441,7 +527,7 @@ mod tests {
     fn bounds_not_read_and_numbers_past_the_budget_are_unread_never_guessed() {
         let two = typed("2", "integer");
         assert!(matches!(compare(&two, &typed("1.000000059604644775390625", "float")), Compared::Unread(w) if w.starts_with("the bound: the value")));
-        assert!(matches!(compare(&two, &typed("2026-01-01", "date")), Compared::Unread(w) if w.starts_with("the bound: values of <http://www.w3.org/2001/XMLSchema#date>")));
+        assert!(matches!(compare(&two, &typed("P1D", "duration")), Compared::Unread(w) if w.starts_with("the bound: values of <http://www.w3.org/2001/XMLSchema#duration>")));
         assert!(matches!(compare(&two, &typed("x", "integer")), Compared::Unread(w) if w.contains("ill-formed")));
         assert!(matches!(compare(&two, &Term::NamedNode(NamedNode::new_unchecked("http://e/x"))), Compared::Unread(w) if w.contains("not a literal")));
         let huge = "9".repeat(2000);
@@ -466,9 +552,15 @@ mod tests {
         assert!(matches!(compare(&past, &bound), Compared::Unread(w) if w.contains("oxsdatatypes does not hold")));
         assert!(matches!(compare(&typed("2", "integer"), &past), Compared::Unread(w) if w.starts_with("the bound: oxsdatatypes does not hold")));
         assert_eq!(order(&typed("2", "integer"), &past), Compared::Incomparable, "families never mix, held or not");
-        // the families of kinds not ordered here
+        let past_stamp = typed("2002-10-10T12:00:00.123456789012345678901234Z", "dateTimeStamp");
+        assert!(matches!(order(&past_stamp, &bound), Compared::Unread(w) if w.contains("oxsdatatypes does not hold the dateTimeStamp")), "a stamp's family is dateTime");
+        // each kind of date or time in its own family
         let date = typed("2002-10-10", "date");
-        assert!(matches!(order(&date, &typed("2003-01-01", "date")), Compared::Unread(w) if w.contains("XMLSchema#date> are not ordered here")));
+        assert_eq!(order(&date, &typed("2003-01-01", "date")), Compared::Ordered(Ordering::Less));
+        assert_eq!(order(&typed("2002-10-10Z", "date"), &typed("2002-10-10-05:00", "date")), Compared::Ordered(Ordering::Less));
+        assert_eq!(order(&typed("12:00:00", "time"), &typed("09:30:00", "time")), Compared::Ordered(Ordering::Greater));
+        assert_eq!(order(&typed("2002", "gYear"), &date), Compared::Incomparable, "a year is no date");
+        assert!(matches!(order(&typed("P1D", "duration"), &typed("P2D", "duration")), Compared::Unread(w) if w.contains("XMLSchema#duration> are not ordered here")));
         assert_eq!(order(&date, &typed("1", "integer")), Compared::Incomparable);
         assert_eq!(order(&date, &at("2002-10-10T00:00:00Z")), Compared::Incomparable, "a date is no dateTime");
         assert_eq!(order(&typed("2002-02-30", "date"), &date), Compared::Incomparable, "an ill-formed date");
@@ -480,6 +572,7 @@ mod tests {
         assert!(matches!(order(&other, &other), Compared::Unread(w) if w.contains("<http://e/t> are not ordered here")));
         let en = Term::Literal(Literal::new_language_tagged_literal_unchecked("a", "en"));
         assert!(matches!(order(&en, &en), Compared::Unread(w) if w.contains("language-tagged")));
+        assert_eq!(order(&typed("P1D", "duration"), &typed("true", "boolean")), Compared::Incomparable, "a duration is no boolean");
         assert_eq!(order(&en, &Term::Literal(Literal::new_simple_literal("a"))), Compared::Incomparable);
     }
 
@@ -557,6 +650,52 @@ mod tests {
         assert_eq!(compare(&typed("1e", "double"), &two), Compared::Incomparable, "ill-formed");
         assert!(matches!(compare(&typed("1.000000059604644775390625", "decimal"), &typed("1", "float")), Compared::Unread(w) if w.contains("halfway")));
         assert_eq!(compare(&typed("1.000000059604644775390625", "decimal"), &typed("1", "double")), Compared::Ordered(Ordering::Greater), "as a double it is exact");
+    }
+
+    #[test]
+    fn terms_are_sorted_as_sparqls_order_by_sorts_them() {
+        let iri = |l: &str| Term::NamedNode(NamedNode::new_unchecked(format!("http://e/{l}")));
+        let blank = |l: &str| Term::BlankNode(oxigraph::model::BlankNode::new_unchecked(l));
+        let s = |l: &str| Term::Literal(Literal::new_simple_literal(l));
+        let o = |a: Option<&Term>, b: Option<&Term>| sort_order(a, b).unwrap();
+        assert_eq!(o(None, Some(&blank("z"))), Ordering::Less, "unbound first");
+        assert_eq!(o(Some(&blank("z")), Some(&iri("a"))), Ordering::Less, "then blank nodes");
+        assert_eq!(o(Some(&iri("z")), Some(&s("a"))), Ordering::Less, "then IRIs, then literals");
+        assert_eq!(o(Some(&s("a")), None), Ordering::Greater);
+        assert_eq!(o(None, None), Ordering::Equal);
+        assert_eq!(o(Some(&blank("a")), Some(&blank("b"))), Ordering::Less, "blank nodes by label");
+        assert_eq!(o(Some(&iri("B")), Some(&iri("a"))), Ordering::Less, "IRIs by text");
+        assert_eq!(o(Some(&typed("2.5", "decimal")), Some(&typed("3", "integer"))), Ordering::Less, "numbers by value");
+        assert_eq!(o(Some(&typed("10", "integer")), Some(&typed("9", "integer"))), Ordering::Greater);
+        assert_eq!(o(Some(&typed("2", "integer")), Some(&s("1"))), Ordering::Less, "no order by <: by datatype");
+        assert_eq!(o(Some(&typed("NaN", "double")), Some(&typed("1", "double"))), Ordering::Greater, "NaN by its text");
+        assert!(sort_order(Some(&typed("1.000000059604644775390625", "decimal")), Some(&typed("1", "float"))).unwrap_err().contains("halfway"));
+    }
+
+    #[test]
+    fn sums_are_exact_and_written_as_xsd_writes_them() {
+        let total = |ts: &[Term]| {
+            let Sum::Value(l) = sum(ts) else { panic!("{ts:?} has no sum") };
+            (l.value().to_string(), l.datatype().as_str().trim_start_matches(XSD).to_string())
+        };
+        let pair = |v: &str, d: &str| (v.to_string(), d.to_string());
+        assert_eq!(total(&[]), pair("0", "integer"));
+        assert_eq!(total(&[typed("4", "integer"), typed("5", "int"), typed("3", "byte")]), pair("12", "integer"));
+        assert_eq!(total(&[typed("4", "integer"), typed("5.1", "decimal"), typed("3", "integer")]), pair("12.1", "decimal"));
+        assert_eq!(total(&[typed("2.1", "decimal"), typed("37.8", "decimal"), typed("2.1", "decimal")]), pair("42.0", "decimal"));
+        assert_eq!(total(&[typed("-0.05", "decimal"), typed("0.04", "decimal")]), pair("-0.01", "decimal"));
+        assert_eq!(total(&[typed("0.5", "decimal"), typed("-0.5", "decimal")]), pair("0.0", "decimal"));
+        let big = format!("1{}", "0".repeat(300));
+        assert_eq!(total(&[typed(&big, "integer"), typed("1", "integer")]), pair(&format!("1{}1", "0".repeat(299)), "integer"), "past every machine integer");
+        assert!(matches!(sum(&[typed("1", "integer"), Term::Literal(Literal::new_simple_literal("1"))]), Sum::Error(w) if w.contains("is not a number")));
+        assert!(matches!(sum(&[typed("x", "integer")]), Sum::Error(_)), "an ill-formed number");
+        assert!(matches!(sum(&[Term::NamedNode(NamedNode::new_unchecked("http://e/x"))]), Sum::Error(_)));
+        assert!(matches!(sum(&[typed("1", "double")]), Sum::Unread(w) if w.contains("double or a float")));
+        assert!(matches!(sum(&[typed(&"9".repeat(2000), "integer")]), Sum::Unread(w) if w.starts_with("fastwsp refused the integer")));
+        let huge = typed(&"9".repeat(1233), "integer");
+        assert!(matches!(sum(&[huge.clone(), huge]), Sum::Unread(w) if w.starts_with("fastwsp refused the sum")), "a sum past the budget");
+        let third = WideRational::new(&WideInteger::new(1, BUDGET).unwrap(), &WideInteger::new(3, BUDGET).unwrap()).unwrap();
+        assert!(decimal_text(&third).unwrap_err().starts_with("fastwsp refused the decimal text of 1/3"), "a third has no finite decimal");
     }
 
     #[test]

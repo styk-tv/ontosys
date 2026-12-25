@@ -370,18 +370,28 @@ siblings), and SHACL 1.2's `singleLine`, `subsetOf`, `someValue`, `rootClass`, `
 shape's own target nodes, however the node was reached), and the list components `memberShape`, `minListLength`,
 `maxListLength` and `uniqueMembers` (a value node that is not a SHACL list in the data, such as one whose `rdf:rest`
 never ends or that has two `rdf:first`, is a result). `lessThan` and the ranges order integers and decimals exactly, strings by code point, booleans, and
-`xsd:dateTime` by XSD's partial order (oxsdatatypes, oxigraph's own): a time without a timezone within 14 hours of one with a
+XSD's nine date and time types by XSD's partial order, each against its own kind (oxsdatatypes, oxigraph's own): a time without a timezone within 14 hours of one with a
 timezone has no order, so it is a result, as W3C's tests have it. Values of two datatypes no SPARQL operator
 compares, such as a date and a number, are a result too. An `xsd:double` or `xsd:float` text is read exactly and
 rounded to its nearest double by fastwsp, as XSD 1.1 maps it, and numbers of two types are compared as XPath
 promotes them (a decimal compared with a double becomes a double); `NaN` has no order. A float whose nearest double
-lies halfway between two floats is unevaluated: the double cannot say which float it is. A pair of dates or of
+lies halfway between two floats is unevaluated: the double cannot say which float it is. A pair of durations or of
 language-tagged strings is not ordered yet, so it is unevaluated. `datatype` checks the texts of the integer
 types, `xsd:decimal`, `xsd:double`, `xsd:float`, `xsd:boolean`, the strings, `rdf:HTML` and XSD's nine date and time types (by XSD 1.1's patterns, and the days of
 each month). A switch such as `sh:closed` is on only for
 the term `true`, as the W3C tests read it. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, `sh:targetWhere`
 (every node of the data that conforms to its shape), lists of classes, datatypes or node kinds (any one will do),
-and constant `sh:values` and `sh:defaultValue`.
+and node expressions.
+
+SHACL 1.2's node expressions are evaluated wherever it takes one: `sh:values` and `sh:defaultValue`, `sh:targetNode`,
+`sh:deactivated` (on each focus node, where it must give `true` or `false` alone), and the components `sh:expression`
+(each value node must give `true` alone) and `sh:nodeByExpression`. Every function of the `shnex:` library is read,
+and so are the custom functions a shapes graph declares, by named or by listed parameters. Nodes are ordered as
+SPARQL's `ORDER BY` orders them; where SPARQL leaves the order open (blank nodes, literals `<` does not compare) by
+one fixed order: blank nodes by label, literals by datatype, language and text. An expression that breaks a rule of
+the syntax is an evaluation failure. One `validate` cannot finish is unevaluated: SPARQL's functions (`sparql:`), a
+sum with a double or a float, the values of a predicate a property shape derives by `sh:values` or
+`sh:defaultValue`, and an order that a float halfway between two others leaves open.
 
 A path of more than one step (a sequence, an alternative, an inverse of either, or `*`, `+` and `?`) is compiled
 into one of fastwsp's automata and walked over the data, so a cycle in the data ends the walk, never loops it. A
@@ -398,11 +408,15 @@ A shape with `sh:condition` applies only to the focus nodes that conform to each
 that is a node shape and a class, to its superclasses that are both); a condition that cannot be evaluated on a node
 leaves the shape unevaluated there. Nested checks (`sh:node`, `sh:not`, conditions and the rest) are broken only by
 results of a severity that breaks conformance, as the report is: a `sh:Debug` result inside `sh:not` is no failure.
+Shape checks and node expressions nested past 64 levels, counted together, are unevaluated: a shape that reaches
+itself along a chain of nodes nests two levels a node, and a custom function that calls itself one a call.
 A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated: an `sh:`
 term `validate` does not know. It is never read as a constraint, and never skipped.
 An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
 (`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 163 of 173, and leaves none unevaluated. The other 10
-are written in RDF 1.2 syntax, which it does not read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
+are written in RDF 1.2 syntax, which it does not read yet. On SHACL 1.2's node expression tests it agrees on 158, and
+gives no wrong answer: 115 call SPARQL's functions, which it does not evaluate yet, and 9 files are written in RDF
+1.2 syntax. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
 conformance, as SHACL 1.2 has it.
 
 Any N-Triples can be checked against any shapes: `ontosys validate data.nt --shapes shapes.ttl`.
