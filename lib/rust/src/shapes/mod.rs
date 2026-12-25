@@ -235,10 +235,14 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Rep
         .into_iter()
         .map(|f| {
             let s = &shapes.shapes[f.shape];
+            let path = match f.path {
+                Some(p) => Some(Path::Predicate(p)),
+                None => s.path.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
+            };
             Finding {
                 focus: f.focus.to_string(),
-                path: s.path.as_ref().and_then(|p| p.as_ref().ok()).map(Path::text),
-                path_rdf: s.path.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
+                path: path.as_ref().map(Path::text),
+                path_rdf: path,
                 value: f.value.map(|v| v.to_string()),
                 component: f.component,
                 shape: s.name.clone(),

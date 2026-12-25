@@ -2,13 +2,13 @@
 //! each component on the value nodes. Whether a node conforms to a nested
 //! shape has three answers, and an unevaluated one is never a pass.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fastwsp::know::infer::{horn_check, horn_closure, HornRules};
-use oxigraph::model::Term;
+use oxigraph::model::{NamedNode, Term};
 
 use super::graph::Graph;
-use super::ir::{Bound, Component, NodeKind, Path, Shape, Target, Walk};
+use super::ir::{Allowed, Bound, Component, NodeKind, Pair, Path, Shape, Target, Walk};
 use super::number::{self, Compared};
 use super::{regex, RDF, RDFS, SH};
 
@@ -27,6 +27,9 @@ pub struct Found {
     pub shape: usize,
     pub value: Option<Term>,
     pub component: String,
+    /// The result's own path, where it is not the shape's: the predicate of
+    /// the triple `sh:closed` does not allow.
+    pub path: Option<NamedNode>,
 }
 
 /// A check not made, with why.
@@ -346,7 +349,7 @@ impl<'a> Engine<'a> {
 
     fn component(&mut self, si: usize, focus: u32, values: &[u32], c: &Component, sink: &mut Sink) {
         let focus_term = self.term(focus);
-        let found = |sink: &mut Sink, value: Option<Term>| sink.found.push(Found { focus: focus_term.clone(), shape: si, value, component: c.iri() });
+        let found = |sink: &mut Sink, value: Option<Term>| sink.found.push(Found { focus: focus_term.clone(), shape: si, value, component: c.iri(), path: None });
         let unread = |sink: &mut Sink, reason: String| sink.unread.push(Unread { focus: Some(focus_term.clone()), shape: si, component: Some(c.iri()), reason });
         match c {
             Component::Class(classes) => {
@@ -499,6 +502,115 @@ impl<'a> Engine<'a> {
                     self.answer(answer, si, focus, v, c, sink);
                 }
             }
+            Component::Pair(pair, other) => {
+                let others = self.values(focus, &other.path, other.walk.as_ref());
+                match pair {
+                    Pair::Equals => {
+                        for &v in values.iter().filter(|v| !others.contains(v)) {
+                            found(sink, Some(self.term(v)));
+                        }
+                        for &o in others.iter().filter(|o| !values.contains(o)) {
+                            found(sink, Some(self.term(o)));
+                        }
+                    }
+                    Pair::Disjoint => {
+                        for &v in values.iter().filter(|v| others.contains(v)) {
+                            found(sink, Some(self.term(v)));
+                        }
+                    }
+                    Pair::LessThan | Pair::LessThanOrEquals => {
+                        // one result for each pair, as SHACL counts them
+                        for &v in values {
+                            let t = self.term(v);
+                            for &o in &others {
+                                match number::order(&t, &self.term(o)) {
+                                    Compared::Ordered(ord) if (*pair == Pair::LessThan && ord.is_lt()) || (*pair == Pair::LessThanOrEquals && ord.is_le()) => {}
+                                    Compared::Ordered(_) | Compared::Incomparable => found(sink, Some(t.clone())),
+                                    Compared::Unread(why) => unread(sink, why),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Component::LanguageIn(ranges) => {
+                for &v in values {
+                    let t = self.term(v);
+                    let tag = match &t {
+                        Term::Literal(l) => l.language(),
+                        _ => None,
+                    };
+                    if !tag.is_some_and(|tag| ranges.iter().any(|r| lang_matches(tag, r))) {
+                        found(sink, Some(t.clone()));
+                    }
+                }
+            }
+            Component::UniqueLang => {
+                let mut tags: BTreeMap<String, usize> = BTreeMap::new();
+                for &v in values {
+                    if let Term::Literal(l) = self.term(v) {
+                        if let Some(tag) = l.language().filter(|t| !t.is_empty()) {
+                            *tags.entry(tag.to_ascii_lowercase()).or_default() += 1;
+                        }
+                    }
+                }
+                for _ in tags.values().filter(|&&n| n > 1) {
+                    found(sink, None);
+                }
+            }
+            Component::Closed { allowed, ignored } => {
+                let g = self.g;
+                let rdf_type = format!("{RDF}type");
+                for &v in values.iter().filter(|&&v| self.in_data(v)) {
+                    let mut ok: BTreeSet<&str> = ignored.iter().map(String::as_str).collect();
+                    match allowed {
+                        Allowed::Listed(ps) => ok.extend(ps.iter().map(String::as_str)),
+                        Allowed::ByTypes(by) => {
+                            ok.insert(&rdf_type);
+                            for t in self.rdf_type.into_iter().flat_map(|p| g.objects(v, p)) {
+                                ok.extend(by.get(g.term(t)).into_iter().flatten().map(String::as_str));
+                            }
+                        }
+                    }
+                    for &[_, p, o] in g.about(v) {
+                        let Term::NamedNode(p) = g.term(p) else { continue };
+                        if !ok.contains(p.as_str()) {
+                            sink.found.push(Found { focus: focus_term.clone(), shape: si, value: Some(g.term(o).clone()), component: c.iri(), path: Some(p.clone()) });
+                        }
+                    }
+                }
+            }
+            Component::QualifiedMin { shape, siblings, count } | Component::QualifiedMax { shape, siblings, count } => {
+                // value nodes that conform to the shape and to none of its siblings
+                let (mut yes, mut unknown) = (0u64, 0u64);
+                for &v in values {
+                    let mut answer = self.conforms(*shape, v);
+                    for &s in siblings {
+                        if answer == Tri::No {
+                            break;
+                        }
+                        match self.conforms(s, v) {
+                            Tri::Yes => answer = Tri::No,
+                            Tri::Unknown => answer = Tri::Unknown,
+                            Tri::No => {}
+                        }
+                    }
+                    match answer {
+                        Tri::Yes => yes += 1,
+                        Tri::Unknown => unknown += 1,
+                        Tri::No => {}
+                    }
+                }
+                let (fails, holds) = match c {
+                    Component::QualifiedMin { .. } => (yes + unknown < *count, yes >= *count),
+                    _ => (yes > *count, yes + unknown <= *count),
+                };
+                if fails {
+                    found(sink, None);
+                } else if !holds {
+                    unread(sink, format!("{unknown} value nodes could not be checked against the qualified shape, so the count is not known"));
+                }
+            }
             Component::Unevaluated { reason, .. } => unread(sink, reason.clone()),
         }
     }
@@ -509,7 +621,7 @@ impl<'a> Engine<'a> {
         let focus = self.term(focus);
         match answer {
             Tri::Yes => {}
-            Tri::No => sink.found.push(Found { focus, shape: si, value: Some(self.term(v)), component: c.iri() }),
+            Tri::No => sink.found.push(Found { focus, shape: si, value: Some(self.term(v)), component: c.iri(), path: None }),
             Tri::Unknown => sink.unread.push(Unread {
                 focus: Some(focus),
                 shape: si,
@@ -527,5 +639,16 @@ fn text(t: &Term) -> Option<&str> {
         Term::NamedNode(n) => Some(n.as_str()),
         Term::Literal(l) => Some(l.value()),
         _ => None,
+    }
+}
+
+/// SPARQL's `langMatches` with a basic language range (RFC 4647 §3.3.1): the
+/// tag, or the tag up to a hyphen, equals the range, ignoring case; `*` takes
+/// any tag.
+fn lang_matches(tag: &str, range: &str) -> bool {
+    let tag = tag.to_ascii_lowercase();
+    match range {
+        "*" => !tag.is_empty(),
+        r => tag == r || tag.strip_prefix(r).is_some_and(|rest| rest.starts_with('-')),
     }
 }

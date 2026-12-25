@@ -147,6 +147,52 @@ pub fn compare(value: &Term, bound: &Term) -> Compared {
     }
 }
 
+/// What SPARQL's `<` orders a term as.
+enum Kind {
+    Number(WideRational),
+    Text(String),
+    Boolean(bool),
+}
+
+/// The kind a term is ordered as: `Ok(None)` where SPARQL has no order for it
+/// (an IRI, a blank node, an ill-formed literal), `Err` where it is not
+/// ordered here.
+fn kind(t: &Term) -> Result<Option<Kind>, String> {
+    let Term::Literal(l) = t else { return Ok(None) };
+    match literal(l) {
+        Number::Exact(v) => Ok(Some(Kind::Number(v))),
+        Number::Unread(why) => Err(why),
+        Number::IllFormed => Ok(None),
+        Number::NotNumeric => match (l.language(), xsd_local(l.datatype().as_str())) {
+            (Some(_), _) => Err(format!("language-tagged strings are not ordered here: {t}")),
+            (None, Some("string")) => Ok(Some(Kind::Text(l.value().to_string()))),
+            (None, Some("boolean")) => Ok(match l.value() {
+                "true" | "1" => Some(Kind::Boolean(true)),
+                "false" | "0" => Some(Kind::Boolean(false)),
+                _ => None,
+            }),
+            _ => Err(format!("values of {} are not ordered here", l.datatype())),
+        },
+    }
+}
+
+/// `a` against `b` by SPARQL's `<`, as `sh:lessThan` compares a value node
+/// with another node: numbers exactly, strings by code point, `false` before
+/// `true`. A pair SPARQL has no order for (an IRI, a blank node, an
+/// ill-formed literal, or two different kinds) cannot be compared; a pair
+/// with a kind not ordered here, such as a date, is unread.
+pub fn order(a: &Term, b: &Term) -> Compared {
+    match (kind(a), kind(b)) {
+        (Ok(None), _) | (_, Ok(None)) => Compared::Incomparable,
+        (Err(why), _) | (_, Err(why)) => Compared::Unread(why),
+        (Ok(Some(Kind::Number(x))), Ok(Some(Kind::Number(y)))) => Compared::Ordered(x.cmp(&y)),
+        // UTF-8's byte order is code point order
+        (Ok(Some(Kind::Text(x))), Ok(Some(Kind::Text(y)))) => Compared::Ordered(x.cmp(&y)),
+        (Ok(Some(Kind::Boolean(x))), Ok(Some(Kind::Boolean(y)))) => Compared::Ordered(x.cmp(&y)),
+        _ => Compared::Incomparable,
+    }
+}
+
 /// Whether a literal's text is of the datatype it names, for the datatypes
 /// whose texts are checked here; another datatype is an `Err` with why.
 pub fn well_formed(l: &Literal) -> Result<bool, String> {

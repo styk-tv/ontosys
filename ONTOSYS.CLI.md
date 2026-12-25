@@ -364,7 +364,11 @@ skipped what it cannot read would pass what it never checked. A constraint, path
 The W3C report then says `sh:conforms false` and lists the unevaluated checks apart from its results. `validate`
 reads SHACL Core's targets, every SHACL path, and the components `class`, `datatype`, `nodeKind`,
 `minCount`, `maxCount`, the four ranges, `minLength`, `maxLength`, `pattern`, `in`, `hasValue`, `node`, `property`,
-`and`, `or`, `not` and `xone`. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
+`and`, `or`, `not`, `xone`, `equals`, `disjoint`, `lessThan`, `lessThanOrEquals`, `languageIn`, `uniqueLang`, `closed`
+(with `ignoredProperties`, and SHACL 1.2's `sh:ByTypes`) and `qualifiedValueShape` (its counts, and disjoint from its
+siblings). `lessThan` orders numbers exactly, strings by code point and booleans; a date, a double or a
+language-tagged string is not ordered yet, so such a pair is unevaluated. A switch such as `sh:closed` is on only for
+the term `true`, as the W3C tests read it. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
 datatypes (any one will do), and constant `sh:values` and `sh:defaultValue`.
 
 A path of more than one step (a sequence, an alternative, an inverse of either, or `*`, `+` and `?`) is compiled
@@ -376,8 +380,9 @@ automaton takes is unevaluated.
 A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated:
 `sh:condition`, or an `sh:` term `validate` does not know. It is never read as a constraint, and never skipped.
 An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
-(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on 74 of the 98 SHACL 1.0 Core tests and leaves the
-other 24 unevaluated. On SHACL 1.2 Core it agrees on 92 of 173. One test sets its own list of the severities that
+(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on 91 of the 98 SHACL 1.0 Core tests and leaves the
+other 7 unevaluated (Unicode categories and case-blind matching in patterns, dates, `rdf:HTML`). On SHACL 1.2 Core
+it agrees on 118 of 173. One test sets its own list of the severities that
 break conformance, which `validate` does not take yet. The rest are unevaluated, or use RDF 1.2 syntax it does not
 read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
 conformance, as SHACL 1.2 has it.

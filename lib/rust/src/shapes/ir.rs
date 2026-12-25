@@ -195,8 +195,59 @@ pub enum Component {
     Or(Vec<usize>),
     Xone(Vec<usize>),
     Not(usize),
+    /// The value nodes against the nodes another path reaches from the focus.
+    Pair(Pair, Other),
+    /// The basic language ranges a value node's tag must match one of,
+    /// lowercased.
+    LanguageIn(Vec<String>),
+    /// No two value nodes with the same language tag.
+    UniqueLang,
+    /// The only predicates a value node may be the subject of.
+    Closed { allowed: Allowed, ignored: BTreeSet<String> },
+    /// At least so many value nodes conform to the shape and to none of its
+    /// siblings.
+    QualifiedMin { shape: usize, siblings: Vec<usize>, count: u64 },
+    /// At most so many.
+    QualifiedMax { shape: usize, siblings: Vec<usize>, count: u64 },
     /// A constraint not evaluated here: its component, and why.
     Unevaluated { component: String, reason: String },
+}
+
+/// What a property pair asks of the value nodes and the other nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pair {
+    Equals,
+    Disjoint,
+    LessThan,
+    LessThanOrEquals,
+}
+
+/// The other path of a property pair, and its automaton when it is longer
+/// than one step.
+#[derive(Debug, Clone)]
+pub struct Other {
+    pub path: Path,
+    pub walk: Option<Walk>,
+}
+
+impl Other {
+    fn of(path: Path) -> Result<Other, String> {
+        let walk = match path.step() {
+            Some(_) => None,
+            None => Some(Walk::of(&path)?),
+        };
+        Ok(Other { path, walk })
+    }
+}
+
+/// The predicates `sh:closed` allows.
+#[derive(Debug, Clone)]
+pub enum Allowed {
+    /// `true`: the IRI paths of the shape's property shapes.
+    Listed(BTreeSet<String>),
+    /// `sh:ByTypes`: by each type of the value node in the data, the
+    /// predicates its shapes allow (types with none left out), and `rdf:type`.
+    ByTypes(HashMap<Term, BTreeSet<String>>),
 }
 
 impl Component {
@@ -223,6 +274,15 @@ impl Component {
             Component::Or(_) => "Or",
             Component::Xone(_) => "Xone",
             Component::Not(_) => "Not",
+            Component::Pair(Pair::Equals, _) => "Equals",
+            Component::Pair(Pair::Disjoint, _) => "Disjoint",
+            Component::Pair(Pair::LessThan, _) => "LessThan",
+            Component::Pair(Pair::LessThanOrEquals, _) => "LessThanOrEquals",
+            Component::LanguageIn(_) => "LanguageIn",
+            Component::UniqueLang => "UniqueLang",
+            Component::Closed { .. } => "Closed",
+            Component::QualifiedMin { .. } => "QualifiedMinCount",
+            Component::QualifiedMax { .. } => "QualifiedMaxCount",
             Component::Unevaluated { component, .. } => return component.clone(),
         };
         format!("{SH}{local}ConstraintComponent")
@@ -306,34 +366,27 @@ fn list(g: &Graph, head: u32) -> Result<Vec<u32>, String> {
 }
 
 /// The parameters of the constraint components evaluated here.
-const EVALUATED: [&str; 20] = [
+const EVALUATED: [&str; 28] = [
     "class", "datatype", "nodeKind", "minCount", "maxCount", "minInclusive", "maxInclusive", "minExclusive", "maxExclusive", "minLength", "maxLength", "pattern", "in",
-    "hasValue", "node", "property", "not", "and", "or", "xone",
+    "hasValue", "node", "property", "not", "and", "or", "xone", "equals", "disjoint", "lessThan", "lessThanOrEquals", "languageIn", "uniqueLang", "closed",
+    "qualifiedValueShape",
 ];
 
 /// The parameters of SHACL 1.2's other constraint components, not evaluated
 /// here. Each is one more condition on the shape, so where another one fails
 /// the shape still fails.
-const KNOWN_UNEVALUATED: [&str; 21] = [
-    "closed",
-    "disjoint",
-    "equals",
+const KNOWN_UNEVALUATED: [&str; 13] = [
     "expression",
-    "languageIn",
-    "lessThan",
-    "lessThanOrEquals",
     "maxListLength",
     "memberShape",
     "minListLength",
     "nodeByExpression",
-    "qualifiedValueShape",
     "reifierShape",
     "rootClass",
     "sparql",
     "singleLine",
     "someValue",
     "subsetOf",
-    "uniqueLang",
     "uniqueMembers",
     "uniqueValuesFor",
 ];
@@ -408,6 +461,70 @@ fn iri_list(g: &Graph, o: u32) -> Result<Vec<NamedNode>, String> {
         return Err("is not a list of IRIs".to_string());
     }
     Ok(iris)
+}
+
+/// Whether an `xsd:boolean` parameter turns its component on: only the term
+/// `true` does, as the W3C tests read SHACL ("1"^^xsd:boolean turns
+/// `sh:uniqueLang` on in no test, and conforms in `uniqueLang-002`); `None`
+/// for a term that is not an `xsd:boolean`.
+fn boolean(t: &Term) -> Option<bool> {
+    match t {
+        Term::Literal(l) if l.datatype().as_str() == "http://www.w3.org/2001/XMLSchema#boolean" => match l.value() {
+            "true" => Some(true),
+            "false" | "0" | "1" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The IRI paths of `n`'s property shapes: SHACL's `sh:property/sh:path`.
+fn property_paths(g: &Graph, n: u32, out: &mut BTreeSet<String>) {
+    for x in g.all(n, &format!("{SH}property")) {
+        for p in g.all(x, &format!("{SH}path")) {
+            if let Term::NamedNode(p) = g.term(p) {
+                out.insert(p.as_str().to_string());
+            }
+        }
+    }
+}
+
+/// SHACL 1.2's `collectProperties` for `sh:closed sh:ByTypes`, each node
+/// visited once.
+fn collect_properties(g: &Graph, s: u32, seen: &mut HashSet<u32>, out: &mut BTreeSet<String>) {
+    if !seen.insert(s) {
+        return;
+    }
+    property_paths(g, s, out);
+    if instance_of(g, s, &[format!("{RDFS}Class")]) {
+        for o in g.all(s, &format!("{RDFS}subClassOf")) {
+            collect_properties(g, o, seen, out);
+        }
+        if let Some(p) = g.iri(&format!("{SH}targetClass")) {
+            for t in g.subjects(p, s).collect::<Vec<_>>() {
+                collect_properties(g, t, seen, out);
+            }
+        }
+    }
+    if instance_of(g, s, &[format!("{SH}NodeShape")]) {
+        for o in g.all(s, &format!("{SH}node")) {
+            collect_properties(g, o, seen, out);
+        }
+    }
+}
+
+/// The predicates `sh:ByTypes` allows for each type the shapes graph gives
+/// any: a type it says nothing about allows none.
+fn by_types(g: &Graph) -> HashMap<Term, BTreeSet<String>> {
+    let mut out = HashMap::new();
+    for t in 0..g.terms() as u32 {
+        let mut allowed = BTreeSet::new();
+        collect_properties(g, t, &mut HashSet::new(), &mut allowed);
+        if !allowed.is_empty() {
+            out.insert(g.term(t).clone(), allowed);
+        }
+    }
+    out
 }
 
 /// A shapes graph read: every shape, and why nothing at all can be evaluated
@@ -639,6 +756,98 @@ impl Compiler<'_> {
                     Err(why) => malformed(&why),
                 },
                 "hasValue" => Component::HasValue(object.clone()),
+                "lessThan" | "lessThanOrEquals" if !is_property => malformed("is on a shape with no sh:path"),
+                "equals" | "disjoint" | "lessThan" | "lessThanOrEquals" => {
+                    let pair = match local {
+                        "equals" => Pair::Equals,
+                        "disjoint" => Pair::Disjoint,
+                        "lessThan" => Pair::LessThan,
+                        _ => Pair::LessThanOrEquals,
+                    };
+                    match self.path(o, 0).and_then(Other::of) {
+                        Ok(other) => Component::Pair(pair, other),
+                        Err(why) => malformed(&why),
+                    }
+                }
+                "languageIn" => match list(g, o) {
+                    Ok(members) => {
+                        let ranges: Option<Vec<String>> = members
+                            .into_iter()
+                            .map(|m| match g.term(m) {
+                                Term::Literal(l) if l.language().is_none() => Some(l.value().to_ascii_lowercase()),
+                                _ => None,
+                            })
+                            .collect();
+                        ranges.map(Component::LanguageIn).unwrap_or_else(|| malformed("is not a list of strings"))
+                    }
+                    Err(why) => malformed(&why),
+                },
+                "uniqueLang" => match boolean(object) {
+                    Some(false) => continue,
+                    Some(true) if is_property => Component::UniqueLang,
+                    Some(true) => malformed("is on a shape with no sh:path"),
+                    None => malformed("is not a boolean"),
+                },
+                "closed" => {
+                    let typed = matches!(object, Term::NamedNode(x) if x.as_str() == format!("{SH}ByTypes"));
+                    let ignored = match g.one(n, &format!("{SH}ignoredProperties")) {
+                        None => Ok(BTreeSet::new()),
+                        Some(l) => iri_list(g, l).map(|ps| ps.iter().map(|p| p.as_str().to_string()).collect()),
+                    };
+                    match (boolean(object), typed, ignored) {
+                        (_, _, Err(why)) => Component::Unevaluated { component: component_of(local), reason: format!("sh:ignoredProperties {why}") },
+                        (Some(false), ..) => continue,
+                        (Some(true), _, Ok(ignored)) => {
+                            let mut allowed = BTreeSet::new();
+                            property_paths(g, n, &mut allowed);
+                            Component::Closed { allowed: Allowed::Listed(allowed), ignored }
+                        }
+                        (None, true, Ok(ignored)) => Component::Closed { allowed: Allowed::ByTypes(by_types(g)), ignored },
+                        (None, false, _) => malformed("is not a boolean or sh:ByTypes"),
+                    }
+                }
+                "qualifiedValueShape" if !is_property => malformed("is on a shape with no sh:path"),
+                "qualifiedValueShape" => {
+                    let bound = |k: &str| g.one(n, &format!("{SH}{k}")).map(|c| g.term(c));
+                    let (min, max) = (bound("qualifiedMinCount"), bound("qualifiedMaxCount"));
+                    let bad = [("qualifiedMinCount", min), ("qualifiedMaxCount", max)].into_iter().find(|(_, c)| c.is_some_and(|c| count(c).is_none()));
+                    if let Some((key, Some(c))) = bad {
+                        s.components.push(Component::Unevaluated { component: component_of(key), reason: format!("sh:{key} is not a non-negative integer: {c}") });
+                        continue;
+                    }
+                    let (min, max) = (min.and_then(count), max.and_then(count));
+                    if min.is_none() && max.is_none() {
+                        // the component's mandatory count is missing: it does not apply
+                        continue;
+                    }
+                    let shape = child(self, o);
+                    let disjoint = g.one(n, &format!("{SH}qualifiedValueShapesDisjoint")).and_then(|d| boolean(g.term(d))) == Some(true);
+                    let mut siblings = Vec::new();
+                    if let (true, Some(property)) = (disjoint, g.iri(&format!("{SH}property"))) {
+                        for parent in g.subjects(property, n).collect::<Vec<_>>() {
+                            for x in g.all(parent, &format!("{SH}property")) {
+                                for y in g.all(x, &format!("{SH}qualifiedValueShape")) {
+                                    if y != o {
+                                        let name = match g.term(y) {
+                                            Term::NamedNode(y) => format!("<{}>", y.as_str()),
+                                            y => format!("{name} sibling {y}"),
+                                        };
+                                        siblings.push(self.shape(y, name));
+                                    }
+                                }
+                            }
+                        }
+                        siblings.sort_unstable();
+                        siblings.dedup();
+                    }
+                    if let Some(c) = min {
+                        s.components.push(Component::QualifiedMin { shape, siblings: siblings.clone(), count: c });
+                    }
+                    if let Some(c) = max {
+                        s.components.push(Component::QualifiedMax { shape, siblings, count: c });
+                    }
+                    continue;
+                }
                 "node" => Component::Node(child(self, o)),
                 "property" => Component::Property(child(self, o)),
                 "not" => Component::Not(child(self, o)),

@@ -129,7 +129,7 @@ fn ranges_compare_exactly_by_fastwsp_and_never_round() {
 
 #[test]
 fn nested_shapes_answer_in_three_values() {
-    let base = ":Num sh:datatype xsd:integer . :Str sh:datatype xsd:string . :Odd sh:closed true .";
+    let base = ":Num sh:datatype xsd:integer . :Str sh:datatype xsd:string . :Odd sh:singleLine true .";
     let on = |c: &str, data: &str| check(&format!("{base} :S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] ."), data);
     assert_eq!(found(&on("sh:node :Num", ":a :p 1 , \"x\" .")), ["<a> sh:Node \"x\""]);
     assert_eq!(found(&on("sh:not :Num", ":a :p 1 , \"x\" .")), ["<a> sh:Not \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
@@ -168,9 +168,18 @@ fn property_shapes_nest_and_paths_turn_round() {
 #[test]
 fn what_is_not_read_is_listed_with_why() {
     let cases = [
-        (":S sh:targetNode :a ; sh:closed true .", "<a> sh:Closed: sh:closed is not evaluated"),
+        (":S sh:targetNode :a ; sh:singleLine true .", "<a> sh:SingleLine: sh:singleLine is not evaluated"),
+        (":S sh:targetNode :a ; sh:closed \"yes\" .", "<a> sh:Closed: sh:closed is not a boolean or sh:ByTypes: \"yes\""),
+        (":S sh:targetNode :a ; sh:closed true ; sh:ignoredProperties ( \"p\" ) .", "<a> sh:Closed: sh:ignoredProperties"),
+        (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:languageIn ( :en ) ] .", "<a> sh:LanguageIn: sh:languageIn is not a list of strings"),
+        (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:languageIn :x ] .", "<a> sh:LanguageIn: sh:languageIn <x> is not a well-formed list"),
+        (":S sh:targetNode :a ; sh:uniqueLang true .", "<a> sh:UniqueLang: sh:uniqueLang is on a shape with no sh:path"),
+        (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:uniqueLang 1 ] .", "<a> sh:UniqueLang: sh:uniqueLang is not a boolean"),
+        (":S sh:targetNode :a ; sh:lessThan :p .", "<a> sh:LessThan: sh:lessThan is on a shape with no sh:path"),
+        (":S sh:targetNode :a ; sh:equals \"p\" .", "<a> sh:Equals: sh:equals the path \"p\" is not a SHACL path"),
+        (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape :T ; sh:qualifiedMaxCount \"two\" ] .", "<a> sh:QualifiedMaxCount: sh:qualifiedMaxCount is not a non-negative integer: \"two\""),
         (":S sh:targetNode :a ; sh:sparql [ ] .", "<a> sh:SPARQL: sh:sparql is not evaluated"),
-        (":S sh:targetNode :a ; sh:qualifiedValueShape :T ; sh:qualifiedMinCount 1 .", "<a> sh:QualifiedMinCount: sh:qualifiedValueShape is not evaluated"),
+        (":S sh:targetNode :a ; sh:qualifiedValueShape :T ; sh:qualifiedMinCount 1 .", "<a> sh:QualifiedMinCount: sh:qualifiedValueShape is on a shape with no sh:path: <T>"),
         (":S sh:targetNode :a ; sh:minCount 1 .", "<a> sh:MinCount: sh:minCount is on a shape with no sh:path: \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
         (":S sh:targetNode :a ; sh:nodeKind :Odd .", "<a> sh:NodeKind: sh:nodeKind is not a node kind: <Odd>"),
         (":S sh:targetNode :a ; sh:datatype \"x\" .", "<a> sh:Datatype: sh:datatype is not an IRI: \"x\""),
@@ -214,7 +223,7 @@ fn deactivated_severity_and_messages() {
 
 #[test]
 fn the_report_is_one_text_whose_digest_fastwsp_gives() {
-    let shapes = ":S sh:targetClass :T ; sh:property [ sh:path :p ; sh:minCount 1 ] , [ sh:path :q ; sh:closed true ] .";
+    let shapes = ":S sh:targetClass :T ; sh:property [ sh:path :p ; sh:minCount 1 ] , [ sh:path :q ; sh:singleLine true ] .";
     let data = ":a a :T . :b a :T ; :p 1 .";
     let (r1, r2) = (check(shapes, data), check(shapes, data));
     assert_eq!(r1.turtle(), r2.turtle(), "blank shapes are named by where they hang, never by the parser's labels");
@@ -472,7 +481,7 @@ fn results_of_severities_outside_the_disallowed_set_do_not_break_conformance() {
     for sev in ["sh:Violation", "sh:Warning", "sh:Info"] {
         assert_eq!(check(&shapes(sev), ":a :p :b .").verdict(), Verdict::Violated, "{sev}");
     }
-    let r = check(&format!("{} :T sh:targetNode :a ; sh:closed true .", shapes("sh:Debug")), ":a :p :b .");
+    let r = check(&format!("{} :T sh:targetNode :a ; sh:singleLine true .", shapes("sh:Debug")), ":a :p :b .");
     assert_eq!(r.verdict(), Verdict::Unevaluated, "a debug result is no pass for what went unevaluated");
 }
 
@@ -559,4 +568,120 @@ fn a_path_fastwsp_refuses_or_that_holds_itself_is_unevaluated() {
     }
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path [ sh:inversePath :p ] ; sh:values 1 ] .", ":a :p :b .");
     assert!(unread(&r)[0].contains("no predicate path"), "an inverse is not a predicate path: {:?}", unread(&r));
+}
+
+#[test]
+fn property_pairs_compare_the_value_nodes_with_another_path() {
+    let p = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] .");
+    // equals: each side's extra nodes
+    assert_eq!(found(&check(&p("sh:equals :q"), ":a :p :b , :c . :a :q :c , :d .")), ["<a> sh:Equals <b>", "<a> sh:Equals <d>"]);
+    assert_eq!(check(&p("sh:equals :q"), ":a :p :b . :a :q :b .").verdict(), Verdict::Conforms);
+    // on a node shape the value node is the focus; the other path may be any SHACL path
+    assert_eq!(found(&check(":S sh:targetNode :a ; sh:equals [ sh:zeroOrOnePath :q ] .", ":a :q :b .")), ["<a> sh:Equals <b>"]);
+    assert_eq!(check(":S sh:targetNode :a ; sh:disjoint ( :q :q ) .", ":a :q :b . :b :q :c .").verdict(), Verdict::Conforms);
+    // disjoint
+    assert_eq!(found(&check(&p("sh:disjoint :q"), ":a :p :b , :c . :a :q :c .")), ["<a> sh:Disjoint <c>"]);
+    // lessThan: one result for each pair that is not less, or cannot be compared
+    let r = check(&p("sh:lessThan :q"), ":a :p 1 , 2 . :a :q \"a\" , 2 .");
+    assert_eq!(found(&r), ["<a> sh:LessThan \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<a> sh:LessThan \"2\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<a> sh:LessThan \"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p 1.5 , 1 . :a :q 2 .").verdict(), Verdict::Conforms, "exact numbers");
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p \"ab\" . :a :q \"b\" .").verdict(), Verdict::Conforms, "strings by code point");
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p false . :a :q true .").verdict(), Verdict::Conforms, "false before true");
+    assert_eq!(found(&check(&p("sh:lessThan :q"), ":a :p :b . :a :q :c .")), ["<a> sh:LessThan <b>"], "IRIs have no order");
+    assert_eq!(found(&check(&p("sh:lessThan :q"), ":a :p \"x\"^^xsd:integer . :a :q 2 .")).len(), 1, "an ill-formed number has none");
+    assert_eq!(found(&check(&p("sh:lessThan :q"), ":a :p \"maybe\"^^xsd:boolean . :a :q true .")).len(), 1, "nor an ill-formed boolean");
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p 2 . :a :q 1 .").verdict(), Verdict::Violated);
+    assert_eq!(check(&p("sh:lessThanOrEquals :q"), ":a :p 2 . :a :q 2 .").verdict(), Verdict::Conforms);
+    assert_eq!(check(&p("sh:lessThan :q"), ":a :p 2 . :a :q 2 .").verdict(), Verdict::Violated);
+    assert_eq!(check(&p("sh:lessThanOrEquals :q"), ":a :p true . :a :q false .").verdict(), Verdict::Violated);
+    // kinds not ordered here are unevaluated, never guessed
+    for (v, o, why) in [
+        ("\"2020-01-01\"^^xsd:date", "\"2021-01-01\"^^xsd:date", "values of <http://www.w3.org/2001/XMLSchema#date> are not ordered here"),
+        ("\"a\"@en", "\"b\"@en", "language-tagged strings are not ordered here"),
+        ("1", "\"2.5\"^^xsd:double", "xsd:double values are rounded"),
+    ] {
+        let r = check(&p("sh:lessThan :q"), &format!(":a :p {v} . :a :q {o} ."));
+        assert_eq!(r.verdict(), Verdict::Unevaluated, "{v} {o}");
+        assert!(unread(&r)[0].contains(why), "{:?}", unread(&r));
+    }
+}
+
+#[test]
+fn language_ranges_and_unique_tags() {
+    let p = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] .");
+    let r = check(&p("sh:languageIn ( \"en\" \"MI\" )"), ":a :p \"x\"@en-NZ , \"y\"@EN , \"z\"@mi , \"w\"@fr , \"v\" , :b , \"u\"@enx .");
+    assert_eq!(found(&r), ["<a> sh:LanguageIn \"u\"@enx", "<a> sh:LanguageIn \"v\"", "<a> sh:LanguageIn \"w\"@fr", "<a> sh:LanguageIn <b>"]);
+    assert_eq!(found(&check(&p("sh:languageIn ( \"*\" )"), ":a :p \"x\"@de , \"y\" .")), ["<a> sh:LanguageIn \"y\""]);
+    // one result for each tag two or more value nodes use, case ignored
+    let r = check(&p("sh:uniqueLang true"), ":a :p \"a\"@en , \"b\"@EN , \"c\"@fr , \"d\"@de , \"e\"@de , \"f\" , \"g\" , :h .");
+    assert_eq!(found(&r), ["<a> sh:UniqueLang -", "<a> sh:UniqueLang -"]);
+    // only the term true turns it on, as W3C's uniqueLang-002 reads it
+    assert_eq!(check(&p("sh:uniqueLang \"1\"^^xsd:boolean"), ":a :p \"a\"@en , \"b\"@en .").verdict(), Verdict::Conforms);
+    assert_eq!(check(&p("sh:uniqueLang \"true\"^^xsd:boolean"), ":a :p \"a\"@en , \"b\"@en .").verdict(), Verdict::Violated);
+    assert!(unread(&check(&p("sh:uniqueLang \"yes\"^^xsd:boolean"), ":a :p \"a\"@en ."))[0].contains("is not a boolean"));
+    assert_eq!(check(&p("sh:uniqueLang false"), ":a :p \"a\"@en , \"b\"@en .").verdict(), Verdict::Conforms);
+}
+
+#[test]
+fn a_closed_shape_reports_each_triple_it_does_not_allow() {
+    let r = check(
+        ":S sh:targetNode :a ; sh:closed true ; sh:ignoredProperties ( rdf:type ) ; sh:property [ sh:path :p ] , [ sh:path ( :q :r ) ] .",
+        ":a a :T ; :p 1 ; :q :b ; :s \"x\" .",
+    );
+    let got: Vec<String> = r.results().iter().map(|f| short(&format!("{} {} {}", f.path.as_deref().unwrap(), f.component, f.value.as_deref().unwrap()))).collect();
+    assert_eq!(got, ["<q> sh:Closed <b>", "<s> sh:Closed \"x\""], "a complex path opens no predicate");
+    assert!(r.turtle().contains("<http://www.w3.org/ns/shacl#resultPath> <http://e/s> ."));
+    assert_eq!(check(":S sh:targetNode :a ; sh:closed false .", ":a :p 1 .").verdict(), Verdict::Conforms);
+    // on a property shape, the value nodes are closed
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:closed true ; sh:property [ sh:path :q ] ] .", ":a :p :b . :b :q 1 ; :r 2 . :a :r 3 .");
+    assert_eq!(found(&r), ["<a> sh:Closed \"2\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
+    // by types: what the shapes say of each type of the value node, by subclass, target and sh:node, and rdf:type
+    let shapes = "
+        :Animal a rdfs:Class ; sh:property [ sh:path :legs ] .
+        :Dog a rdfs:Class ; rdfs:subClassOf :Animal ; sh:property [ sh:path :bark ] .
+        :Named a sh:NodeShape ; sh:targetClass :Dog ; sh:node :Labelled ; sh:property [ sh:path :name ] .
+        :Labelled a sh:NodeShape ; sh:property [ sh:path :label ] .
+        :S sh:targetNode :rex , :cat ; sh:closed sh:ByTypes .";
+    let r = check(shapes, ":rex a :Dog ; :legs 4 ; :bark 1 ; :name 2 ; :label 3 ; :colour 5 . :cat a :Cat ; :legs 4 .");
+    assert_eq!(found(&r), ["<cat> sh:Closed \"4\"^^<http://www.w3.org/2001/XMLSchema#integer>", "<rex> sh:Closed \"5\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
+    // a cycle among the classes is walked once; a graph with no sh:targetClass still reads its classes
+    let shapes = ":A a rdfs:Class ; rdfs:subClassOf :B ; sh:property [ sh:path :a ] . :B a rdfs:Class ; rdfs:subClassOf :A ; sh:property [ sh:path :b ] . :S sh:targetNode :x ; sh:closed sh:ByTypes .";
+    assert_eq!(found(&check(shapes, ":x a :A ; :a 1 ; :b 2 ; :c 3 .")), ["<x> sh:Closed \"3\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
+}
+
+#[test]
+fn qualified_counts_count_value_nodes_that_conform_and_no_sibling_does() {
+    let shapes = |disjoint: &str| {
+        format!(
+            ":S sh:targetNode :hand ; sh:property :Thumb , :Finger .
+             :Thumb sh:path :digit ; sh:qualifiedValueShape [ sh:class :ThumbBone ] ; sh:qualifiedMinCount 1 ; sh:qualifiedMaxCount 1 {disjoint} .
+             :Finger sh:path :digit ; sh:qualifiedValueShape [ sh:class :FingerBone ] ; sh:qualifiedMinCount 4 ; sh:qualifiedMaxCount 4 {disjoint} ."
+        )
+    };
+    let hand = |extra: &str| format!(":hand :digit :d1 , :d2 , :d3 , :d4 , :d5 . :d1 a :ThumbBone . :d2 a :FingerBone . :d3 a :FingerBone . :d4 a :FingerBone . :d5 a :FingerBone {extra} .");
+    assert_eq!(check(&shapes(""), &hand("")).verdict(), Verdict::Conforms);
+    // a thumb that is also a finger counts for both, unless the counts are disjoint
+    assert_eq!(found(&check(&shapes(""), &hand(", :ThumbBone"))), ["<hand> sh:QualifiedMaxCount -"]);
+    let r = check(&shapes("; sh:qualifiedValueShapesDisjoint true"), &hand(", :ThumbBone"));
+    assert_eq!(found(&r), ["<hand> sh:QualifiedMinCount -"], "d5 is neither, only d1 is a thumb, three fingers are left");
+    assert_eq!(check(&shapes("; sh:qualifiedValueShapesDisjoint true"), &hand("")).verdict(), Verdict::Conforms);
+    // a sibling named by IRI, and a sibling whose answer is unknown: the count is unknown, so is the result
+    let named = ":S sh:targetNode :a ; sh:property :Q , :R .
+        :Q sh:path :p ; sh:qualifiedValueShape [ sh:nodeKind sh:IRI ] ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true .
+        :R sh:path :p ; sh:qualifiedValueShape :Unread .
+        :Unread sh:singleLine true .";
+    let r = check(named, ":a :p :b .");
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    assert!(unread(&r).iter().any(|u| u.contains("1 value nodes could not be checked against the qualified shape")), "{:?}", unread(&r));
+    // no count: the component does not apply
+    assert_eq!(check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:nodeKind sh:Literal ] ] .", ":a :p :b .").verdict(), Verdict::Conforms);
+    // an unknown answer decides nothing it could change
+    let q = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:singleLine true ] ; {c} ] .");
+    assert_eq!(check(&q("sh:qualifiedMaxCount 5"), ":a :p :b , :c .").verdict(), Verdict::Conforms, "two can never be more than five");
+    assert_eq!(check(&q("sh:qualifiedMinCount 0"), ":a :p :b , :c .").verdict(), Verdict::Conforms);
+    let r = check(&q("sh:qualifiedMinCount 1"), ":a :p :b , :c .");
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    assert!(unread(&r)[0].contains("2 value nodes could not be checked against the qualified shape"), "{:?}", unread(&r));
+    assert_eq!(check(&q("sh:qualifiedMinCount 3"), ":a :p :b , :c .").verdict(), Verdict::Violated, "two can never be three");
+    assert_eq!(check(&q("sh:qualifiedMaxCount 1"), ":a :p :b , :c .").verdict(), Verdict::Unevaluated);
 }

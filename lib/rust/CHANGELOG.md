@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.22.12 — the rest of SHACL Core's components
+
+- `validate` evaluates `equals`, `disjoint`, `lessThan`, `lessThanOrEquals`
+  (against any SHACL path), `languageIn`, `uniqueLang`, `closed` (with
+  `ignoredProperties` and `sh:ByTypes`) and `qualifiedValueShape` (its counts,
+  disjoint from its siblings). Before, each was unevaluated. A count it cannot
+  settle, because a value's answer is unknown, stays unevaluated.
+- `lessThan` orders numbers exactly, strings and booleans; dates, doubles and
+  language-tagged strings are not ordered yet and stay unevaluated.
+- A result of `closed` names the predicate it does not allow as its path.
+
 ## 0.22.11 — every SHACL path
 
 - `validate` reads every SHACL path: sequences, alternatives, inverses of
