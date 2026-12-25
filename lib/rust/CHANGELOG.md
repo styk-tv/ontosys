@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.22.13 — patterns with digits, subtraction and flags
+
+- `sh:pattern` reads `\d` and `\D` (Unicode 17.0's decimal digits, carried as
+  data), class subtraction such as `[a-z-[aeiou]]`, and the flags `s`, `x`,
+  `q` and `i`, as XPath's `fn:matches` has them; `m` where the pattern has no
+  anchor. `\S` is read inside a class too. Before, each left the constraint
+  unevaluated.
+- An unknown flag now says which character it is.
+
 ## 0.22.12 — the rest of SHACL Core's components
 
 - `validate` evaluates `equals`, `disjoint`, `lessThan`, `lessThanOrEquals`

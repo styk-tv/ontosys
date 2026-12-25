@@ -2,16 +2,24 @@
 //! (PATTERN-DERIVATIVE) over Unicode scalar values, compiled to an automaton
 //! under fastwsp's budget of states, and matched exactly.
 //!
-//! What is read: characters, `.`, classes with ranges and `^`, the escapes of
-//! one character and `\s`/`\S`, groups (also `(?:`), `|`, `?`, `*`, `+`,
-//! `{n}`, `{n,}`, `{n,m}` (a reluctant `?` after one matches the same texts),
-//! and `^`/`$` at the ends of a top-level branch. As `fn:matches` has it, a
-//! pattern matches a text when it matches some part of it, unless anchored.
-//! Anything else is refused with why, and the constraint goes unevaluated:
-//! the Unicode categories (`\d`, `\w`, `\p{..}`, `\i`, `\c`), back-references,
-//! class subtraction, an anchor inside, and any flag.
+//! What is read: characters, `.`, classes with ranges, `^` and subtraction
+//! (`[a-z-[aeiou]]`, by fastwsp's `both` and `complement`), the escapes of one
+//! character, `\s`/`\S`, `\d`/`\D` (Unicode's `Nd`, from data), groups (also
+//! `(?:`), `|`, `?`, `*`, `+`, `{n}`, `{n,}`, `{n,m}` (a reluctant `?` after one
+//! matches the same texts), and `^`/`$` at the ends of a top-level branch. As
+//! `fn:matches` has it, a pattern matches a text when it matches some part of
+//! it, unless anchored. The flags `s`, `x`, `q` and `i` are read as XPath's
+//! `fn:matches` has them; `m` only where the pattern has no anchor. Anything
+//! else is refused with why, and the constraint goes unevaluated: `\w`,
+//! `\p{..}`, `\i`, `\c`, back-references, an anchor inside, an anchor under
+//! `m`, and any other flag.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use fastwsp::ground::pattern::{Automaton, Pattern, MAX_STATES};
+
+use super::unicode::DIGITS;
 
 /// The greatest Unicode scalar value.
 const TOP: u32 = 0x10FFFF;
@@ -19,12 +27,35 @@ const TOP: u32 = 0x10FFFF;
 /// The most times a counted repetition may repeat.
 const MAX_REPEAT: u32 = 256;
 
+/// How the flags read a pattern.
+#[derive(Debug, Clone, Copy, Default)]
+struct Flags {
+    /// `s`: `.` matches every character.
+    dot_all: bool,
+    /// `m`: `^` and `$` at line ends.
+    multiline: bool,
+    /// `i`: a character or range also matches its case variants.
+    fold: bool,
+    /// `x`: whitespace outside classes is removed first.
+    spaced: bool,
+    /// `q`: every character stands for itself.
+    literal: bool,
+}
+
 /// The automaton of `source` with `flags`, or why it is not read.
 pub fn compile(source: &str, flags: &str) -> Result<Automaton, String> {
-    if !flags.is_empty() {
-        return Err(format!("sh:flags \"{flags}\" are not evaluated"));
+    let mut f = Flags::default();
+    for c in flags.chars() {
+        match c {
+            's' => f.dot_all = true,
+            'm' => f.multiline = true,
+            'i' => f.fold = true,
+            'x' => f.spaced = true,
+            'q' => f.literal = true,
+            c => return Err(format!("sh:flags \"{flags}\" holds {c:?}, which is not a flag")),
+        }
     }
-    let pattern = read(source)?;
+    let pattern = read_with(source, f)?;
     Automaton::compile(&pattern, MAX_STATES).map_err(|e| format!("fastwsp refused the automaton of {source:?}: {e}"))
 }
 
@@ -38,10 +69,23 @@ fn refused(e: fastwsp::Error) -> String {
     format!("fastwsp refused the pattern: {e}")
 }
 
-/// The pattern `source` reads as, its unanchored ends opened to any text.
-pub fn read(source: &str) -> Result<Pattern, String> {
-    let chars: Vec<char> = source.chars().collect();
-    let mut r = Reader { c: &chars, i: 0 };
+/// The pattern `source` reads as under `flags`, its unanchored ends opened to
+/// any text.
+fn read_with(source: &str, flags: Flags) -> Result<Pattern, String> {
+    let mut chars: Vec<char> = source.chars().collect();
+    if flags.literal {
+        // `q`: the text itself, anywhere; `m`, `s` and `x` have no effect
+        let mut parts = vec![any()?];
+        for c in chars {
+            parts.push(class(&fold(vec![(c as u32, c as u32)], flags.fold))?);
+        }
+        parts.push(any()?);
+        return Pattern::seq(&parts).map_err(refused);
+    }
+    if flags.spaced {
+        chars = unspaced(&chars);
+    }
+    let mut r = Reader { c: &chars, i: 0, flags };
     let branches = r.alternatives(true)?;
     if r.i < chars.len() {
         return Err(format!("unexpected {:?} at {}", chars[r.i], r.i));
@@ -49,9 +93,76 @@ pub fn read(source: &str) -> Result<Pattern, String> {
     Pattern::alt(&branches).map_err(refused)
 }
 
+/// `x`: the pattern without tab, line feed, carriage return and space,
+/// except inside a class.
+fn unspaced(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\\' => {
+                out.extend(&chars[i..(i + 2).min(chars.len())]);
+                i += 2;
+                continue;
+            }
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '\t' | '\n' | '\r' | ' ' if depth == 0 => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+/// Each set of characters that are case variants of each other: the same
+/// `fn:lower-case`, or the same `fn:upper-case`, by Unicode's full case
+/// mappings as Rust's standard library has them (`char::UNICODE_VERSION`).
+fn case_groups() -> &'static [Vec<u32>] {
+    static GROUPS: OnceLock<Vec<Vec<u32>>> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let (mut by_lower, mut by_upper): (HashMap<String, Vec<u32>>, HashMap<String, Vec<u32>>) = (HashMap::new(), HashMap::new());
+        for c in (0..=TOP).filter_map(char::from_u32) {
+            let (lower, upper) = (c.to_lowercase(), c.to_uppercase());
+            let itself = |m: &mut dyn ExactSizeIterator<Item = char>| m.len() == 1 && m.next() == Some(c);
+            if itself(&mut lower.clone()) && itself(&mut upper.clone()) {
+                continue;
+            }
+            by_lower.entry(lower.collect()).or_default().push(c as u32);
+            by_upper.entry(upper.collect()).or_default().push(c as u32);
+        }
+        // a character that is another's lower or upper case has a case of its
+        // own, so it is in these groups already (held by a test)
+        by_lower.into_values().chain(by_upper.into_values()).filter(|g| g.len() > 1).collect()
+    })
+}
+
+/// `ranges` and, under `i`, the case variants of every character in them.
+fn fold(ranges: Vec<(u32, u32)>, on: bool) -> Vec<(u32, u32)> {
+    if !on {
+        return ranges;
+    }
+    let ranges = merged(ranges);
+    let holds = |c: u32| ranges.binary_search_by(|&(lo, hi)| if hi < c { std::cmp::Ordering::Less } else if lo > c { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok();
+    let mut out = ranges.clone();
+    for group in case_groups() {
+        if group.iter().any(|&c| holds(c)) {
+            out.extend(group.iter().map(|&c| (c, c)));
+        }
+    }
+    merged(out)
+}
+
 struct Reader<'a> {
     c: &'a [char],
     i: usize,
+    flags: Flags,
 }
 
 fn any() -> Result<Pattern, String> {
@@ -113,6 +224,9 @@ impl Reader<'_> {
     fn branch(&mut self, top: bool) -> Result<Pattern, String> {
         let mut parts = Vec::new();
         let start = top && self.peek() == Some('^');
+        if start && self.flags.multiline {
+            return Err("an anchor under the flag m (multi-line) is not evaluated".into());
+        }
         if start {
             self.i += 1;
         } else if top {
@@ -123,6 +237,9 @@ impl Reader<'_> {
             match c {
                 '|' | ')' => break,
                 '$' if top && matches!(self.c.get(self.i + 1), None | Some('|')) => {
+                    if self.flags.multiline {
+                        return Err("an anchor under the flag m (multi-line) is not evaluated".into());
+                    }
                     self.i += 1;
                     end = true;
                     break;
@@ -205,16 +322,22 @@ impl Reader<'_> {
                 Pattern::alt(&inner).map_err(refused)
             }
             '[' => self.class(),
+            '.' if self.flags.dot_all => class(&[(0, TOP)]),
             '.' => class(&[(0, 9), (11, 12), (14, TOP)]),
-            '\\' => class(&self.escape(false)?),
+            '\\' => {
+                let r = self.escape()?;
+                // one character is folded under `i`; \s, \d and their kin are not
+                let one = r.len() == 1 && r[0].0 == r[0].1;
+                class(&fold(r, one && self.flags.fold))
+            }
             '?' | '*' | '+' | '{' => Err(format!("{c:?} with nothing to repeat")),
             ')' | ']' | '}' => Err(format!("an unescaped {c:?}")),
-            c => class(&[(c as u32, c as u32)]),
+            c => class(&fold(vec![(c as u32, c as u32)], self.flags.fold)),
         }
     }
 
     /// The ranges of the escape after a `\`.
-    fn escape(&mut self, in_class: bool) -> Result<Vec<(u32, u32)>, String> {
+    fn escape(&mut self) -> Result<Vec<(u32, u32)>, String> {
         let c = self.peek().ok_or("a pattern that ends in \\")?;
         self.i += 1;
         let one = |c: char| Ok(vec![(c as u32, c as u32)]);
@@ -224,52 +347,63 @@ impl Reader<'_> {
             't' => one('\t'),
             '\\' | '|' | '.' | '?' | '*' | '+' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '$' | '-' => one(c),
             's' => Ok(SPACE.to_vec()),
-            'S' if !in_class => Ok(complement(&SPACE)),
-            'd' | 'D' | 'w' | 'W' | 'i' | 'I' | 'c' | 'C' | 'p' | 'P' => Err(format!("\\{c} is a Unicode category: not evaluated")),
+            'S' => Ok(complement(&SPACE)),
+            'd' => Ok(DIGITS.to_vec()),
+            'D' => Ok(complement(&DIGITS)),
+            'w' | 'W' | 'i' | 'I' | 'c' | 'C' | 'p' | 'P' => Err(format!("\\{c} is a Unicode category: not evaluated")),
             '1'..='9' => Err(format!("the back-reference \\{c} is not evaluated")),
             _ => Err(format!("\\{c} is not an escape read here")),
         }
     }
 
-    /// A class, after its `[`.
+    /// A class, after its `[`: its characters and ranges (with their case
+    /// variants under `i`) and its multi-character escapes, negated by `^`,
+    /// less a class after `-[` by fastwsp's `both` and `complement`.
     fn class(&mut self) -> Result<Pattern, String> {
         let negated = self.peek() == Some('^');
         if negated {
             self.i += 1;
         }
-        let mut ranges = Vec::new();
+        let (mut chars, mut escapes) = (Vec::new(), Vec::new());
+        let mut less = None;
         loop {
             let c = self.peek().ok_or("a [ with no ]")?;
             if c == ']' {
                 self.i += 1;
-                if ranges.is_empty() {
+                if chars.is_empty() && escapes.is_empty() {
                     return Err("an empty class".into());
                 }
                 break;
             }
             if c == '-' && self.c.get(self.i + 1) == Some(&'[') {
-                return Err("class subtraction is not evaluated".into());
+                if chars.is_empty() && escapes.is_empty() {
+                    return Err("a class subtraction with nothing to subtract from".into());
+                }
+                self.i += 2;
+                less = Some(self.class()?);
+                if self.peek() != Some(']') {
+                    return Err("a class subtraction that is not the last part of its class".into());
+                }
+                self.i += 1;
+                break;
             }
             self.i += 1;
             let lo = if c == '\\' {
-                let r = self.escape(true)?;
+                let r = self.escape()?;
                 if r.len() != 1 || r[0].0 != r[0].1 {
-                    ranges.extend(r);
+                    escapes.extend(r);
                     continue;
                 }
                 r[0].0
             } else {
                 c as u32
             };
-            if self.peek() == Some('-') && self.c.get(self.i + 1) == Some(&'[') {
-                return Err("class subtraction is not evaluated".into());
-            }
-            if self.peek() == Some('-') && !matches!(self.c.get(self.i + 1), Some(']') | None) {
+            if self.peek() == Some('-') && !matches!(self.c.get(self.i + 1), Some(']' | '[') | None) {
                 self.i += 1;
                 let h = self.peek().ok_or("a [ with no ]")?;
                 self.i += 1;
                 let hi = if h == '\\' {
-                    let r = self.escape(true)?;
+                    let r = self.escape()?;
                     if r.len() != 1 || r[0].0 != r[0].1 {
                         return Err("a range that ends in a class".into());
                     }
@@ -280,13 +414,19 @@ impl Reader<'_> {
                 if hi < lo {
                     return Err(format!("the range {:?}-{:?} runs backwards", char::from_u32(lo).unwrap_or('?'), h));
                 }
-                ranges.push((lo, hi));
+                chars.push((lo, hi));
             } else {
-                ranges.push((lo, lo));
+                chars.push((lo, lo));
             }
         }
+        let mut ranges = fold(chars, self.flags.fold);
+        ranges.extend(escapes);
         let ranges = merged(ranges);
-        class(&if negated { complement(&ranges) } else { ranges })
+        let base = class(&if negated { complement(&ranges) } else { ranges })?;
+        match less {
+            None => Ok(base),
+            Some(less) => Pattern::both(&[base, less.complement().map_err(refused)?]).map_err(refused),
+        }
     }
 }
 
@@ -360,13 +500,15 @@ mod tests {
 
     #[test]
     fn what_is_not_read_is_refused_with_why() {
-        assert_eq!(compile("a", "i").unwrap_err(), "sh:flags \"i\" are not evaluated");
-        assert!(refusal("\\d").contains("Unicode category"));
-        assert!(refusal("[\\S]").contains("is not an escape read here"));
+        assert_eq!(compile("a", "iz").unwrap_err(), "sh:flags \"iz\" holds 'z', which is not a flag");
+        assert!(compile("^a", "m").unwrap_err().contains("under the flag m"));
+        assert!(compile("a$", "m").unwrap_err().contains("under the flag m"));
+        assert!(refusal("\\w").contains("Unicode category"));
+        assert!(refusal("\\p{L}").contains("Unicode category"));
         assert!(refusal("(a)\\1").contains("back-reference"));
         assert!(refusal("\\q").contains("not an escape"));
-        assert!(refusal("[a-[b]]").contains("subtraction"));
-        assert!(refusal("[-[b]]").contains("subtraction"));
+        assert!(refusal("[-[b]]").contains("nothing to subtract from"));
+        assert!(refusal("[a-[b]c]").contains("not the last part of its class"));
         assert!(refusal("a^b").contains("anchor"));
         assert!(refusal("a$b").contains("anchor"));
         assert!(refusal("(^a)").contains("anchor"));
@@ -386,6 +528,69 @@ mod tests {
         assert!(refusal("\\").contains("ends in \\"));
         assert!(refusal("[]").contains("an empty class"));
         assert!(refusal("[]a]").contains("an empty class"));
+    }
+
+    fn f(pattern: &str, flags: &str, text: &str) -> bool {
+        matches(&compile(pattern, flags).unwrap(), text)
+    }
+
+    #[test]
+    fn digits_are_unicodes_decimal_digits() {
+        assert!(m("^\\d+$", "0123456789") && m("^\\d$", "\u{661}") && m("^\\d$", "\u{1D7CE}"));
+        assert!(!m("^\\d$", "\u{b2}") && !m("^\\d$", "\u{2167}") && !m("^\\d$", "a"), "No and Nl are not Nd");
+        assert!(m("^\\D$", "a") && !m("^\\D$", "7") && m("^[\\d.]+$", "3.14") && m("^[^\\d]$", "x") && !m("^[^\\d]$", "5"));
+        assert!(m("^[\\S]$", "x") && !m("^[\\S]$", " ") && m("^[^\\S]$", "\t"));
+        // the table, checked against Rust's own Unicode tables: every Nd is numeric, and the ASCII ones are digits
+        let count: u32 = DIGITS.iter().map(|&(lo, hi)| hi - lo + 1).sum();
+        assert_eq!((DIGITS.len(), count), (72, 770));
+        for &(lo, hi) in &DIGITS {
+            assert_eq!((hi - lo + 1) % 10, 0, "decimal digits come in tens: {lo:X}");
+            assert!((lo..=hi).all(|c| char::from_u32(c).is_some_and(char::is_numeric)), "{lo:X}-{hi:X}");
+        }
+        assert!(DIGITS.windows(2).all(|w| w[0].1 + 1 < w[1].0), "sorted and merged");
+    }
+
+    #[test]
+    fn a_character_another_maps_to_has_a_case_of_its_own() {
+        let uncased = |c: char| c.to_lowercase().eq([c]) && c.to_uppercase().eq([c]);
+        for c in (0..=TOP).filter_map(char::from_u32).filter(|&c| !uncased(c)) {
+            for image in [c.to_lowercase().collect::<Vec<_>>(), c.to_uppercase().collect()] {
+                if let [one] = image[..] {
+                    assert!(!uncased(one), "{:X} maps to {:X}, which has no case", c as u32, one as u32);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_class_less_another_by_fastwsp() {
+        assert!(m("^[a-z-[aeiou]]+$", "bcd") && !m("^[a-z-[aeiou]]$", "a") && !m("^[a-z-[aeiou]]$", "B"));
+        assert!(m("^[a-z-[b-y-[c]]]+$", "acz") && !m("^[a-z-[b-y-[c]]]$", "b"), "nested");
+        assert!(m("^[^a-[b]]$", "c") && !m("^[^a-[b]]$", "a") && !m("^[^a-[b]]$", "b"), "a negated class less another");
+        assert!(m("^[\\d-[0-4]]$", "7") && !m("^[\\d-[0-4]]$", "3"));
+        assert!(!m("^[a-[a]]?$", "a") && m("^[a-[a]]?$", ""), "a class less itself holds nothing");
+    }
+
+    #[test]
+    fn flags_as_xpath_reads_them() {
+        // s: the dot matches line ends
+        assert!(f("^a.b$", "s", "a\nb") && !f("^a.b$", "", "a\nb") && f("^a.b$", "s", "a\rb"));
+        // x: whitespace is removed, but not inside a class
+        assert!(f("^a b\tc$", "x", "abc") && f("^[ ]$", "x", " ") && !f("^[ ]$", "x", "") && f("^a{1, 2}$", "x", "aa"));
+        assert!(compile("^a\\ b$", "x").unwrap_err().contains("is not an escape read here"), "an escaped space is no escape, with or without x");
+        // q: every character stands for itself, anywhere; m, s and x have no effect
+        assert!(f("a.b", "q", "xa.by") && !f("a.b", "q", "axb") && f("^a", "qm", "x^ay") && f("a b", "qx", "a b") && !f("a b", "qx", "ab"));
+        assert!(f("A.B", "qi", "a.b"));
+        // i: a character or a range matches its case variants, by fn:lower-case and fn:upper-case
+        assert!(f("^x$", "i", "X") && f("^[a-c]+$", "i", "AbC") && !f("^[a-c]$", "i", "d"));
+        assert!(f("^[A-Z]$", "i", "z") && f("^[A-Z]$", "i", "\u{212A}"), "the Kelvin sign's lower case is k");
+        assert!(f("^k$", "i", "\u{212A}") && f("^\u{212A}$", "i", "K"));
+        assert!(!f("^[^Q]$", "i", "q") && !f("^[^Q]$", "i", "Q") && f("^[^Q]$", "i", "r"), "a negated group excludes the variants too");
+        assert!(!f("^[A-Z-[IO]]$", "i", "i") && !f("^[A-Z-[IO]]$", "i", "o") && f("^[A-Z-[IO]]$", "i", "b"));
+        assert!(f("^\u{df}$", "i", "\u{1E9E}") && f("^\u{1E9E}$", "i", "\u{df}"), "sharp s and capital sharp s share a lower case");
+        assert!(f("^\\.$", "i", ".") && f("^\\d$", "i", "4") && !f("^\\s$", "i", "S"), "escapes of more than one character are unaffected");
+        // m: a pattern with no anchor is the same pattern
+        assert!(f("ab", "m", "xaby") && f("ab", "ms", "ab"));
     }
 
     #[test]

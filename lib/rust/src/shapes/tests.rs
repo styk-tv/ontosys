@@ -107,10 +107,15 @@ fn patterns_match_by_fastwsp_and_what_is_not_read_is_unevaluated() {
     assert_eq!(found(&r).len(), 3, "upper case, a blank node and an IRI: {:?}", found(&r));
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"^http://e/c$\" ] .", ":a :p :c .");
     assert_eq!(r.verdict(), Verdict::Conforms, "an IRI is matched by its text");
-    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"\\\\d\" ] .", ":a :p \"1\" .");
-    assert_eq!(unread(&r), ["<a> sh:Pattern: \\d is a Unicode category: not evaluated"]);
-    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"x\" ; sh:flags \"i\" ] .", ":a :p \"X\" .");
-    assert_eq!(unread(&r), ["<a> sh:Pattern: sh:flags \"i\" are not evaluated"]);
+    // \d is Unicode's Nd; i matches case variants
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"^\\\\d+$\" ] .", ":a :p \"1\" , \"\u{661}\u{662}\" , \"x\" , \"\u{b2}\" .");
+    assert_eq!(found(&r), ["<a> sh:Pattern \"x\"", "<a> sh:Pattern \"\u{b2}\""], "a superscript two is a number, not a decimal digit");
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"^x$\" ; sh:flags \"i\" ] .", ":a :p \"X\" , \"x\" , \"y\" .");
+    assert_eq!(found(&r), ["<a> sh:Pattern \"y\""]);
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"\\\\w\" ] .", ":a :p \"1\" .");
+    assert_eq!(unread(&r), ["<a> sh:Pattern: \\w is a Unicode category: not evaluated"]);
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:pattern \"^x\" ; sh:flags \"m\" ] .", ":a :p \"X\" .");
+    assert_eq!(unread(&r), ["<a> sh:Pattern: an anchor under the flag m (multi-line) is not evaluated"]);
 }
 
 #[test]
@@ -324,7 +329,7 @@ fn the_last_ranges_lengths_lists_flags_and_paths() {
     let cases = [
         (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minCount \"two\" ] .", "sh:minCount is not a non-negative integer: \"two\""),
         (":S sh:targetNode :a ; sh:in :l . :l rdf:first :b ; rdf:rest :l .", "<l> is a list with no end"),
-        (":S sh:targetNode :a ; sh:pattern \"x\" ; sh:flags :i .", "sh:flags \"<i>\" are not evaluated"),
+        (":S sh:targetNode :a ; sh:pattern \"x\" ; sh:flags :i .", "sh:flags \"<i>\" holds '<', which is not a flag"),
         (":S sh:targetNode :a ; sh:property [ sh:path [ sh:inversePath \"p\" ] ] .", "the path \"p\" is not a SHACL path"),
     ];
     for (shapes, want) in cases {
