@@ -392,10 +392,14 @@ digits (`Nd`), a class may subtract another (`[a-z-[aeiou]]`), and the flags `s`
 by Unicode's full case mappings, as Rust's standard library has them). `\w`, `\p{..}`, `\i`, `\c`, back-references
 and an anchor under the flag `m` are unevaluated.
 
-A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated:
-`sh:condition`, or an `sh:` term `validate` does not know. It is never read as a constraint, and never skipped.
+A shape with `sh:condition` applies only to the focus nodes that conform to each condition (and, for a condition
+that is a node shape and a class, to its superclasses that are both); a condition that cannot be evaluated on a node
+leaves the shape unevaluated there. Nested checks (`sh:node`, `sh:not`, conditions and the rest) are broken only by
+results of a severity that breaks conformance, as the report is: a `sh:Debug` result inside `sh:not` is no failure.
+A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated: an `sh:`
+term `validate` does not know. It is never read as a constraint, and never skipped.
 An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
-(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 143 of 173. One test sets its own list of the severities that
+(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 154 of 173. One test sets its own list of the severities that
 break conformance, which `validate` does not take yet. The rest are unevaluated, or use RDF 1.2 syntax it does not
 read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
 conformance, as SHACL 1.2 has it.

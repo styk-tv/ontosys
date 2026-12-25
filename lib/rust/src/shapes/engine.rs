@@ -10,7 +10,7 @@ use oxigraph::model::{NamedNode, Term};
 use super::graph::Graph;
 use super::ir::{Allowed, Bound, Component, NodeKind, Pair, Path, Shape, Target, Walk};
 use super::number::{self, Compared};
-use super::{regex, RDF, RDFS, SH};
+use super::{regex, DISALLOWED, RDF, RDFS, SH};
 
 /// Whether a node conforms to a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,16 +351,41 @@ impl<'a> Engine<'a> {
             }
         };
         self.stack.push((si, focus));
-        for c in &shape.components {
-            self.component(si, focus, &values, c, sink);
+        if self.meets(si, focus, sink) {
+            for c in &shape.components {
+                self.component(si, focus, &values, c, sink);
+            }
         }
         self.stack.pop();
     }
 
+    /// Whether `focus` meets the conditions of shape `si`, conforming to
+    /// each; where it does not, the shape does not apply to it. A condition
+    /// it may or may not conform to, and none it does not, leaves the shape
+    /// unevaluated on it.
+    fn meets(&mut self, si: usize, focus: u32, sink: &mut Sink) -> bool {
+        let answers: Vec<Tri> = self.shapes[si].conditions.iter().map(|&c| self.conforms(c, focus)).collect();
+        if answers.contains(&Tri::No) {
+            return false;
+        }
+        if answers.contains(&Tri::Unknown) {
+            sink.unread.push(Unread {
+                focus: Some(self.term(focus)),
+                shape: si,
+                component: None,
+                reason: "a condition of the shape could not be evaluated on the focus node".to_string(),
+            });
+            return false;
+        }
+        true
+    }
+
+    /// Whether `v` conforms to shape `si`: no result of a disallowed
+    /// severity, as for the report, and nothing unevaluated.
     fn conforms(&mut self, si: usize, v: u32) -> Tri {
         let mut inner = Sink::default();
         self.validate(si, v, &mut inner);
-        if !inner.found.is_empty() {
+        if inner.found.iter().any(|f| DISALLOWED.contains(&self.shapes[f.shape].severity.as_str())) {
             Tri::No
         } else if !inner.unread.is_empty() {
             Tri::Unknown

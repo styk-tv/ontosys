@@ -374,11 +374,15 @@ fn a_term_that_could_change_any_result_leaves_the_whole_shape_unevaluated() {
     assert_eq!(found(&r), Vec::<String>::new(), "no result from a shape that is not evaluated");
     assert_eq!(unread(&r), ["- -: sh:foo is not evaluated here and could change any result, so the shape is not evaluated"]);
     assert_eq!(r.verdict(), Verdict::Unevaluated);
-    let r = check(":T sh:targetNode :a ; sh:not :S . :S sh:condition :C ; sh:nodeKind sh:Literal . :C sh:nodeKind sh:IRI .", ":a :p :b .");
+    let r = check(":T sh:targetNode :a ; sh:not :S . :S sh:bar :C ; sh:nodeKind sh:Literal . :C sh:nodeKind sh:IRI .", ":a :p :b .");
     assert_eq!(found(&r), Vec::<String>::new(), "sh:not of a guarded shape is no pass");
     assert!(unread(&r).iter().any(|u| u.starts_with("<a> sh:Not: a nested shape could not be evaluated")), "{:?}", unread(&r));
-    assert!(unread(&r).iter().any(|u| u.contains("sh:condition is not evaluated here")), "{:?}", unread(&r));
+    assert!(unread(&r).iter().any(|u| u.contains("sh:bar is not evaluated here")), "{:?}", unread(&r));
     assert_eq!(r.verdict(), Verdict::Unevaluated);
+    // a shape whose condition the node does not meet conforms, so sh:not of it fails (W3C's condition-008)
+    let guarded = |c: &str| format!(":T sh:targetNode :a ; sh:not :S . :S sh:condition :C ; sh:nodeKind sh:Literal . :C sh:nodeKind {c} .");
+    assert_eq!(check(&guarded("sh:IRI"), ":a :p :b .").verdict(), Verdict::Conforms);
+    assert_eq!(found(&check(&guarded("sh:Literal"), ":a :p :b .")), ["<a> sh:Not <a>"]);
     // a target not read is reported whether or not anything else is targeted
     let r = check(":S sh:targetWhere [ sh:nodeKind sh:IRI ] ; sh:nodeKind sh:Literal .", ":a :p :b .");
     assert_eq!(unread(&r), ["- -: sh:targetWhere is not evaluated"]);
@@ -788,4 +792,45 @@ fn shacl_12s_new_parameters_that_do_not_read_are_unevaluated() {
         assert_eq!(r.verdict(), Verdict::Unevaluated, "{c}");
         assert!(unread(&r)[0].starts_with(why), "{c}: {:?}", unread(&r));
     }
+}
+
+#[test]
+fn a_shape_applies_only_to_the_focus_nodes_that_meet_its_conditions() {
+    // W3C's condition-001: the postal code is required only for US addresses
+    let us = "sh:condition [ sh:property [ sh:path :country ; sh:hasValue \"US\" ] ]";
+    let data = ":us a :Address ; :country \"US\" ; :postalCode \"1\" . :bad a :Address ; :country \"US\" . :de a :Address ; :country \"DE\" . :none a :Address .";
+    assert_eq!(found(&check(&format!(":S sh:targetClass :Address ; {us} ; sh:property [ sh:path :postalCode ; sh:minCount 1 ] ."), data)), ["<bad> sh:MinCount -"]);
+    // at a property shape the condition is checked on the focus node (condition-010), and nested shapes have them too (003)
+    assert_eq!(found(&check(&format!(":S sh:targetClass :Address ; sh:property [ {us} ; sh:path :postalCode ; sh:minCount 1 ] ."), data)), ["<bad> sh:MinCount -"]);
+    let nested = format!(":B sh:targetClass :Business ; sh:property [ sh:path :address ; sh:node [ {us} ; sh:property [ sh:path :postalCode ; sh:minCount 1 ] ] ] .");
+    let r = check(&nested, &format!("{data} :b1 a :Business ; :address :us . :b2 a :Business ; :address :bad . :b3 a :Business ; :address :de ."));
+    assert_eq!(found(&r), ["<b2> sh:Node <bad>"]);
+    // every condition must hold; a deactivated one always does
+    let both = format!(":S sh:targetClass :Address ; {us} , [ sh:property [ sh:path :postalCode ; sh:minCount 1 ] ] ; sh:class :Never .");
+    assert_eq!(found(&check(&both, data)), ["<us> sh:Class <us>"]);
+    let off = ":S sh:targetNode :a , :b ; sh:condition [ sh:deactivated true ; sh:property [ sh:path :x ; sh:minCount 1 ] ] ; sh:class :Never .";
+    assert_eq!(found(&check(off, ":a :p 1 .")).len(), 2);
+    // a condition that is a node shape and a class brings its superclasses that are both (condition-007), through others
+    let classes = ":T sh:targetNode :n1 , :n2 , :n3 ; sh:condition :Sub ; sh:property [ sh:path :c ; sh:minCount 1 ] .
+        :Super a rdfs:Class , sh:NodeShape ; sh:property [ sh:path :a ; sh:minCount 1 ] .
+        :Sub a rdfs:Class , sh:NodeShape ; rdfs:subClassOf :Super , :Mid ; sh:property [ sh:path :b ; sh:minCount 1 ] .
+        :Mid rdfs:subClassOf :Top , :Super . :Top a rdfs:Class , sh:NodeShape ; sh:property [ sh:path :d ; sh:minCount 1 ] .";
+    assert_eq!(found(&check(classes, ":n1 :a 1 ; :b 2 ; :d 3 . :n2 :b 2 ; :d 3 . :n3 :a 1 ; :b 2 .")), ["<n1> sh:MinCount -"]);
+    let plain = ":T sh:targetNode :n2 ; sh:condition :Sub ; sh:class :Never . :Sub sh:property [ sh:path :b ; sh:minCount 1 ] ; rdfs:subClassOf :Super . :Super a rdfs:Class , sh:NodeShape ; sh:property [ sh:path :a ; sh:minCount 1 ] .";
+    assert_eq!(found(&check(plain, ":n2 :b 2 .")), ["<n2> sh:Class <n2>"], "a condition that is no class brings no superclass");
+    // a warning breaks a condition, as in any nested check (condition-009)
+    let warn = ":T sh:targetNode :w , :wo ; sh:condition :C ; sh:class :Person . :C sh:property [ sh:path :label ; sh:minCount 1 ; sh:severity sh:Warning ] .";
+    assert_eq!(found(&check(warn, ":w :label \"x\" . :wo :v 1 .")), ["<w> sh:Class <w>"]);
+    // a condition not evaluated leaves the shape unevaluated on the node, unless another condition does not hold
+    let r = check(":S sh:targetNode :a ; sh:condition [ sh:sparql [ ] ] ; sh:class :Never .", ":a :p 1 .");
+    assert_eq!(unread(&r), ["<a> -: a condition of the shape could not be evaluated on the focus node"]);
+    assert_eq!(check(":S sh:targetNode :a ; sh:condition [ sh:sparql [ ] ] , [ sh:class :Never ] ; sh:class :Never .", ":a :p 1 .").verdict(), Verdict::Conforms);
+}
+
+#[test]
+fn nested_checks_break_only_on_disallowed_severities() {
+    // a Debug result is no failure of the nested shape, so sh:not of it fails, as SHACL 1.2 has it
+    assert_eq!(found(&check(":S sh:targetNode :a ; sh:not [ sh:class :X ; sh:severity sh:Debug ] .", ":a :p 1 .")), ["<a> sh:Not <a>"]);
+    assert_eq!(check(":S sh:targetNode :a ; sh:node [ sh:class :X ; sh:severity sh:Debug ] .", ":a :p 1 .").verdict(), Verdict::Conforms);
+    assert_eq!(found(&check(":S sh:targetNode :a ; sh:node [ sh:class :X ; sh:severity sh:Info ] .", ":a :p 1 .")), ["<a> sh:Node <a>"]);
 }

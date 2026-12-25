@@ -341,6 +341,10 @@ pub struct Shape {
     pub values: Option<Term>,
     /// The constant `sh:defaultValue` gives when there are no value nodes.
     pub default_value: Option<Term>,
+    /// The shapes a focus node must conform to for this one to apply to it:
+    /// its `sh:condition`s, and for one that is both a node shape and a
+    /// class, its superclasses that are both too.
+    pub conditions: Vec<usize>,
 }
 
 /// The local name of a SHACL IRI.
@@ -457,6 +461,27 @@ fn classes_of(g: &Graph, n: u32) -> BTreeSet<u32> {
 fn instance_of(g: &Graph, n: u32, classes: &[String]) -> bool {
     let of = classes_of(g, n);
     classes.iter().any(|c| g.iri(c).is_some_and(|c| of.contains(&c)))
+}
+
+/// `c`, and where it is a SHACL instance of both `sh:NodeShape` and
+/// `rdfs:Class`, each of its superclasses in `g` that is both too, as SHACL
+/// 1.2 reads a condition that is a class.
+fn with_shape_superclasses(g: &Graph, c: u32) -> Vec<u32> {
+    let both = |n: u32| instance_of(g, n, &[format!("{SH}NodeShape")]) && instance_of(g, n, &[format!("{RDFS}Class")]);
+    let mut out = vec![c];
+    if let (true, Some(sub)) = (both(c), g.iri(&format!("{RDFS}subClassOf"))) {
+        let mut seen = BTreeSet::from([c]);
+        let mut todo: Vec<u32> = g.objects(c, sub).collect();
+        while let Some(x) = todo.pop() {
+            if seen.insert(x) {
+                if both(x) {
+                    out.push(x);
+                }
+                todo.extend(g.objects(x, sub));
+            }
+        }
+    }
+    out
 }
 
 /// The members of the list at `o`, when it is a well-formed list of IRIs.
@@ -627,6 +652,7 @@ impl Compiler<'_> {
             unknown: Vec::new(),
             values: None,
             default_value: None,
+            conditions: Vec::new(),
         });
         let paths = g.all(n, &format!("{SH}path"));
         let mut walk = None;
@@ -870,6 +896,13 @@ impl Compiler<'_> {
                     }
                     if let Some(c) = max {
                         s.components.push(Component::QualifiedMax { shape, siblings, count: c });
+                    }
+                    continue;
+                }
+                "condition" => {
+                    for c in with_shape_superclasses(g, o) {
+                        let c = child(self, c);
+                        s.conditions.push(c);
                     }
                     continue;
                 }

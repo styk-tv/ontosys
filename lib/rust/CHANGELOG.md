@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.17 — conditions, and severities in nested checks
+
+- `sh:condition` is evaluated: a shape applies only to the focus nodes that
+  conform to its conditions (a condition that is a class brings its
+  superclasses that are shapes and classes). Before, a shape with one was
+  unevaluated.
+- A nested check (`sh:node`, `sh:not`, `sh:and`, `sh:or`, `sh:xone`, qualified
+  and list shapes, conditions) now fails only on a result of a severity that
+  breaks conformance (`sh:Violation`, `sh:Warning`, `sh:Info`), as SHACL 1.2
+  has it. Before, a `sh:Debug` result inside `sh:not` made the outer shape
+  pass.
+
 ## 0.22.16 — SHACL 1.2's list and set components
 
 - `sh:singleLine`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`, and the list

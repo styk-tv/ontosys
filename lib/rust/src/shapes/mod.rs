@@ -19,8 +19,8 @@
 //! **unevaluated**, with why, and the report [conforms](Verdict::Conforms)
 //! only with no result and nothing unevaluated. Its W3C form says
 //! `sh:conforms false` whenever anything is unevaluated. A term that is not
-//! one more constraint and could change any result (`sh:condition`, an `sh:`
-//! term not known here) leaves its whole shape unevaluated, and an
+//! one more constraint and could change any result (an `sh:` term not known
+//! here) leaves its whole shape unevaluated, and an
 //! `sh:entailment` not supported leaves every shape so.
 //!
 //! ```
