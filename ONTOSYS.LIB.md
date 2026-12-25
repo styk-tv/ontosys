@@ -242,6 +242,30 @@ This gives the skeleton only: 41 triples, against 61 from a build of the same fi
 parameters, visibility and flags. It has no `oc:calls`, no complexity, no growth estimate and no `definitionSha256`, so
 two such graphs cannot be compared for changed bodies. Everything deeper happens later, inside `build::run`.
 
+### 2.5 Check it against shapes
+
+**Input:** a graph as N-Triples (or Turtle), and SHACL shapes as Turtle, or the shapes ontosys ships.
+
+```rust
+use ontosys::shapes::{validate, Data, Shapes, Verdict};
+
+let graph = std::fs::read_to_string("shop/.ontosys/data/graph.nt")?;
+let complexity = std::fs::read_to_string("shop/.ontosys/data/complexity.nt")?;
+let report = validate(&Shapes::shipped(), &Data::read_ntriples(&[&graph, &complexity])?);
+match report.verdict() {
+    Verdict::Conforms => {}
+    Verdict::Violated => eprintln!("{}", report.text(20)),     // each result: focus, path, value, component, shape
+    Verdict::Unevaluated => eprintln!("{}", report.text(20)),  // nothing failed, but not everything was checked
+}
+let w3c = report.turtle();       // sh:ValidationReport, one text for one report
+let digest = report.digest();    // its SHA-256, by fastwsp
+```
+
+**Output:** a `Report` with its results and the checks it did not make (`results()`, `unevaluated()`), as text,
+the W3C form, JSON, and a digest. `Verdict::Unevaluated` is never a pass: see
+[the command](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-it-against-its-shapes) for what is
+read.
+
 ## 3. What gets in a library user's way (measured on v0.17)
 
 1. **A build needs git.** A plain folder is refused ("Not a git repository"). A bare `git init` is enough: no commit and

@@ -51,6 +51,7 @@ enum Why {
     Closed,
     Inverse,
     Catalog,
+    Report,
     Dead,
 }
 use Why::*;
@@ -62,6 +63,7 @@ impl Why {
             Closed => "the class of a closed set: its individuals are written, and it is their type only in the ontology",
             Inverse => "an inverse, declared so a reader can follow a link both ways: only the forward link is written",
             Catalog => "a column of the cost catalog or a repository's overlay: read by a build, never written",
+            Report => "written by `ontosys validate` into its validation report, never by a build",
             Dead => "no parser writes it yet: to be made live or removed",
         }
     }
@@ -480,6 +482,8 @@ const NEVER: &[(&str, Why)] = &[
     ("code:sizeOf", Catalog),
     ("code:source", Catalog),
     ("code:worstClass", Catalog),
+    ("code:UnevaluatedCheck", Report),
+    ("code:unevaluated", Report),
     ("ex:calls", Dead),
     ("ex:isAutoTrait", Dead),
     ("ex:isProcMacro", Dead),
@@ -785,7 +789,7 @@ fn inputs() -> PathBuf {
     };
     let prefix = "@prefix code: <https://ontosys.io/ns/code#> .\n";
     std::fs::create_dir_all(repo.join(".ontosys/claims")).unwrap();
-    std::fs::write(repo.join(".ontosys/claims/complexity.ttl"), format!("{prefix}{}{}", claim(&f, &f_sha, "ON2"), claim(&g, "0000", "ON"))).unwrap();
+    std::fs::write(repo.join(".ontosys/claims/complexity.ttl"), format!("{prefix}{}{}", claim(&f, &f_sha, "ON2"), claim(&g, &"0".repeat(64), "ON"))).unwrap();
     std::fs::write(
         repo.join(".ontosys/cost-catalog.ttl"),
         format!(
@@ -933,4 +937,22 @@ fn no_never_term_is_written() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Every fixture's build, its narratives and build record included, conforms
+/// to the shapes ontosys ships, checked inside ontosys: what a build writes is
+/// what its shapes say, in every language and every input.
+#[test]
+fn every_fixture_build_conforms_to_the_shipped_shapes() {
+    use ontosys::shapes::{validate, Data, Shapes, Verdict};
+    let shapes = Shapes::shipped();
+    let mut failures = Vec::new();
+    for f in FIXTURES {
+        let data = Data::read_ntriples(&[&written(f).text]).expect("a build reads as N-Triples");
+        let r = validate(&shapes, &data);
+        if r.verdict() != Verdict::Conforms || r.checks == 0 {
+            failures.push(format!("{f:?}: {}", r.text(10)));
+        }
+    }
+    assert!(failures.is_empty(), "builds that do not conform to their own shapes:\n{}", failures.join("\n"));
 }

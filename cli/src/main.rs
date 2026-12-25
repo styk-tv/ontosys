@@ -198,6 +198,25 @@ enum Commands {
         all: bool,
     },
 
+    /// Check a build's graph against SHACL shapes: conforms, violated, or
+    /// unevaluated (never counted as a pass)
+    Validate {
+        /// N-Triples files to check (default: the build's graph.nt and complexity.nt)
+        files: Vec<PathBuf>,
+
+        /// Turtle shapes to check against, repeatable (default: the shapes ontosys ships)
+        #[arg(long)]
+        shapes: Vec<PathBuf>,
+
+        /// Write the W3C validation report (N-Triples, also Turtle)
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+
+        /// Also write the report as JSON
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
+
     /// Read every .ontosys/ under the roots into a private ledger, read-only;
     /// report progression
     Survey {
@@ -264,6 +283,7 @@ fn main() -> anyhow::Result<()> {
             cmd::impact::run(&old, &new, hops, max, history.then_some(history_commits), meaning, out, json)
         }
         Commands::Claims { out, json, all } => cmd::meaning::run_claims(&repo_path, json, out, all),
+        Commands::Validate { files, shapes, out, json } => cmd::validate::run(&repo_path, &shapes, &files, out, json),
         Commands::Survey { roots, depth, report, rebuild, ledger } => {
             cmd::survey::run(roots, depth, report, rebuild, ledger)
         }

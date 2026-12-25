@@ -15,6 +15,7 @@ pub mod history;
 pub mod meaning;
 pub mod impact;
 pub mod survey;
+pub mod validate;
 pub mod store;
 #[cfg(feature = "hdt")]
 pub mod hdt;

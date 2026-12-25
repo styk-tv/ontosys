@@ -476,3 +476,8 @@ code:ClaimShape a sh:NodeShape ;
                 [ sh:path code:madeAt ; sh:datatype xsd:string ] .
 
 code:ClaimStatusShape a sh:NodeShape ; sh:targetClass code:ClaimStatus ; sh:property [ sh:path rdfs:label ; sh:minCount 1 ] .
+
+# ---- Validation reports: what `ontosys validate` writes beside sh:ValidationReport, never in a build
+
+code:UnevaluatedCheck a owl:Class ; rdfs:label "unevaluated check" ; rdfs:comment "A check the validator did not make: a constraint, path, target, flag or datatype it does not evaluate, or a nested shape whose answer is unknown. It carries sh:focusNode (unless the targets were what went unread), sh:sourceShape, sh:sourceConstraintComponent when one was left unevaluated, and the reason as sh:resultMessage. A report with one says sh:conforms false: an unchecked node is never a pass." .
+code:unevaluated a owl:ObjectProperty ; rdfs:label "unevaluated" ; rdfs:comment "From a sh:ValidationReport to each check it did not make." ; rdfs:range code:UnevaluatedCheck .

@@ -1,0 +1,466 @@
+//! The checker, as rudof's native engine walks: each shape on its focus nodes,
+//! each component on the value nodes. Whether a node conforms to a nested
+//! shape has three answers, and an unevaluated one is never a pass.
+
+use std::collections::{BTreeSet, HashMap};
+
+use fastwsp::know::infer::{horn_check, horn_closure, HornRules};
+use oxigraph::model::Term;
+
+use super::graph::Graph;
+use super::ir::{Bound, Component, NodeKind, Path, Shape, Target};
+use super::number::{self, Compared};
+use super::{regex, RDF, RDFS};
+
+/// Whether a node conforms to a shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tri {
+    Yes,
+    No,
+    Unknown,
+}
+
+/// A validation result.
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub focus: Term,
+    pub shape: usize,
+    pub value: Option<Term>,
+    pub component: String,
+}
+
+/// A check not made, with why.
+#[derive(Debug, Clone)]
+pub struct Unread {
+    pub focus: Option<Term>,
+    pub shape: usize,
+    pub component: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Sink {
+    pub found: Vec<Found>,
+    pub unread: Vec<Unread>,
+}
+
+pub struct Engine<'a> {
+    shapes: &'a [Shape],
+    g: &'a Graph,
+    /// Terms a shape names that the data does not hold, numbered after it.
+    extra: Vec<Term>,
+    extra_ids: HashMap<Term, u32>,
+    rdf_type: Option<u32>,
+    /// Each class of an `rdfs:subClassOf` triple, by its atom.
+    classes: Vec<u32>,
+    atoms: HashMap<u32, u32>,
+    /// `A ⊑ B` as the Horn rule `A → B`.
+    rules: Vec<(Vec<u32>, u32)>,
+    supers: HashMap<u32, Result<BTreeSet<u32>, String>>,
+    stack: Vec<(usize, u32)>,
+    /// The most atom occurrences the class rules may hold: fastwsp's own
+    /// limit for Horn rules, checked here first so the reason is plain.
+    limit: usize,
+    /// Focus nodes checked against the shapes that target them.
+    pub checks: usize,
+    /// Class closures fastwsp computed and its separate check passed.
+    pub closures: usize,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(shapes: &'a [Shape], g: &'a Graph, limit: usize) -> Engine<'a> {
+        let mut e = Engine {
+            shapes,
+            g,
+            extra: Vec::new(),
+            extra_ids: HashMap::new(),
+            rdf_type: g.iri(&format!("{RDF}type")),
+            classes: Vec::new(),
+            atoms: HashMap::new(),
+            rules: Vec::new(),
+            supers: HashMap::new(),
+            stack: Vec::new(),
+            limit,
+            checks: 0,
+            closures: 0,
+        };
+        if let Some(sub) = g.iri(&format!("{RDFS}subClassOf")) {
+            for &[_, sup, sub_class] in g.with_predicate(sub) {
+                let a = e.atom(sub_class);
+                let b = e.atom(sup);
+                e.rules.push((vec![a], b));
+            }
+        }
+        e
+    }
+
+    fn atom(&mut self, class: u32) -> u32 {
+        if let Some(&a) = self.atoms.get(&class) {
+            return a;
+        }
+        let a = self.classes.len() as u32;
+        self.classes.push(class);
+        self.atoms.insert(class, a);
+        a
+    }
+
+    fn id(&mut self, t: &Term) -> u32 {
+        if let Some(id) = self.g.id(t) {
+            return id;
+        }
+        if let Some(&id) = self.extra_ids.get(t) {
+            return id;
+        }
+        let id = (self.g.terms() + self.extra.len()) as u32;
+        self.extra.push(t.clone());
+        self.extra_ids.insert(t.clone(), id);
+        id
+    }
+
+    fn term(&self, id: u32) -> Term {
+        match (id as usize).checked_sub(self.g.terms()) {
+            None => self.g.term(id).clone(),
+            Some(i) => self.extra[i].clone(),
+        }
+    }
+
+    fn in_data(&self, id: u32) -> bool {
+        (id as usize) < self.g.terms()
+    }
+
+    fn values(&self, focus: u32, path: &Path) -> Vec<u32> {
+        if !self.in_data(focus) {
+            return Vec::new();
+        }
+        let (p, inverse) = match path {
+            Path::Predicate(p) => (p, false),
+            Path::Inverse(p) => (p, true),
+        };
+        match self.g.iri(p.as_str()) {
+            None => Vec::new(),
+            Some(p) if inverse => self.g.subjects(p, focus).collect(),
+            Some(p) => self.g.objects(focus, p).collect(),
+        }
+    }
+
+    /// The classes `t` is a subclass of, itself included: the least model of
+    /// the data's `rdfs:subClassOf` rules with `t` as a fact, computed by
+    /// fastwsp's INFER-HORN and held to its separate check before use.
+    fn supers(&mut self, t: u32) -> Result<BTreeSet<u32>, String> {
+        if let Some(s) = self.supers.get(&t) {
+            return s.clone();
+        }
+        let out = match self.atoms.get(&t) {
+            None => Ok(BTreeSet::from([t])),
+            Some(_) if 2 * self.rules.len() + 1 > self.limit => Err(format!(
+                "{} rdfs:subClassOf rules are past fastwsp's {} atom occurrences: the classes are not closed",
+                self.rules.len(),
+                self.limit
+            )),
+            Some(&a) => {
+                let mut rules = self.rules.clone();
+                rules.push((vec![], a));
+                HornRules::new(self.classes.len() as u32, &rules)
+                    .map_err(|e| format!("fastwsp refused the class rules: {e}"))
+                    .and_then(|rules| {
+                        let closure = horn_closure(&rules);
+                        horn_check(&rules, &closure).map_err(|e| format!("fastwsp's check refused the class closure: {e}"))?;
+                        self.closures += 1;
+                        Ok(closure.derived().into_iter().map(|x| self.classes[x as usize]).chain([t]).collect())
+                    })
+            }
+        };
+        self.supers.insert(t, out.clone());
+        out
+    }
+
+    fn instance_of(&mut self, v: u32, class: &Term) -> Result<bool, String> {
+        let (Some(c), Some(ty)) = (self.g.id(class), self.rdf_type) else { return Ok(false) };
+        if !self.in_data(v) {
+            return Ok(false);
+        }
+        let types: Vec<u32> = self.g.objects(v, ty).collect();
+        for t in types {
+            if self.supers(t)?.contains(&c) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn focus_nodes(&mut self, si: usize) -> (BTreeSet<u32>, Vec<String>) {
+        let (g, shapes) = (self.g, self.shapes);
+        let mut out = BTreeSet::new();
+        let mut why = Vec::new();
+        for target in &shapes[si].targets {
+            match target {
+                Target::Class(c) => {
+                    let (Some(c), Some(ty)) = (g.id(c), self.rdf_type) else { continue };
+                    let rows = g.with_predicate(ty);
+                    let mut i = 0;
+                    while i < rows.len() {
+                        let t = rows[i][1];
+                        let n = rows[i..].iter().take_while(|r| r[1] == t).count();
+                        match self.supers(t) {
+                            Ok(s) if s.contains(&c) => out.extend(rows[i..i + n].iter().map(|r| r[2])),
+                            Ok(_) => {}
+                            Err(e) => why.push(e),
+                        }
+                        i += n;
+                    }
+                }
+                Target::Node(t) => {
+                    out.insert(self.id(t));
+                }
+                Target::SubjectsOf(p) => {
+                    if let Some(p) = g.iri(p.as_str()) {
+                        out.extend(g.with_predicate(p).iter().map(|r| r[2]));
+                    }
+                }
+                Target::ObjectsOf(p) => {
+                    if let Some(p) = g.iri(p.as_str()) {
+                        out.extend(g.with_predicate(p).iter().map(|r| r[1]));
+                    }
+                }
+            }
+        }
+        (out, why)
+    }
+
+    /// Every shape on every node it targets.
+    pub fn run(&mut self, sink: &mut Sink) {
+        let shapes = self.shapes;
+        for (si, shape) in shapes.iter().enumerate() {
+            if shape.deactivated {
+                continue;
+            }
+            for why in &shape.unread_targets {
+                sink.unread.push(Unread { focus: None, shape: si, component: None, reason: why.clone() });
+            }
+            let (foci, why) = self.focus_nodes(si);
+            for reason in why {
+                sink.unread.push(Unread { focus: None, shape: si, component: None, reason });
+            }
+            for f in foci {
+                self.checks += 1;
+                self.validate(si, f, sink);
+            }
+        }
+    }
+
+    /// The results of shape `si` on `focus`, into `sink`.
+    fn validate(&mut self, si: usize, focus: u32, sink: &mut Sink) {
+        let shapes = self.shapes;
+        let shape = &shapes[si];
+        if shape.deactivated {
+            return;
+        }
+        if self.stack.contains(&(si, focus)) {
+            sink.unread.push(Unread {
+                focus: Some(self.term(focus)),
+                shape: si,
+                component: None,
+                reason: "a shape that reaches itself on the same node is not evaluated".to_string(),
+            });
+            return;
+        }
+        let values = match &shape.path {
+            None => vec![focus],
+            Some(Ok(p)) => self.values(focus, p),
+            Some(Err(why)) => {
+                sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: why.clone() });
+                return;
+            }
+        };
+        self.stack.push((si, focus));
+        for c in &shape.components {
+            self.component(si, focus, &values, c, sink);
+        }
+        self.stack.pop();
+    }
+
+    fn conforms(&mut self, si: usize, v: u32) -> Tri {
+        let mut inner = Sink::default();
+        self.validate(si, v, &mut inner);
+        if !inner.found.is_empty() {
+            Tri::No
+        } else if !inner.unread.is_empty() {
+            Tri::Unknown
+        } else {
+            Tri::Yes
+        }
+    }
+
+    fn component(&mut self, si: usize, focus: u32, values: &[u32], c: &Component, sink: &mut Sink) {
+        let focus_term = self.term(focus);
+        let found = |sink: &mut Sink, value: Option<Term>| sink.found.push(Found { focus: focus_term.clone(), shape: si, value, component: c.iri() });
+        let unread = |sink: &mut Sink, reason: String| sink.unread.push(Unread { focus: Some(focus_term.clone()), shape: si, component: Some(c.iri()), reason });
+        match c {
+            Component::Class(class) => {
+                for &v in values {
+                    match self.instance_of(v, class) {
+                        Ok(true) => {}
+                        Ok(false) => found(sink, Some(self.term(v))),
+                        Err(why) => unread(sink, why),
+                    }
+                }
+            }
+            Component::Datatype(d) => {
+                for &v in values {
+                    let t = self.term(v);
+                    match &t {
+                        Term::Literal(l) if l.datatype() == d.as_ref() => match number::well_formed(l) {
+                            Ok(true) => {}
+                            Ok(false) => found(sink, Some(t)),
+                            Err(why) => unread(sink, why),
+                        },
+                        _ => found(sink, Some(t)),
+                    }
+                }
+            }
+            Component::NodeKind(k) => {
+                for &v in values {
+                    let t = self.term(v);
+                    let (iri, blank, literal) = (matches!(t, Term::NamedNode(_)), matches!(t, Term::BlankNode(_)), matches!(t, Term::Literal(_)));
+                    let ok = match k {
+                        NodeKind::Iri => iri,
+                        NodeKind::BlankNode => blank,
+                        NodeKind::Literal => literal,
+                        NodeKind::BlankNodeOrIri => blank || iri,
+                        NodeKind::BlankNodeOrLiteral => blank || literal,
+                        NodeKind::IriOrLiteral => iri || literal,
+                    };
+                    if !ok {
+                        found(sink, Some(t));
+                    }
+                }
+            }
+            Component::MinCount(n) => {
+                if (values.len() as u64) < *n {
+                    found(sink, None);
+                }
+            }
+            Component::MaxCount(n) => {
+                if (values.len() as u64) > *n {
+                    found(sink, None);
+                }
+            }
+            Component::Range(b, bound) => {
+                for &v in values {
+                    let t = self.term(v);
+                    match number::compare(&t, bound) {
+                        Compared::Ordered(o) => {
+                            let ok = match b {
+                                Bound::MinInclusive => o.is_ge(),
+                                Bound::MaxInclusive => o.is_le(),
+                                Bound::MinExclusive => o.is_gt(),
+                                Bound::MaxExclusive => o.is_lt(),
+                            };
+                            if !ok {
+                                found(sink, Some(t));
+                            }
+                        }
+                        Compared::Incomparable => found(sink, Some(t)),
+                        Compared::Unread(why) => unread(sink, why),
+                    }
+                }
+            }
+            Component::MinLength(n) | Component::MaxLength(n) => {
+                for &v in values {
+                    let t = self.term(v);
+                    let ok = text(&t).map(|s| {
+                        let len = s.chars().count() as u64;
+                        if matches!(c, Component::MinLength(_)) { len >= *n } else { len <= *n }
+                    });
+                    if ok != Some(true) {
+                        found(sink, Some(t));
+                    }
+                }
+            }
+            Component::Pattern(Err(why)) => unread(sink, why.clone()),
+            Component::Pattern(Ok(a)) => {
+                for &v in values {
+                    let t = self.term(v);
+                    if !text(&t).is_some_and(|s| regex::matches(a, s)) {
+                        found(sink, Some(t));
+                    }
+                }
+            }
+            Component::In(list) => {
+                for &v in values {
+                    let t = self.term(v);
+                    if !list.contains(&t) {
+                        found(sink, Some(t));
+                    }
+                }
+            }
+            Component::HasValue(want) => {
+                if !values.iter().any(|&v| &self.term(v) == want) {
+                    found(sink, None);
+                }
+            }
+            Component::Property(p) => {
+                for &v in values {
+                    self.validate(*p, v, sink);
+                }
+            }
+            Component::Node(s) | Component::Not(s) => {
+                for &v in values {
+                    let mut answer = self.conforms(*s, v);
+                    if matches!(c, Component::Not(_)) {
+                        answer = match answer {
+                            Tri::Yes => Tri::No,
+                            Tri::No => Tri::Yes,
+                            Tri::Unknown => Tri::Unknown,
+                        };
+                    }
+                    self.answer(answer, si, focus, v, c, sink);
+                }
+            }
+            Component::And(list) | Component::Or(list) | Component::Xone(list) => {
+                for &v in values {
+                    let answers: Vec<Tri> = list.iter().map(|&s| self.conforms(s, v)).collect();
+                    let count = |x: Tri| answers.iter().filter(|&&a| a == x).count();
+                    let answer = match c {
+                        Component::And(_) if count(Tri::No) > 0 => Tri::No,
+                        Component::Or(_) if count(Tri::Yes) > 0 => Tri::Yes,
+                        Component::Xone(_) if count(Tri::Yes) > 1 => Tri::No,
+                        _ if count(Tri::Unknown) > 0 => Tri::Unknown,
+                        Component::And(_) => Tri::Yes,
+                        Component::Or(_) => Tri::No,
+                        _ if count(Tri::Yes) == 1 => Tri::Yes,
+                        _ => Tri::No,
+                    };
+                    self.answer(answer, si, focus, v, c, sink);
+                }
+            }
+            Component::Unevaluated { reason, .. } => unread(sink, reason.clone()),
+        }
+    }
+
+    /// A nested shape's answer on value `v`, as a result, nothing, or a check
+    /// not made.
+    fn answer(&self, answer: Tri, si: usize, focus: u32, v: u32, c: &Component, sink: &mut Sink) {
+        let focus = self.term(focus);
+        match answer {
+            Tri::Yes => {}
+            Tri::No => sink.found.push(Found { focus, shape: si, value: Some(self.term(v)), component: c.iri() }),
+            Tri::Unknown => sink.unread.push(Unread {
+                focus: Some(focus),
+                shape: si,
+                component: Some(c.iri()),
+                reason: format!("a nested shape could not be evaluated on {}", self.term(v)),
+            }),
+        }
+    }
+}
+
+/// The text `sh:pattern` and the length components read: a literal's lexical
+/// form or an IRI; a blank node has none.
+fn text(t: &Term) -> Option<&str> {
+    match t {
+        Term::NamedNode(n) => Some(n.as_str()),
+        Term::Literal(l) => Some(l.value()),
+        _ => None,
+    }
+}

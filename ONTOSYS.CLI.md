@@ -330,6 +330,44 @@ The report, `ontosys-claims.md`:
 A claim is *contradicted* only when the graph proves the opposite, and *confirmed* only when it proves it.
 Otherwise it is *unknown*, with the reason. Without `--all`, the report lists the contradicted claims only.
 
+## Check it against its shapes
+
+A build's graph says what it is: `ontology/code.ttl` ships SHACL shapes for it, such as one fan-in per analysed
+function, a growth class from a closed list, or a definition hash of 64 hex digits. `ontosys validate` checks a build
+against them inside ontosys, with no database. The exact work is done by [fastwsp](https://crates.io/crates/fastwsp):
+patterns by its derivative automata, numeric bounds by its exact integers and fractions at any size, classes by its
+Horn closure, each closure held to its own separate check.
+
+On ontosys itself (commit `c16ea33`):
+
+```bash
+ontosys validate
+```
+
+```
+conforms: 86 shapes on 332849 triples, 28747 focus nodes checked, 0 results, 0 unevaluated
+  digest 36738a3e863cadc31a124e61f527adf0214fb3bd673affeb366434b98abf3b87 (fastwsp SHA-256 of the W3C report)
+✓ Conforms: 28747 focus nodes checked
+```
+
+The same build with a second `fanIn` added to one function:
+
+```
+violated: 86 shapes on 332850 triples, 28747 focus nodes checked, 1 results, 0 unevaluated
+  result <…/lib/rust/src/pipeline/mod.rs/fn/validate> sh:MaxCountConstraintComponent path <https://ontosys.io/ns/code#fanIn> (shape <https://ontosys.io/ns/code#AnalysedFunctionShape> sh:property <https://ontosys.io/ns/code#fanIn>)
+Error: Does not conform: 1 results, 0 unevaluated
+```
+
+There are three answers, and they are never folded into one. SHACL reads the data as closed, so a checker that
+skipped what it cannot read would pass what it never checked. A constraint, path, target, flag or datatype that
+`validate` does not evaluate is listed as **unevaluated**, with the reason, and the build is not shown to conform.
+The W3C report then says `sh:conforms false` and lists the unevaluated checks apart from its results. `validate`
+reads SHACL Core's targets, predicate and inverse paths, and the components `class`, `datatype`, `nodeKind`,
+`minCount`, `maxCount`, the four ranges, `minLength`, `maxLength`, `pattern`, `in`, `hasValue`, `node`, `property`,
+`and`, `or`, `not` and `xone`.
+
+Any N-Triples can be checked against any shapes: `ontosys validate data.nt --shapes shapes.ttl`.
+
 ## Export it
 
 ```bash
@@ -415,6 +453,16 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 `complexity.nt`, `build.nt` and `narratives.jsonl`, when beside the graph, load with it into one store. A file whose
 bytes are the ones its build checked and hashed (`build-meta.json`) is read without being checked again.
 A file changed since its build is read checked, and named on stderr.
+
+**`ontosys validate [FILE]…`**: check N-Triples against SHACL shapes, inside ontosys. With no file, the build's
+`graph.nt` and `complexity.nt`, as one graph. The exit status is 0 only when it conforms: a result, or a check not
+made, is an error.
+
+| Flag | What it does |
+|---|---|
+| `--shapes FILE` | Turtle shapes to check against, repeatable (default: the shapes ontosys ships) |
+| `-o, --out FILE` | Write the W3C validation report (N-Triples, also Turtle); checks not made are `code:UnevaluatedCheck` |
+| `--json FILE` | Also write the report as JSON |
 
 **`ontosys diff OLD NEW`**: what changed between two builds. `OLD` and `NEW` are each a repository built with
 ontosys, or a `graph.nt` file.

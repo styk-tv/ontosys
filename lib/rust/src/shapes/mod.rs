@@ -1,0 +1,385 @@
+//! # Shapes
+//!
+//! SHACL shapes checked inside ontosys: a build's graph against the shapes
+//! ontosys ships ([`SHIPPED`]), or any data against any shapes.
+//!
+//! The checker is laid out as rudof's is inside: the shapes graph read into a
+//! closed form (a shape, its path, its targets and a closed list of
+//! components), then an engine that walks each shape on the nodes it targets,
+//! then a report. The exact work is fastwsp's: `sh:pattern` by its
+//! derivative automata (PATTERN-DERIVATIVE), the range components by its
+//! exact integers and fractions (WIDE-INTEGER, WIDE-RATIONAL), the classes
+//! behind `sh:class` and `sh:targetClass` by its Horn closure, each closure
+//! held to its separate check (INFER-HORN), and the report's digest by its
+//! SHA-256 (LEDGER).
+//!
+//! **Three answers, never folded.** SHACL reads the data as closed: a checker
+//! that skipped what it cannot read would pass what it never checked. So a
+//! constraint, path, target, flag or datatype not evaluated here is listed as
+//! **unevaluated**, with why, and the report [conforms](Verdict::Conforms)
+//! only with no result and nothing unevaluated. Its W3C form says
+//! `sh:conforms false` whenever anything is unevaluated.
+//!
+//! ```
+//! use ontosys::shapes::{validate, Data, Shapes, Verdict};
+//! let shapes = Shapes::read_turtle(&["@prefix sh: <http://www.w3.org/ns/shacl#> .
+//!     <http://e/S> sh:targetNode <http://e/a> ; sh:property [ sh:path <http://e/p> ; sh:minCount 1 ] ."]).unwrap();
+//! let data = Data::read_ntriples(&["<http://e/a> <http://e/q> <http://e/b> .\n"]).unwrap();
+//! let report = validate(&shapes, &data);
+//! assert_eq!(report.verdict(), Verdict::Violated);
+//! assert_eq!(report.results()[0].component, "http://www.w3.org/ns/shacl#MinCountConstraintComponent");
+//! ```
+
+mod engine;
+mod graph;
+mod ir;
+mod number;
+mod regex;
+#[cfg(test)]
+mod tests;
+
+use std::fmt::Write as _;
+
+use oxigraph::io::RdfFormat;
+use oxigraph::model::{Literal, Term};
+
+use graph::Graph;
+use ir::{Path, Shape};
+
+/// The SHACL namespace.
+pub const SH: &str = "http://www.w3.org/ns/shacl#";
+pub(crate) const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+pub(crate) const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
+
+/// The shapes ontosys ships, in `ontology/code.ttl` with the vocabulary they
+/// check: a build's `graph.nt` and `complexity.nt` conform to them.
+pub const SHIPPED: &str = include_str!("../../ontology/code.ttl");
+
+/// The fastwsp capabilities the checker rests on, by their codes in fastwsp's
+/// registry.
+pub const FASTWSP_CAPABILITIES: [&str; 5] = ["PATTERN-DERIVATIVE", "WIDE-INTEGER", "WIDE-RATIONAL", "INFER-HORN", "LEDGER-HASH-CHAIN"];
+
+/// The most atom occurrences fastwsp's Horn rules may hold (INFER-HORN refuses
+/// past it): each `rdfs:subClassOf` triple of the data is a rule of two.
+pub const MAX_RULE_OCCURRENCES: usize = 1 << 24;
+
+/// A shapes graph, read.
+#[derive(Debug)]
+pub struct Shapes {
+    shapes: Vec<Shape>,
+}
+
+impl Shapes {
+    /// The shapes of one or more Turtle texts, read as one graph.
+    pub fn read_turtle(texts: &[&str]) -> anyhow::Result<Shapes> {
+        let texts: Vec<(&str, RdfFormat)> = texts.iter().map(|t| (*t, RdfFormat::Turtle)).collect();
+        let g = Graph::read(&texts)?;
+        Ok(Shapes { shapes: ir::compile(&g) })
+    }
+
+    /// The shapes ontosys ships ([`SHIPPED`]).
+    pub fn shipped() -> Shapes {
+        Shapes::read_turtle(&[SHIPPED]).expect("the shipped shapes read")
+    }
+
+    /// How many shapes, nested ones included.
+    pub fn len(&self) -> usize {
+        self.shapes.len()
+    }
+
+    /// Whether there are no shapes.
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+}
+
+/// A data graph, read.
+#[derive(Debug)]
+pub struct Data {
+    graph: Graph,
+}
+
+impl Data {
+    /// The triples of one or more N-Triples texts, as one graph.
+    pub fn read_ntriples(texts: &[&str]) -> anyhow::Result<Data> {
+        let texts: Vec<(&str, RdfFormat)> = texts.iter().map(|t| (*t, RdfFormat::NTriples)).collect();
+        Ok(Data { graph: Graph::read(&texts)? })
+    }
+
+    /// The triples of one or more Turtle texts, as one graph.
+    pub fn read_turtle(texts: &[&str]) -> anyhow::Result<Data> {
+        let texts: Vec<(&str, RdfFormat)> = texts.iter().map(|t| (*t, RdfFormat::Turtle)).collect();
+        Ok(Data { graph: Graph::read(&texts)? })
+    }
+
+    /// How many different triples.
+    pub fn triples(&self) -> usize {
+        self.graph.triples()
+    }
+}
+
+/// What a check found, as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// No result, and nothing unevaluated.
+    Conforms,
+    /// At least one result.
+    Violated,
+    /// No result, but something was not evaluated: not a pass.
+    Unevaluated,
+}
+
+impl Verdict {
+    /// `conforms`, `violated` or `unevaluated`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Verdict::Conforms => "conforms",
+            Verdict::Violated => "violated",
+            Verdict::Unevaluated => "unevaluated",
+        }
+    }
+}
+
+/// One validation result (`sh:ValidationResult`). Terms are written as
+/// N-Triples writes them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finding {
+    pub focus: String,
+    /// The shape's path: `<p>`, or `^<p>` for the inverse of `p`.
+    pub path: Option<String>,
+    pub value: Option<String>,
+    /// The constraint component's IRI.
+    pub component: String,
+    /// The source shape's name: its IRI, or where a blank one hangs.
+    pub shape: String,
+    /// The severity's IRI.
+    pub severity: String,
+    /// The shape's `sh:message` texts.
+    pub messages: Vec<String>,
+    /// The source shape as a report names it.
+    source: String,
+    /// The messages as literals.
+    message_terms: Vec<String>,
+}
+
+/// A check not made, and why.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Unevaluated {
+    /// The focus node, unless the shape's targets were what went unread.
+    pub focus: Option<String>,
+    pub shape: String,
+    /// The component left unevaluated, when one was.
+    pub component: Option<String>,
+    pub reason: String,
+    source: String,
+}
+
+/// What [`validate`] found.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// Shapes read, nested ones included.
+    pub shapes: usize,
+    /// Triples in the data.
+    pub triples: usize,
+    /// Focus nodes checked against the shapes that target them.
+    pub checks: usize,
+    /// Class closures fastwsp computed and held to its separate check.
+    pub closures: usize,
+    results: Vec<Finding>,
+    unevaluated: Vec<Unevaluated>,
+}
+
+/// Every shape on every node it targets.
+pub fn validate(shapes: &Shapes, data: &Data) -> Report {
+    validate_within(shapes, data, MAX_RULE_OCCURRENCES)
+}
+
+/// [`validate`], with the class rules held to `limit` atom occurrences.
+pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Report {
+    let mut engine = engine::Engine::new(&shapes.shapes, &data.graph, limit);
+    let mut sink = engine::Sink::default();
+    engine.run(&mut sink);
+    let source = |si: usize| match &shapes.shapes[si].node {
+        Term::NamedNode(n) => format!("<{}>", n.as_str()),
+        _ => format!("_:shShape{si}"),
+    };
+    let mut results: Vec<Finding> = sink
+        .found
+        .into_iter()
+        .map(|f| {
+            let s = &shapes.shapes[f.shape];
+            Finding {
+                focus: f.focus.to_string(),
+                path: s.path.as_ref().and_then(|p| p.as_ref().ok()).map(|p| match p {
+                    Path::Predicate(p) => format!("<{}>", p.as_str()),
+                    Path::Inverse(p) => format!("^<{}>", p.as_str()),
+                }),
+                value: f.value.map(|v| v.to_string()),
+                component: f.component,
+                shape: s.name.clone(),
+                severity: s.severity.as_str().to_string(),
+                messages: s.messages.iter().map(|m| if let Term::Literal(l) = m { l.value().to_string() } else { m.to_string() }).collect(),
+                source: source(f.shape),
+                message_terms: s.messages.iter().map(|m| m.to_string()).collect(),
+            }
+        })
+        .collect();
+    results.sort();
+    results.dedup();
+    let mut unevaluated: Vec<Unevaluated> = sink
+        .unread
+        .into_iter()
+        .map(|u| Unevaluated {
+            focus: u.focus.map(|f| f.to_string()),
+            shape: shapes.shapes[u.shape].name.clone(),
+            component: u.component,
+            reason: u.reason,
+            source: source(u.shape),
+        })
+        .collect();
+    unevaluated.sort();
+    unevaluated.dedup();
+    Report { shapes: shapes.len(), triples: data.triples(), checks: engine.checks, closures: engine.closures, results, unevaluated }
+}
+
+impl Report {
+    /// Conforms, violated or unevaluated: never folded.
+    pub fn verdict(&self) -> Verdict {
+        if !self.results.is_empty() {
+            Verdict::Violated
+        } else if !self.unevaluated.is_empty() {
+            Verdict::Unevaluated
+        } else {
+            Verdict::Conforms
+        }
+    }
+
+    /// The results, sorted.
+    pub fn results(&self) -> &[Finding] {
+        &self.results
+    }
+
+    /// The checks not made, sorted.
+    pub fn unevaluated(&self) -> &[Unevaluated] {
+        &self.unevaluated
+    }
+
+    /// The report as a W3C validation report, in N-Triples (and so Turtle):
+    /// one text for one report, its blank nodes named in order.
+    pub fn turtle(&self) -> String {
+        let sh = |l: &str| format!("<{SH}{l}>");
+        let oc = |l: &str| format!("<{}{l}>", crate::ontology::OC.prefix());
+        let literal = |s: &str| Literal::new_simple_literal(s).to_string();
+        let mut out = String::new();
+        let mut line = |s: &str, p: &str, o: &str| {
+            let _ = writeln!(out, "{s} {p} {o} .");
+        };
+        let report = "_:shReport";
+        line(report, &format!("<{RDF}type>"), &sh("ValidationReport"));
+        let conforms = self.verdict() == Verdict::Conforms;
+        line(report, &sh("conforms"), &format!("\"{conforms}\"^^<http://www.w3.org/2001/XMLSchema#boolean>"));
+        for (i, r) in self.results.iter().enumerate() {
+            let node = format!("_:shResult{}", i + 1);
+            line(report, &sh("result"), &node);
+            line(&node, &format!("<{RDF}type>"), &sh("ValidationResult"));
+            line(&node, &sh("focusNode"), &r.focus);
+            match r.path.as_deref() {
+                Some(p) if p.starts_with('^') => {
+                    let path = format!("_:shPath{}", i + 1);
+                    line(&node, &sh("resultPath"), &path);
+                    line(&path, &sh("inversePath"), &p[1..]);
+                }
+                Some(p) => line(&node, &sh("resultPath"), p),
+                None => {}
+            }
+            if let Some(v) = &r.value {
+                line(&node, &sh("value"), v);
+            }
+            line(&node, &sh("sourceShape"), &r.source);
+            line(&node, &sh("sourceConstraintComponent"), &format!("<{}>", r.component));
+            line(&node, &sh("resultSeverity"), &format!("<{}>", r.severity));
+            for m in &r.message_terms {
+                line(&node, &sh("resultMessage"), m);
+            }
+        }
+        for (i, u) in self.unevaluated.iter().enumerate() {
+            let node = format!("_:shUnevaluated{}", i + 1);
+            line(report, &oc("unevaluated"), &node);
+            line(&node, &format!("<{RDF}type>"), &oc("UnevaluatedCheck"));
+            if let Some(f) = &u.focus {
+                line(&node, &sh("focusNode"), f);
+            }
+            line(&node, &sh("sourceShape"), &u.source);
+            if let Some(c) = &u.component {
+                line(&node, &sh("sourceConstraintComponent"), &format!("<{c}>"));
+            }
+            line(&node, &sh("resultMessage"), &literal(&u.reason));
+        }
+        out
+    }
+
+    /// The SHA-256 of [`Report::turtle`], by fastwsp, in hex.
+    pub fn digest(&self) -> String {
+        use fastwsp::measure::ledger::{hex, sha256};
+        hex(&sha256(self.turtle().as_bytes()))
+    }
+
+    /// The report as text: a summary line, then each result and each check
+    /// not made, at most `limit` of each.
+    pub fn text(&self, limit: usize) -> String {
+        let short = |iri: &str| iri.strip_prefix(SH).map(|l| format!("sh:{l}")).unwrap_or_else(|| iri.to_string());
+        let mut out = format!(
+            "{}: {} shapes on {} triples, {} focus nodes checked, {} results, {} unevaluated\n",
+            self.verdict().name(),
+            self.shapes,
+            self.triples,
+            self.checks,
+            self.results.len(),
+            self.unevaluated.len()
+        );
+        for r in self.results.iter().take(limit) {
+            let _ = write!(out, "  result {} {}", r.focus, short(&r.component));
+            if let Some(p) = &r.path {
+                let _ = write!(out, " path {p}");
+            }
+            if let Some(v) = &r.value {
+                let _ = write!(out, " value {v}");
+            }
+            let _ = writeln!(out, " (shape {}{})", r.shape, if r.severity == format!("{SH}Violation") { String::new() } else { format!(", {}", short(&r.severity)) });
+        }
+        if self.results.len() > limit {
+            let _ = writeln!(out, "  … {} more results", self.results.len() - limit);
+        }
+        for u in self.unevaluated.iter().take(limit) {
+            let _ = write!(out, "  unevaluated {}", u.focus.as_deref().unwrap_or("(targets)"));
+            if let Some(c) = &u.component {
+                let _ = write!(out, " {}", short(c));
+            }
+            let _ = writeln!(out, ": {} (shape {})", u.reason, u.shape);
+        }
+        if self.unevaluated.len() > limit {
+            let _ = writeln!(out, "  … {} more unevaluated", self.unevaluated.len() - limit);
+        }
+        out
+    }
+
+    /// The report as JSON.
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "verdict": self.verdict().name(),
+            "shapes": self.shapes,
+            "triples": self.triples,
+            "checks": self.checks,
+            "closures": self.closures,
+            "digest": self.digest(),
+            "fastwsp": FASTWSP_CAPABILITIES,
+            "results": self.results.iter().map(|r| serde_json::json!({
+                "focus": r.focus, "path": r.path, "value": r.value, "component": r.component,
+                "shape": r.shape, "severity": r.severity, "messages": r.messages,
+            })).collect::<Vec<_>>(),
+            "unevaluated": self.unevaluated.iter().map(|u| serde_json::json!({
+                "focus": u.focus, "shape": u.shape, "component": u.component, "reason": u.reason,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}

@@ -452,6 +452,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fastwsp"
+version = "0.9.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "841bb556b8225069511117c711af8d9d06de1242313bb157b6b2081f58d4d56c"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -995,9 +1001,10 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ontosys"
-version = "0.22.7"
+version = "0.22.8"
 dependencies = [
  "anyhow",
+ "fastwsp",
  "frunk",
  "hdt",
  "ignore",
@@ -1023,7 +1030,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-cli"
-version = "0.22.7"
+version = "0.22.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -1038,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-web"
-version = "0.22.7"
+version = "0.22.8"
 dependencies = [
  "anyhow",
  "axum",

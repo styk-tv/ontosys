@@ -2,7 +2,7 @@
 # crate: its own lockfile and target/. Its version must equal the workspace's and the release tag.
 [package]
 name = "ontosys-py"
-version = "0.22.7"
+version = "0.22.8"
 edition = "2021"
 authors = ["Peter Styk"]
 license = "MIT"

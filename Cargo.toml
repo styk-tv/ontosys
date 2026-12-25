@@ -6,7 +6,7 @@ members = ["lib/rust", "cli", "web"]
 default-members = ["lib/rust", "cli"]
 
 [workspace.package]
-version = "0.22.7"
+version = "0.22.8"
 edition = "2021"
 license = "MIT"
 authors = ["Peter Styk"]

@@ -116,6 +116,7 @@ The graph is in `.ontosys/data/`.
 - **Compare two versions function by function**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#compare-two-versions) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#23-compare-two-branches)
 - **See which callers a change reaches**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#see-what-a-change-reaches)
 - **Check what doc comments promise** against what the code does: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-what-doc-comments-promise)
+- **Check it against its shapes** (SHACL), inside ontosys, on fastwsp: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#check-it-against-its-shapes) · [Rust](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.LIB.md#25-check-it-against-shapes)
 - **Export** as Turtle, N-Triples, JSON-LD or HDT: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#export-it)
 - **Rebuild on every change**: [command line](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.CLI.md#keep-it-current)
 - **Explore it in a browser**, with a view of what changed: [explorer](https://github.com/styk-tv/ontosys/blob/main/ONTOSYS.SERVE.md)

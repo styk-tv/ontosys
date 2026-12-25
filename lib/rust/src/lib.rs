@@ -58,6 +58,8 @@ pub mod ontology;
 pub mod parser;
 pub mod pipeline;
 pub mod report;
+/// SHACL shapes checked inside ontosys, on fastwsp.
+pub mod shapes;
 
 pub use capabilities::{CanParse, CanQuery, CanStore, CanValidate};
 pub use graph::{CodeGraph, GraphBuilder};

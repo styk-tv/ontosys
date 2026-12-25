@@ -55,6 +55,9 @@ tree-sitter-go = "0.25.0"
 oxigraph = { version = "0.5", default-features = false }
 # build-meta digests: graph_sha256, inputs_sha256
 sha2 = "0.11"
+# The core: exact numbers, patterns, Horn closure and digests, each checked apart (src/shapes/). No dependencies of its
+# own. Pinned: it releases often, and each bump is taken on purpose.
+fastwsp = "=0.9.17"
 # A build as one HDT file, opened fast and queried through oxigraph's engine (src/commands/hdt.rs; feature `hdt`).
 # Pinned: its features other than the default one are experimental and follow no semver.
 hdt = { version = "=0.8.0", default-features = false, optional = true }

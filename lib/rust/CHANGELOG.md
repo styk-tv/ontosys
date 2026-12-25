@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.22.8 — a build checked against its own shapes
+
+- `ontosys validate` checks a build, or any N-Triples, against SHACL shapes
+  inside ontosys (`ontosys::shapes`): SHACL Core's targets, predicate and
+  inverse paths and twenty components. What it does not evaluate is listed as
+  unevaluated, never passed: a report conforms only when nothing is left.
+- fastwsp is a dependency, pinned exactly: patterns, exact numbers, class
+  closures and the report's digest are its.
+- A claims file whose `madeAgainst` is not a sha256 is refused, as the
+  shipped `ClaimShape` requires.
+
 ## 0.22.7 — the site on every package page
 
 - npm, PyPI and crates.io name https://ontosys.io as the homepage, beside the

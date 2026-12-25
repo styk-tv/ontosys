@@ -67,6 +67,10 @@ pub fn parse_claims(ttl: &str) -> anyhow::Result<Vec<Claim>> {
         let (Some(about), Some(made_against)) = (about, made_against) else {
             anyhow::bail!("claims: {subject}: a claim needs code:about (a function) and code:madeAgainst (its definition sha256)");
         };
+        // the shipped ClaimShape holds madeAgainst to a sha256: a build never writes one that is not
+        if made_against.len() != 64 || !made_against.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            anyhow::bail!("claims: {subject}: code:madeAgainst {made_against:?} is not a definition sha256 (64 lowercase hex digits)");
+        }
         let props = ps
             .into_iter()
             .filter(|(p, o)| {
@@ -254,6 +258,17 @@ mod tests {
             parse_claims("@prefix code: <https://ontosys.io/ns/code#> .\n\n[] a code:Claim ;; x\n")
                 .unwrap_err();
         assert!(err.to_string().contains("line 3"), "{err}");
+    }
+
+    #[test]
+    fn a_claim_made_against_what_is_not_a_sha256_is_refused() {
+        for bad in ["0000", &"A".repeat(64), &"0".repeat(63), &format!("{}g", "0".repeat(63))] {
+            let err = parse_claims(&claim("urn:t:f", bad)).unwrap_err();
+            assert!(err.to_string().contains("is not a definition sha256"), "{bad}: {err}");
+        }
+        assert_eq!(parse_claims(&claim("urn:t:f", &"0".repeat(64))).unwrap().len(), 1, "well formed, whatever it was made against");
+        let none = claim("urn:t:f", &"0".repeat(64)).replace(&format!("code:madeAgainst \"{}\" ;", "0".repeat(64)), "");
+        assert!(parse_claims(&none).unwrap_err().to_string().contains("a claim needs code:about"), "{none}");
     }
 
     #[test]
