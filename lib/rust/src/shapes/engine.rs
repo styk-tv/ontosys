@@ -131,6 +131,28 @@ impl<'a> Engine<'a> {
         (id as usize) < self.g.terms()
     }
 
+    /// The members of `v` where it is a SHACL list in the data: `rdf:nil`
+    /// with no `rdf:first` or `rdf:rest`, or an IRI or blank node with
+    /// exactly one of each whose `rdf:rest` is a SHACL list, never reaching
+    /// itself. `None` where it is not one.
+    fn members(&self, v: u32) -> Option<Vec<u32>> {
+        let g = self.g;
+        let (first, rest, nil) = (g.iri(&format!("{RDF}first")), g.iri(&format!("{RDF}rest")), format!("{RDF}nil"));
+        let of = |at: u32, p: Option<u32>| -> Vec<u32> { p.filter(|_| self.in_data(at)).map(|p| g.objects(at, p).collect()).unwrap_or_default() };
+        let (mut out, mut seen, mut at) = (Vec::new(), HashSet::new(), v);
+        loop {
+            let (firsts, rests) = (of(at, first), of(at, rest));
+            match self.term(at) {
+                Term::NamedNode(n) if n.as_str() == nil => return (firsts.is_empty() && rests.is_empty()).then_some(out),
+                Term::NamedNode(_) | Term::BlankNode(_) if firsts.len() == 1 && rests.len() == 1 && seen.insert(at) => {
+                    out.push(firsts[0]);
+                    at = rests[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// The value nodes of `path` from `focus`: one step looked up, a longer
     /// path walked over (node, state) pairs by its automaton, each pair once.
     fn values(&self, focus: u32, path: &Path, walk: Option<&Walk>) -> Vec<u32> {
@@ -518,6 +540,11 @@ impl<'a> Engine<'a> {
                             found(sink, Some(self.term(v)));
                         }
                     }
+                    Pair::SubsetOf => {
+                        for &v in values.iter().filter(|v| !others.contains(v)) {
+                            found(sink, Some(self.term(v)));
+                        }
+                    }
                     Pair::LessThan | Pair::LessThanOrEquals => {
                         // one result for each pair, as SHACL counts them
                         for &v in values {
@@ -609,6 +636,70 @@ impl<'a> Engine<'a> {
                     found(sink, None);
                 } else if !holds {
                     unread(sink, format!("{unknown} value nodes could not be checked against the qualified shape, so the count is not known"));
+                }
+            }
+            Component::SingleLine => {
+                for &v in values {
+                    let t = self.term(v);
+                    if matches!(&t, Term::Literal(l) if l.value().contains(['\n', '\u{0B}', '\u{0C}', '\r'])) {
+                        found(sink, Some(t));
+                    }
+                }
+            }
+            Component::MemberShape(s) => {
+                for &v in values {
+                    let Some(members) = self.members(v) else {
+                        found(sink, Some(self.term(v)));
+                        continue;
+                    };
+                    let answers: Vec<Tri> = members.iter().map(|&m| self.conforms(*s, m)).collect();
+                    let answer = if answers.contains(&Tri::No) {
+                        Tri::No
+                    } else if answers.contains(&Tri::Unknown) {
+                        Tri::Unknown
+                    } else {
+                        Tri::Yes
+                    };
+                    self.answer(answer, si, focus, v, c, sink);
+                }
+            }
+            Component::MinListLength(_) | Component::MaxListLength(_) | Component::UniqueMembers => {
+                for &v in values {
+                    let ok = self.members(v).is_some_and(|m| match c {
+                        Component::MinListLength(n) => m.len() as u64 >= *n,
+                        Component::MaxListLength(n) => m.len() as u64 <= *n,
+                        _ => m.iter().collect::<HashSet<_>>().len() == m.len(),
+                    });
+                    if !ok {
+                        found(sink, Some(self.term(v)));
+                    }
+                }
+            }
+            Component::SomeValue(s) => {
+                let answers: Vec<Tri> = values.iter().map(|&v| self.conforms(*s, v)).collect();
+                let unknown = answers.iter().filter(|&&a| a == Tri::Unknown).count();
+                if !answers.contains(&Tri::Yes) {
+                    if unknown > 0 {
+                        unread(sink, format!("{unknown} value nodes could not be checked against the shape, and no other conforms"));
+                    } else {
+                        found(sink, None);
+                    }
+                }
+            }
+            Component::RootClass(classes) => {
+                for &v in values {
+                    let t = self.term(v);
+                    // the class itself, or a subclass of it in the data
+                    let answer = match &t {
+                        Term::NamedNode(_) if classes.contains(&t) => Ok(true),
+                        Term::NamedNode(_) if self.in_data(v) => self.supers(v).map(|s| classes.iter().any(|k| self.g.id(k).is_some_and(|k| s.contains(&k)))),
+                        _ => Ok(false),
+                    };
+                    match answer {
+                        Ok(true) => {}
+                        Ok(false) => found(sink, Some(t)),
+                        Err(why) => unread(sink, why),
+                    }
                 }
             }
             Component::Unevaluated { reason, .. } => unread(sink, reason.clone()),

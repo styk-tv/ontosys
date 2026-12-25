@@ -41,7 +41,7 @@ fn a_build_conforms_to_its_shapes_and_a_changed_one_does_not() {
     assert!(said(&out).contains("sh:MaxCountConstraintComponent"), "{}", said(&out));
 
     // shapes this checker does not evaluate: never a pass
-    fs::write(repo.join("unread.ttl"), "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://e/S> sh:targetSubjectsOf <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ; sh:singleLine true .\n").unwrap();
+    fs::write(repo.join("unread.ttl"), "@prefix sh: <http://www.w3.org/ns/shacl#> .\n<http://e/S> sh:targetSubjectsOf <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ; sh:sparql [ ] .\n").unwrap();
     let out = validate(repo, &["--shapes", "unread.ttl"]);
     assert!(!out.status.success());
     assert!(said(&out).contains("Not shown to conform"), "{}", said(&out));

@@ -209,6 +209,22 @@ pub enum Component {
     QualifiedMin { shape: usize, siblings: Vec<usize>, count: u64 },
     /// At most so many.
     QualifiedMax { shape: usize, siblings: Vec<usize>, count: u64 },
+    /// No value node's text holds a line break (U+000A to U+000D).
+    SingleLine,
+    /// Each value node is a SHACL list whose members all conform to the
+    /// shape.
+    MemberShape(usize),
+    /// Each value node is a SHACL list of at least so many members.
+    MinListLength(u64),
+    /// At most so many.
+    MaxListLength(u64),
+    /// Each value node is a SHACL list with no member twice.
+    UniqueMembers,
+    /// At least one value node conforms to the shape.
+    SomeValue(usize),
+    /// Each value node is one of the classes, or a subclass of one in the
+    /// data.
+    RootClass(Vec<Term>),
     /// A constraint not evaluated here: its component, and why.
     Unevaluated { component: String, reason: String },
 }
@@ -218,6 +234,8 @@ pub enum Component {
 pub enum Pair {
     Equals,
     Disjoint,
+    /// Each value node is one of the other nodes.
+    SubsetOf,
     LessThan,
     LessThanOrEquals,
 }
@@ -276,6 +294,7 @@ impl Component {
             Component::Not(_) => "Not",
             Component::Pair(Pair::Equals, _) => "Equals",
             Component::Pair(Pair::Disjoint, _) => "Disjoint",
+            Component::Pair(Pair::SubsetOf, _) => "SubsetOf",
             Component::Pair(Pair::LessThan, _) => "LessThan",
             Component::Pair(Pair::LessThanOrEquals, _) => "LessThanOrEquals",
             Component::LanguageIn(_) => "LanguageIn",
@@ -283,6 +302,13 @@ impl Component {
             Component::Closed { .. } => "Closed",
             Component::QualifiedMin { .. } => "QualifiedMinCount",
             Component::QualifiedMax { .. } => "QualifiedMaxCount",
+            Component::SingleLine => "SingleLine",
+            Component::MemberShape(_) => "MemberShape",
+            Component::MinListLength(_) => "MinListLength",
+            Component::MaxListLength(_) => "MaxListLength",
+            Component::UniqueMembers => "UniqueMembers",
+            Component::SomeValue(_) => "SomeValue",
+            Component::RootClass(_) => "RootClass",
             Component::Unevaluated { component, .. } => return component.clone(),
         };
         format!("{SH}{local}ConstraintComponent")
@@ -366,30 +392,16 @@ fn list(g: &Graph, head: u32) -> Result<Vec<u32>, String> {
 }
 
 /// The parameters of the constraint components evaluated here.
-const EVALUATED: [&str; 28] = [
+const EVALUATED: [&str; 36] = [
     "class", "datatype", "nodeKind", "minCount", "maxCount", "minInclusive", "maxInclusive", "minExclusive", "maxExclusive", "minLength", "maxLength", "pattern", "in",
     "hasValue", "node", "property", "not", "and", "or", "xone", "equals", "disjoint", "lessThan", "lessThanOrEquals", "languageIn", "uniqueLang", "closed",
-    "qualifiedValueShape",
+    "qualifiedValueShape", "singleLine", "memberShape", "minListLength", "maxListLength", "uniqueMembers", "subsetOf", "someValue", "rootClass",
 ];
 
 /// The parameters of SHACL 1.2's other constraint components, not evaluated
 /// here. Each is one more condition on the shape, so where another one fails
 /// the shape still fails.
-const KNOWN_UNEVALUATED: [&str; 13] = [
-    "expression",
-    "maxListLength",
-    "memberShape",
-    "minListLength",
-    "nodeByExpression",
-    "reifierShape",
-    "rootClass",
-    "sparql",
-    "singleLine",
-    "someValue",
-    "subsetOf",
-    "uniqueMembers",
-    "uniqueValuesFor",
-];
+const KNOWN_UNEVALUATED: [&str; 5] = ["expression", "nodeByExpression", "reifierShape", "sparql", "uniqueValuesFor"];
 
 /// Terms that are not constraints and change no result: targets, the
 /// non-validating properties, parameters read with another, rules (run only
@@ -705,14 +717,18 @@ impl Compiler<'_> {
                     }
                     continue;
                 }
-                "class" => match object {
-                    Term::NamedNode(_) => Component::Class(vec![object.clone()]),
-                    Term::BlankNode(_) => match iri_list(g, o) {
-                        Ok(classes) => Component::Class(classes.into_iter().map(Term::NamedNode).collect()),
-                        Err(why) => malformed(&why),
-                    },
-                    _ => malformed("is not an IRI or a list of IRIs"),
-                },
+                "class" | "rootClass" => {
+                    let classes = match object {
+                        Term::NamedNode(_) => Ok(vec![object.clone()]),
+                        Term::BlankNode(_) => iri_list(g, o).map(|classes| classes.into_iter().map(Term::NamedNode).collect()),
+                        _ => Err("is not an IRI or a list of IRIs".to_string()),
+                    };
+                    match (classes, local) {
+                        (Ok(classes), "class") => Component::Class(classes),
+                        (Ok(classes), _) => Component::RootClass(classes),
+                        (Err(why), _) => malformed(&why),
+                    }
+                }
                 "datatype" => match object {
                     Term::NamedNode(d) => Component::Datatype(vec![d.clone()]),
                     Term::BlankNode(_) => match iri_list(g, o) {
@@ -734,12 +750,14 @@ impl Compiler<'_> {
                     kind.map(Component::NodeKind).unwrap_or_else(|| malformed("is not a node kind"))
                 }
                 "minCount" | "maxCount" if !is_property => malformed("is on a shape with no sh:path"),
-                "minCount" | "maxCount" | "minLength" | "maxLength" => match count(object) {
+                "minCount" | "maxCount" | "minLength" | "maxLength" | "minListLength" | "maxListLength" => match count(object) {
                     Some(n) => match local {
                         "minCount" => Component::MinCount(n),
                         "maxCount" => Component::MaxCount(n),
                         "minLength" => Component::MinLength(n),
-                        _ => Component::MaxLength(n),
+                        "maxLength" => Component::MaxLength(n),
+                        "minListLength" => Component::MinListLength(n),
+                        _ => Component::MaxListLength(n),
                     },
                     None => malformed("is not a non-negative integer"),
                 },
@@ -757,10 +775,11 @@ impl Compiler<'_> {
                 },
                 "hasValue" => Component::HasValue(object.clone()),
                 "lessThan" | "lessThanOrEquals" if !is_property => malformed("is on a shape with no sh:path"),
-                "equals" | "disjoint" | "lessThan" | "lessThanOrEquals" => {
+                "equals" | "disjoint" | "subsetOf" | "lessThan" | "lessThanOrEquals" => {
                     let pair = match local {
                         "equals" => Pair::Equals,
                         "disjoint" => Pair::Disjoint,
+                        "subsetOf" => Pair::SubsetOf,
                         "lessThan" => Pair::LessThan,
                         _ => Pair::LessThanOrEquals,
                     };
@@ -786,6 +805,12 @@ impl Compiler<'_> {
                     Some(false) => continue,
                     Some(true) if is_property => Component::UniqueLang,
                     Some(true) => malformed("is on a shape with no sh:path"),
+                    None => malformed("is not a boolean"),
+                },
+                "singleLine" | "uniqueMembers" => match boolean(object) {
+                    Some(false) => continue,
+                    Some(true) if local == "singleLine" => Component::SingleLine,
+                    Some(true) => Component::UniqueMembers,
                     None => malformed("is not a boolean"),
                 },
                 "closed" => {
@@ -849,6 +874,8 @@ impl Compiler<'_> {
                     continue;
                 }
                 "node" => Component::Node(child(self, o)),
+                "memberShape" => Component::MemberShape(child(self, o)),
+                "someValue" => Component::SomeValue(child(self, o)),
                 "property" => Component::Property(child(self, o)),
                 "not" => Component::Not(child(self, o)),
                 "and" | "or" | "xone" => match list(g, o) {

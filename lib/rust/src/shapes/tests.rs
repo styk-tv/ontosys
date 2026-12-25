@@ -133,6 +133,9 @@ fn ranges_compare_exactly_by_fastwsp_and_never_round() {
     // doubles and floats by XPath's promotion, NaN below nothing and above nothing
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive 2 ] .", ":a :p 2.5e0 , 1.5e0 , \"NaN\"^^xsd:double , \"2\"^^xsd:float .");
     assert_eq!(found(&r), ["<a> sh:MinInclusive \"1.5e0\"^^<http://www.w3.org/2001/XMLSchema#double>", "<a> sh:MinInclusive \"NaN\"^^<http://www.w3.org/2001/XMLSchema#double>"]);
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minInclusive 2 ] .", ":a :p \"1.000000059604644775390625\"^^xsd:float .");
+    assert_eq!(r.verdict(), Verdict::Unevaluated, "a float the double cannot name");
+    assert!(unread(&r)[0].contains("halfway between two floats"), "{:?}", unread(&r));
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype xsd:double ] .", ":a :p 1.5e3 , \"1,5\"^^xsd:double , \"-INF\"^^xsd:double .");
     assert_eq!(found(&r), ["<a> sh:Datatype \"1,5\"^^<http://www.w3.org/2001/XMLSchema#double>"]);
     // a string bound orders strings by code point, and no number
@@ -151,7 +154,7 @@ fn ranges_compare_exactly_by_fastwsp_and_never_round() {
 
 #[test]
 fn nested_shapes_answer_in_three_values() {
-    let base = ":Num sh:datatype xsd:integer . :Str sh:datatype xsd:string . :Odd sh:singleLine true .";
+    let base = ":Num sh:datatype xsd:integer . :Str sh:datatype xsd:string . :Odd sh:sparql [ ] .";
     let on = |c: &str, data: &str| check(&format!("{base} :S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] ."), data);
     assert_eq!(found(&on("sh:node :Num", ":a :p 1 , \"x\" .")), ["<a> sh:Node \"x\""]);
     assert_eq!(found(&on("sh:not :Num", ":a :p 1 , \"x\" .")), ["<a> sh:Not \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"]);
@@ -190,7 +193,7 @@ fn property_shapes_nest_and_paths_turn_round() {
 #[test]
 fn what_is_not_read_is_listed_with_why() {
     let cases = [
-        (":S sh:targetNode :a ; sh:singleLine true .", "<a> sh:SingleLine: sh:singleLine is not evaluated"),
+        (":S sh:targetNode :a ; sh:sparql [ ] .", "<a> sh:SPARQL: sh:sparql is not evaluated"),
         (":S sh:targetNode :a ; sh:closed \"yes\" .", "<a> sh:Closed: sh:closed is not a boolean or sh:ByTypes: \"yes\""),
         (":S sh:targetNode :a ; sh:closed true ; sh:ignoredProperties ( \"p\" ) .", "<a> sh:Closed: sh:ignoredProperties"),
         (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:languageIn ( :en ) ] .", "<a> sh:LanguageIn: sh:languageIn is not a list of strings"),
@@ -245,7 +248,7 @@ fn deactivated_severity_and_messages() {
 
 #[test]
 fn the_report_is_one_text_whose_digest_fastwsp_gives() {
-    let shapes = ":S sh:targetClass :T ; sh:property [ sh:path :p ; sh:minCount 1 ] , [ sh:path :q ; sh:singleLine true ] .";
+    let shapes = ":S sh:targetClass :T ; sh:property [ sh:path :p ; sh:minCount 1 ] , [ sh:path :q ; sh:sparql [ ] ] .";
     let data = ":a a :T . :b a :T ; :p 1 .";
     let (r1, r2) = (check(shapes, data), check(shapes, data));
     assert_eq!(r1.turtle(), r2.turtle(), "blank shapes are named by where they hang, never by the parser's labels");
@@ -386,9 +389,9 @@ fn a_term_that_could_change_any_result_leaves_the_whole_shape_unevaluated() {
 
 #[test]
 fn other_components_stay_one_more_constraint_and_annotations_change_nothing() {
-    let r = check(":S sh:targetNode :a ; sh:singleLine true ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    let r = check(":S sh:targetNode :a ; sh:sparql [ ] ; sh:nodeKind sh:Literal .", ":a :p :b .");
     assert_eq!(found(&r), ["<a> sh:NodeKind <a>"], "a known constraint not evaluated leaves the others deciding");
-    assert_eq!(unread(&r), ["<a> sh:SingleLine: sh:singleLine is not evaluated"]);
+    assert_eq!(unread(&r), ["<a> sh:SPARQL: sh:sparql is not evaluated"]);
     let annotations = "sh:name \"n\" ; sh:description \"d\" ; sh:order 1 ; sh:group :G ; sh:intent \"i\" ; sh:agentInstruction \"x\" ; sh:codeIdentifier \"C\" ; sh:unit \"m\" ; sh:rule :R ; sh:shape :Other ; sh:incomplete true ; sh:qualifiedMinCount 1";
     let r = check(&format!(":S sh:targetNode :a ; {annotations} ; sh:nodeKind sh:IRI ."), ":a :p :b .");
     assert_eq!(r.verdict(), Verdict::Conforms, "{}", r.text(5));
@@ -503,7 +506,7 @@ fn results_of_severities_outside_the_disallowed_set_do_not_break_conformance() {
     for sev in ["sh:Violation", "sh:Warning", "sh:Info"] {
         assert_eq!(check(&shapes(sev), ":a :p :b .").verdict(), Verdict::Violated, "{sev}");
     }
-    let r = check(&format!("{} :T sh:targetNode :a ; sh:singleLine true .", shapes("sh:Debug")), ":a :p :b .");
+    let r = check(&format!("{} :T sh:targetNode :a ; sh:sparql [ ] .", shapes("sh:Debug")), ":a :p :b .");
     assert_eq!(r.verdict(), Verdict::Unevaluated, "a debug result is no pass for what went unevaluated");
 }
 
@@ -691,14 +694,14 @@ fn qualified_counts_count_value_nodes_that_conform_and_no_sibling_does() {
     let named = ":S sh:targetNode :a ; sh:property :Q , :R .
         :Q sh:path :p ; sh:qualifiedValueShape [ sh:nodeKind sh:IRI ] ; sh:qualifiedMinCount 1 ; sh:qualifiedValueShapesDisjoint true .
         :R sh:path :p ; sh:qualifiedValueShape :Unread .
-        :Unread sh:singleLine true .";
+        :Unread sh:sparql [ ] .";
     let r = check(named, ":a :p :b .");
     assert_eq!(r.verdict(), Verdict::Unevaluated);
     assert!(unread(&r).iter().any(|u| u.contains("1 value nodes could not be checked against the qualified shape")), "{:?}", unread(&r));
     // no count: the component does not apply
     assert_eq!(check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:nodeKind sh:Literal ] ] .", ":a :p :b .").verdict(), Verdict::Conforms);
     // an unknown answer decides nothing it could change
-    let q = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:singleLine true ] ; {c} ] .");
+    let q = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:qualifiedValueShape [ sh:sparql [ ] ] ; {c} ] .");
     assert_eq!(check(&q("sh:qualifiedMaxCount 5"), ":a :p :b , :c .").verdict(), Verdict::Conforms, "two can never be more than five");
     assert_eq!(check(&q("sh:qualifiedMinCount 0"), ":a :p :b , :c .").verdict(), Verdict::Conforms);
     let r = check(&q("sh:qualifiedMinCount 1"), ":a :p :b , :c .");
@@ -706,4 +709,83 @@ fn qualified_counts_count_value_nodes_that_conform_and_no_sibling_does() {
     assert!(unread(&r)[0].contains("2 value nodes could not be checked against the qualified shape"), "{:?}", unread(&r));
     assert_eq!(check(&q("sh:qualifiedMinCount 3"), ":a :p :b , :c .").verdict(), Verdict::Violated, "two can never be three");
     assert_eq!(check(&q("sh:qualifiedMaxCount 1"), ":a :p :b , :c .").verdict(), Verdict::Unevaluated);
+}
+
+#[test]
+fn shacl_12s_list_components_walk_the_datas_shacl_lists() {
+    // W3C's memberShape-001 in miniature: an empty list, a list of IRIs, and lists that are not SHACL lists
+    let lists = ":l0 rdf:first :a ; rdf:rest ( :b ) . :l1 rdf:first :a ; rdf:rest rdf:nil . :l2 rdf:first :a ; rdf:rest ( \"b\" ) .
+        :l4 rdf:first :a . :l9 rdf:first :a ; rdf:rest :l10 . :l10 rdf:first :b ; rdf:rest :l9 . :l11 rdf:first :a , :b ; rdf:rest rdf:nil .
+        :bad rdf:first :a ; rdf:rest \"nil\" . :d rdf:first 1 ; rdf:rest ( 2 1 ) .";
+    let on = |c: &str| {
+        let r = check(&format!(":S sh:targetNode :l0 , rdf:nil , :l1 , :l2 , :l3 , :l4 , :l9 , :l11 , \"x\" , :bad , :d ; {c} ."), lists);
+        let mut got = found(&r);
+        got.sort();
+        got
+    };
+    let not_lists = ["\"x\" {c} \"x\"", "<bad> {c} <bad>", "<l11> {c} <l11>", "<l3> {c} <l3>", "<l4> {c} <l4>", "<l9> {c} <l9>"];
+    let with = |c: &str, more: &[&str]| {
+        let mut want: Vec<String> = not_lists.iter().chain(more).map(|w| w.replace("{c}", c)).collect();
+        want.sort();
+        want
+    };
+    assert_eq!(on("sh:memberShape [ sh:nodeKind sh:IRI ]"), with("sh:MemberShape", &["<d> {c} <d>", "<l2> {c} <l2>"]));
+    assert_eq!(on("sh:minListLength 2"), with("sh:MinListLength", &["<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil> {c} <http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>", "<l1> {c} <l1>"]));
+    assert_eq!(on("sh:maxListLength 2"), with("sh:MaxListLength", &["<d> {c} <d>"]));
+    assert_eq!(on("sh:uniqueMembers true"), with("sh:UniqueMembers", &["<d> {c} <d>"]));
+    assert_eq!(check(":S sh:targetNode :l3 ; sh:uniqueMembers false .", lists).verdict(), Verdict::Conforms);
+    // rdf:nil with a value of its own is no SHACL list
+    let r = check(":S sh:targetNode rdf:nil ; sh:maxListLength 5 .", "rdf:nil rdf:first :a .");
+    assert_eq!(r.verdict(), Verdict::Violated);
+    // a member whose answer is unknown leaves its list unknown, unless another member fails
+    let r = check(":S sh:targetNode :l0 , :l2 ; sh:memberShape [ sh:nodeKind sh:IRI ; sh:sparql [ ] ] .", lists);
+    assert_eq!(found(&r), ["<l2> sh:MemberShape <l2>"]);
+    assert_eq!(unread(&r), ["<l0> sh:MemberShape: a nested shape could not be evaluated on <l0>"]);
+}
+
+#[test]
+fn single_lines_subsets_some_values_and_root_classes() {
+    let p = |c: &str| format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] .");
+    let r = check(&p("sh:singleLine true"), ":a :p \"one\" , \"t\\nwo\" , \"c\\rr\" , \"v\\u000Bt\" , \"f\\u000Cf\" , \"t\\tab\" , :b .");
+    assert_eq!(found(&r).len(), 4, "LF, CR, VT and FF break a line, a tab does not, an IRI has no text: {:?}", found(&r));
+    assert_eq!(check(&p("sh:singleLine false"), ":a :p \"t\\nwo\" .").verdict(), Verdict::Conforms);
+    // subsetOf: each value node is reached by the other path too
+    assert_eq!(found(&check(&p("sh:subsetOf :q"), ":a :p :b , :c . :a :q :c , :d .")), ["<a> sh:SubsetOf <b>"]);
+    assert_eq!(check(&p("sh:subsetOf [ sh:inversePath :r ]"), ":a :p :b . :b :r :a .").verdict(), Verdict::Conforms);
+    // someValue: one value node that conforms is enough; none is one result, with no value
+    assert_eq!(check(&p("sh:someValue [ sh:class :Duck ]"), ":a :p :b , :c . :b a :Duck .").verdict(), Verdict::Conforms);
+    assert_eq!(found(&check(&p("sh:someValue [ sh:class :Duck ]"), ":a :p :c .")), ["<a> sh:SomeValue -"]);
+    assert_eq!(found(&check(&p("sh:someValue [ sh:class :Duck ]"), ":a :q :c .")), ["<a> sh:SomeValue -"], "no value nodes, none conforms");
+    let r = check(&p("sh:someValue [ sh:sparql [ ] ]"), ":a :p :b , :c .");
+    assert_eq!(unread(&r), ["<a> sh:SomeValue: 2 value nodes could not be checked against the shape, and no other conforms"]);
+    // rootClass: W3C's rootClass-001
+    let classes = ":Mammal rdfs:subClassOf :Animal . :Dog rdfs:subClassOf :Mammal . :Tree rdfs:subClassOf :Plant . :Car a rdfs:Class .";
+    let r = check(":S sh:rootClass ( :Animal :Plant ) ; sh:targetNode :Animal , :Dog , :Tree , :Car , \"Dog\" , :Elsewhere .", classes);
+    let mut got = found(&r);
+    got.sort();
+    assert_eq!(got, ["\"Dog\" sh:RootClass \"Dog\"", "<Car> sh:RootClass <Car>", "<Elsewhere> sh:RootClass <Elsewhere>"]);
+    assert_eq!(check(":S sh:rootClass :Elsewhere ; sh:targetNode :Elsewhere .", classes).verdict(), Verdict::Conforms, "the class itself, though the data never names it");
+    // past fastwsp's limit the subclasses are not known
+    let many: String = (0..40).map(|i| format!(":C{i} rdfs:subClassOf :C{} . ", i + 1)).collect();
+    let r = Shapes::read_turtle(&[&format!("{PREFIXES}:S sh:rootClass :Top ; sh:targetNode :C0 .")]).unwrap();
+    let d = Data::read_turtle(&[&format!("{PREFIXES}{many}")]).unwrap();
+    let report = validate_within(&r, &d, 8);
+    assert!(report.unevaluated().iter().any(|u| u.reason.contains("past fastwsp's 8 atom occurrences")), "{:?}", report.unevaluated());
+}
+
+#[test]
+fn shacl_12s_new_parameters_that_do_not_read_are_unevaluated() {
+    for (c, why) in [
+        ("sh:singleLine \"maybe\"", "<a> sh:SingleLine: sh:singleLine is not a boolean: \"maybe\""),
+        ("sh:uniqueMembers 1", "<a> sh:UniqueMembers: sh:uniqueMembers is not a boolean: \"1\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+        ("sh:minListLength -1", "<a> sh:MinListLength: sh:minListLength is not a non-negative integer: \"-1\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
+        ("sh:maxListLength \"2\"", "<a> sh:MaxListLength: sh:maxListLength is not a non-negative integer: \"2\""),
+        ("sh:rootClass \"C\"", "<a> sh:RootClass: sh:rootClass is not an IRI or a list of IRIs: \"C\""),
+        ("sh:rootClass ( \"C\" )", "<a> sh:RootClass: sh:rootClass is not a list of IRIs"),
+        ("sh:subsetOf \"p\"", "<a> sh:SubsetOf: sh:subsetOf"),
+    ] {
+        let r = check(&format!(":S sh:targetNode :a ; {c} ."), ":a :p :b .");
+        assert_eq!(r.verdict(), Verdict::Unevaluated, "{c}");
+        assert!(unread(&r)[0].starts_with(why), "{c}: {:?}", unread(&r));
+    }
 }

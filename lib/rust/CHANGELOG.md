@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.22.16 — SHACL 1.2's list and set components
+
+- `sh:singleLine`, `sh:subsetOf`, `sh:someValue`, `sh:rootClass`, and the list
+  components `sh:memberShape`, `sh:minListLength`, `sh:maxListLength` and
+  `sh:uniqueMembers` are evaluated. A value node that is not a SHACL list in the
+  data is a result of each list component. Before, each was unevaluated.
+
 ## 0.22.15 — doubles and floats
 
 - `xsd:double` and `xsd:float` texts are read exactly (XSD 1.1's lexical form,
