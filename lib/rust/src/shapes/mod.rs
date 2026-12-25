@@ -18,7 +18,10 @@
 //! constraint, path, target, flag or datatype not evaluated here is listed as
 //! **unevaluated**, with why, and the report [conforms](Verdict::Conforms)
 //! only with no result and nothing unevaluated. Its W3C form says
-//! `sh:conforms false` whenever anything is unevaluated.
+//! `sh:conforms false` whenever anything is unevaluated. A term that is not
+//! one more constraint and could change any result (`sh:condition`, an `sh:`
+//! term not known here) leaves its whole shape unevaluated, and an
+//! `sh:entailment` not supported leaves every shape so.
 //!
 //! ```
 //! use ontosys::shapes::{validate, Data, Shapes, Verdict};
@@ -67,14 +70,19 @@ pub const MAX_RULE_OCCURRENCES: usize = 1 << 24;
 #[derive(Debug)]
 pub struct Shapes {
     shapes: Vec<Shape>,
+    /// Why no shape is evaluated, when the graph forbids it.
+    refusals: Vec<String>,
+    /// The shapes graph, for the shapes the data names by `sh:shape`.
+    graph: Graph,
 }
 
 impl Shapes {
     /// The shapes of one or more Turtle texts, read as one graph.
     pub fn read_turtle(texts: &[&str]) -> anyhow::Result<Shapes> {
         let texts: Vec<(&str, RdfFormat)> = texts.iter().map(|t| (*t, RdfFormat::Turtle)).collect();
-        let g = Graph::read(&texts)?;
-        Ok(Shapes { shapes: ir::compile(&g) })
+        let graph = Graph::read(&texts)?;
+        let ir::Compiled { shapes, refusals } = ir::compile(&graph);
+        Ok(Shapes { shapes, refusals, graph })
     }
 
     /// The shapes ontosys ships ([`SHIPPED`]).
@@ -118,14 +126,21 @@ impl Data {
     }
 }
 
+/// The severities whose results break conformance: SHACL 1.2's default
+/// conformance-disallow set. A result of another severity (`sh:Debug`,
+/// `sh:Trace`, or a shapes graph's own) is reported, and does not.
+pub const DISALLOWED: [&str; 3] = ["http://www.w3.org/ns/shacl#Violation", "http://www.w3.org/ns/shacl#Warning", "http://www.w3.org/ns/shacl#Info"];
+
 /// What a check found, as a whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// No result, and nothing unevaluated.
+    /// No result of a [disallowed](DISALLOWED) severity, and nothing
+    /// unevaluated.
     Conforms,
-    /// At least one result.
+    /// At least one result of a disallowed severity.
     Violated,
-    /// No result, but something was not evaluated: not a pass.
+    /// No result of a disallowed severity, but something was not evaluated:
+    /// not a pass.
     Unevaluated,
 }
 
@@ -196,6 +211,14 @@ pub fn validate(shapes: &Shapes, data: &Data) -> Report {
 
 /// [`validate`], with the class rules held to `limit` atom occurrences.
 pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Report {
+    if !shapes.refusals.is_empty() {
+        let unevaluated = shapes
+            .refusals
+            .iter()
+            .map(|reason| Unevaluated { focus: None, shape: "(the shapes graph)".to_string(), component: None, reason: reason.clone(), source: String::new() })
+            .collect();
+        return Report { shapes: shapes.len(), triples: data.triples(), checks: 0, closures: 0, results: Vec::new(), unevaluated };
+    }
     let mut engine = engine::Engine::new(&shapes.shapes, &data.graph, limit);
     let mut sink = engine::Sink::default();
     engine.run(&mut sink);
@@ -224,8 +247,8 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Rep
             }
         })
         .collect();
+    // one result for each constraint and each route to it, as SHACL counts
     results.sort();
-    results.dedup();
     let mut unevaluated: Vec<Unevaluated> = sink
         .unread
         .into_iter()
@@ -237,15 +260,44 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Rep
             source: source(u.shape),
         })
         .collect();
+    unevaluated.extend(unread_shape_names(shapes, data));
     unevaluated.sort();
     unevaluated.dedup();
     Report { shapes: shapes.len(), triples: data.triples(), checks: engine.checks, closures: engine.closures, results, unevaluated }
 }
 
+/// The nodes the data names by `sh:shape` a shape that was not read: the
+/// value is not an IRI, or names a node the shapes graph says something about
+/// in SHACL's terms without it being read as a shape. A value the shapes
+/// graph says nothing about is no shape, and so no target.
+fn unread_shape_names(shapes: &Shapes, data: &Data) -> Vec<Unevaluated> {
+    let g = &data.graph;
+    let Some(p) = g.iri(&format!("{SH}shape")) else { return Vec::new() };
+    let read: std::collections::HashSet<&Term> = shapes.shapes.iter().map(|s| &s.node).collect();
+    let mut out = Vec::new();
+    for &[_, o, n] in g.with_predicate(p) {
+        let (named, focus) = (g.term(o), g.term(n).to_string());
+        let reason = match named {
+            Term::NamedNode(_) if read.contains(named) => continue,
+            Term::NamedNode(_) => {
+                let sg = &shapes.graph;
+                let says = sg.id(named).is_some_and(|s| sg.about(s).iter().any(|t| matches!(sg.term(t[1]), Term::NamedNode(x) if x.as_str().starts_with(SH))));
+                if !says {
+                    continue;
+                }
+                format!("sh:shape names {named}, which was not read as a shape")
+            }
+            _ => format!("a sh:shape value is not an IRI: {named}"),
+        };
+        out.push(Unevaluated { focus: Some(focus), shape: named.to_string(), component: None, reason, source: String::new() });
+    }
+    out
+}
+
 impl Report {
     /// Conforms, violated or unevaluated: never folded.
     pub fn verdict(&self) -> Verdict {
-        if !self.results.is_empty() {
+        if self.results.iter().any(|r| DISALLOWED.contains(&r.severity.as_str())) {
             Verdict::Violated
         } else if !self.unevaluated.is_empty() {
             Verdict::Unevaluated
@@ -309,7 +361,9 @@ impl Report {
             if let Some(f) = &u.focus {
                 line(&node, &sh("focusNode"), f);
             }
-            line(&node, &sh("sourceShape"), &u.source);
+            if !u.source.is_empty() {
+                line(&node, &sh("sourceShape"), &u.source);
+            }
             if let Some(c) = &u.component {
                 line(&node, &sh("sourceConstraintComponent"), &format!("<{c}>"));
             }

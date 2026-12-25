@@ -364,7 +364,17 @@ skipped what it cannot read would pass what it never checked. A constraint, path
 The W3C report then says `sh:conforms false` and lists the unevaluated checks apart from its results. `validate`
 reads SHACL Core's targets, predicate and inverse paths, and the components `class`, `datatype`, `nodeKind`,
 `minCount`, `maxCount`, the four ranges, `minLength`, `maxLength`, `pattern`, `in`, `hasValue`, `node`, `property`,
-`and`, `or`, `not` and `xone`.
+`and`, `or`, `not` and `xone`. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
+datatypes (any one will do), and constant `sh:values` and `sh:defaultValue`.
+
+A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated:
+`sh:condition`, or an `sh:` term `validate` does not know. It is never read as a constraint, and never skipped.
+An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
+(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on 63 of the 98 SHACL 1.0 Core tests and leaves the
+other 35 unevaluated. On SHACL 1.2 Core it agrees on 80 of 173. One test sets its own list of the severities that
+break conformance, which `validate` does not take yet. The rest are unevaluated, or use RDF 1.2 syntax it does not
+read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
+conformance, as SHACL 1.2 has it.
 
 Any N-Triples can be checked against any shapes: `ontosys validate data.nt --shapes shapes.ttl`.
 

@@ -10,7 +10,7 @@ use oxigraph::model::Term;
 use super::graph::Graph;
 use super::ir::{Bound, Component, NodeKind, Path, Shape, Target};
 use super::number::{self, Compared};
-use super::{regex, RDF, RDFS};
+use super::{regex, RDF, RDFS, SH};
 
 /// Whether a node conforms to a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,6 +224,12 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        // the data names a node's shape by `sh:shape`
+        if let (Term::NamedNode(_), Some(p)) = (&shapes[si].node, g.iri(&format!("{SH}shape"))) {
+            if let Some(s) = g.id(&shapes[si].node) {
+                out.extend(g.subjects(p, s));
+            }
+        }
         (out, why)
     }
 
@@ -232,6 +238,12 @@ impl<'a> Engine<'a> {
         let shapes = self.shapes;
         for (si, shape) in shapes.iter().enumerate() {
             if shape.deactivated {
+                continue;
+            }
+            if !shape.unknown.is_empty() {
+                for why in &shape.unknown {
+                    sink.unread.push(Unread { focus: None, shape: si, component: None, reason: why.clone() });
+                }
                 continue;
             }
             for why in &shape.unread_targets {
@@ -255,6 +267,10 @@ impl<'a> Engine<'a> {
         if shape.deactivated {
             return;
         }
+        if !shape.unknown.is_empty() {
+            sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: shape.unknown.join("; ") });
+            return;
+        }
         if self.stack.contains(&(si, focus)) {
             sink.unread.push(Unread {
                 focus: Some(self.term(focus)),
@@ -266,7 +282,19 @@ impl<'a> Engine<'a> {
         }
         let values = match &shape.path {
             None => vec![focus],
-            Some(Ok(p)) => self.values(focus, p),
+            Some(Ok(p)) => {
+                let mut values = self.values(focus, p);
+                if let Some(c) = &shape.values {
+                    let c = self.id(c);
+                    if !values.contains(&c) {
+                        values.push(c);
+                    }
+                }
+                if let (true, Some(d)) = (values.is_empty(), &shape.default_value) {
+                    values.push(self.id(d));
+                }
+                values
+            }
             Some(Err(why)) => {
                 sink.unread.push(Unread { focus: Some(self.term(focus)), shape: si, component: None, reason: why.clone() });
                 return;
@@ -296,20 +324,32 @@ impl<'a> Engine<'a> {
         let found = |sink: &mut Sink, value: Option<Term>| sink.found.push(Found { focus: focus_term.clone(), shape: si, value, component: c.iri() });
         let unread = |sink: &mut Sink, reason: String| sink.unread.push(Unread { focus: Some(focus_term.clone()), shape: si, component: Some(c.iri()), reason });
         match c {
-            Component::Class(class) => {
+            Component::Class(classes) => {
                 for &v in values {
-                    match self.instance_of(v, class) {
+                    // an instance of any of the classes will do
+                    let mut answer = Ok(false);
+                    for class in classes {
+                        match self.instance_of(v, class) {
+                            Ok(true) => {
+                                answer = Ok(true);
+                                break;
+                            }
+                            Ok(false) => {}
+                            Err(why) => answer = Err(why),
+                        }
+                    }
+                    match answer {
                         Ok(true) => {}
                         Ok(false) => found(sink, Some(self.term(v))),
                         Err(why) => unread(sink, why),
                     }
                 }
             }
-            Component::Datatype(d) => {
+            Component::Datatype(datatypes) => {
                 for &v in values {
                     let t = self.term(v);
                     match &t {
-                        Term::Literal(l) if l.datatype() == d.as_ref() => match number::well_formed(l) {
+                        Term::Literal(l) if datatypes.iter().any(|d| l.datatype() == d.as_ref()) => match number::well_formed(l) {
                             Ok(true) => {}
                             Ok(false) => found(sink, Some(t)),
                             Err(why) => unread(sink, why),

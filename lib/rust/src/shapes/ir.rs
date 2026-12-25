@@ -1,15 +1,18 @@
 //! Shapes read into a closed form, as rudof's `ir` holds them: each shape with
 //! its path, targets and a closed list of components. What is not read here
 //! becomes an [`Component::Unevaluated`] that says why, so that no constraint
-//! of a shapes graph is ever skipped without a word.
+//! of a shapes graph is ever skipped without a word. A term that is not one
+//! more constraint, and could change any result (`sh:condition`, or an `sh:`
+//! term not known here), leaves the whole shape unevaluated instead
+//! ([`Shape::unknown`]): it is never read as a constraint, and never skipped.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fastwsp::ground::pattern::Automaton;
 use oxigraph::model::{NamedNode, Term};
 
 use super::graph::Graph;
-use super::{number, regex, RDF, SH};
+use super::{number, regex, RDF, RDFS, SH};
 
 /// The values a property shape follows from its focus node.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,8 +59,11 @@ pub enum Bound {
 /// One constraint of a shape.
 #[derive(Debug, Clone)]
 pub enum Component {
-    Class(Term),
-    Datatype(NamedNode),
+    /// The classes of `sh:class`: one, or the members of a list, any of which
+    /// will do.
+    Class(Vec<Term>),
+    /// The datatypes of `sh:datatype`: one, or the members of a list.
+    Datatype(Vec<NamedNode>),
     NodeKind(NodeKind),
     MinCount(u64),
     MaxCount(u64),
@@ -124,6 +130,14 @@ pub struct Shape {
     pub severity: NamedNode,
     pub messages: Vec<Term>,
     pub deactivated: bool,
+    /// Why the whole shape is not evaluated: a term that could change any of
+    /// its results, such as an `sh:` term this checker does not know. Such a
+    /// term is never read as one more constraint, and never skipped.
+    pub unknown: Vec<String>,
+    /// The constant `sh:values` adds to the value nodes.
+    pub values: Option<Term>,
+    /// The constant `sh:defaultValue` gives when there are no value nodes.
+    pub default_value: Option<Term>,
 }
 
 /// The local name of a SHACL IRI.
@@ -171,8 +185,43 @@ fn list(g: &Graph, head: u32) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-/// Parameters that are not constraints, or that go with another.
-const NOT_CONSTRAINTS: [&str; 17] = [
+/// The parameters of the constraint components evaluated here.
+const EVALUATED: [&str; 20] = [
+    "class", "datatype", "nodeKind", "minCount", "maxCount", "minInclusive", "maxInclusive", "minExclusive", "maxExclusive", "minLength", "maxLength", "pattern", "in",
+    "hasValue", "node", "property", "not", "and", "or", "xone",
+];
+
+/// The parameters of SHACL 1.2's other constraint components, not evaluated
+/// here. Each is one more condition on the shape, so where another one fails
+/// the shape still fails.
+const KNOWN_UNEVALUATED: [&str; 21] = [
+    "closed",
+    "disjoint",
+    "equals",
+    "expression",
+    "languageIn",
+    "lessThan",
+    "lessThanOrEquals",
+    "maxListLength",
+    "memberShape",
+    "minListLength",
+    "nodeByExpression",
+    "qualifiedValueShape",
+    "reifierShape",
+    "rootClass",
+    "sparql",
+    "singleLine",
+    "someValue",
+    "subsetOf",
+    "uniqueLang",
+    "uniqueMembers",
+    "uniqueValuesFor",
+];
+
+/// Terms that are not constraints and change no result: targets, the
+/// non-validating properties, parameters read with another, rules (run only
+/// under `sh:entailment`, which is refused), and data-graph terms.
+const NOT_CONSTRAINTS: [&str; 27] = [
     "path",
     "targetClass",
     "targetNode",
@@ -185,26 +234,103 @@ const NOT_CONSTRAINTS: [&str; 17] = [
     "description",
     "order",
     "group",
-    "defaultValue",
     "flags",
     "ignoredProperties",
     "qualifiedMinCount",
     "qualifiedMaxCount",
+    "qualifiedValueShapesDisjoint",
+    "reificationRequired",
+    "agentInstruction",
+    "codeIdentifier",
+    "codeType",
+    "intent",
+    "unit",
+    "rule",
+    "incomplete",
+    "incompleteURIStart",
+    "shape",
 ];
 
-/// Every shape of a shapes graph.
-pub fn compile(g: &Graph) -> Vec<Shape> {
-    let mut c = Compiler { g, index: HashMap::new(), shapes: Vec::new() };
-    let sh = |l: &str| g.iri(&format!("{SH}{l}"));
-    let mut roots: Vec<u32> = Vec::new();
-    for class in ["NodeShape", "PropertyShape"] {
-        if let (Some(t), Some(c)) = (g.iri(&format!("{RDF}type")), sh(class)) {
-            roots.extend(g.subjects(t, c));
+/// The classes `n` is a SHACL instance of in `g`: its types, and every class
+/// above them by `rdfs:subClassOf`.
+fn classes_of(g: &Graph, n: u32) -> BTreeSet<u32> {
+    let mut seen = BTreeSet::new();
+    let Some(ty) = g.iri(&format!("{RDF}type")) else { return seen };
+    let sub = g.iri(&format!("{RDFS}subClassOf"));
+    let mut todo: Vec<u32> = g.objects(n, ty).collect();
+    while let Some(c) = todo.pop() {
+        if seen.insert(c) {
+            if let Some(sub) = sub {
+                todo.extend(g.objects(c, sub));
+            }
         }
     }
-    for p in ["targetClass", "targetNode", "targetSubjectsOf", "targetObjectsOf", "target", "path"] {
+    seen
+}
+
+/// Whether `n` is a SHACL instance of any of the classes named.
+fn instance_of(g: &Graph, n: u32, classes: &[String]) -> bool {
+    let of = classes_of(g, n);
+    classes.iter().any(|c| g.iri(c).is_some_and(|c| of.contains(&c)))
+}
+
+/// The members of the list at `o`, when it is a well-formed list of IRIs.
+fn iri_list(g: &Graph, o: u32) -> Result<Vec<NamedNode>, String> {
+    let members = list(g, o)?;
+    let iris: Vec<NamedNode> = members
+        .iter()
+        .filter_map(|&m| match g.term(m) {
+            Term::NamedNode(x) => Some(x.clone()),
+            _ => None,
+        })
+        .collect();
+    if iris.is_empty() || iris.len() < members.len() {
+        return Err("is not a list of IRIs".to_string());
+    }
+    Ok(iris)
+}
+
+/// A shapes graph read: every shape, and why nothing at all can be evaluated
+/// when something in the graph forbids it.
+pub struct Compiled {
+    pub shapes: Vec<Shape>,
+    /// Why no shape is evaluated: an `sh:entailment` this checker does not
+    /// support, where SHACL requires a failure.
+    pub refusals: Vec<String>,
+}
+
+/// Every shape of a shapes graph.
+pub fn compile(g: &Graph) -> Compiled {
+    let sh = |l: &str| g.iri(&format!("{SH}{l}"));
+    let mut refusals = Vec::new();
+    if let Some(e) = sh("entailment") {
+        for &[_, regime, _] in g.with_predicate(e) {
+            refusals.push(format!("sh:entailment {} is not supported here, so no shape is evaluated", g.term(regime)));
+        }
+    }
+    // the parameters of constraint components the graph declares, and the
+    // nodes declaring them, which are not shapes
+    let mut custom: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut declarations: HashSet<u32> = HashSet::new();
+    if let (Some(parameter), Some(path)) = (sh("parameter"), sh("path")) {
+        for &[_, d, component] in g.with_predicate(parameter) {
+            declarations.insert(d);
+            for p in g.objects(d, path) {
+                if matches!(g.term(p), Term::NamedNode(x) if sh_local(x.as_str()).is_none()) {
+                    custom.entry(p).or_default().push(component);
+                }
+            }
+        }
+    }
+    let mut c = Compiler { g, index: HashMap::new(), shapes: Vec::new(), custom };
+    let mut roots: Vec<u32> = Vec::new();
+    let classes: Vec<String> = ["NodeShape", "PropertyShape", "ShapeClass"].iter().map(|l| format!("{SH}{l}")).collect();
+    let typed: BTreeSet<u32> = g.iri(&format!("{RDF}type")).map(|t| g.with_predicate(t).iter().map(|r| r[2]).collect()).unwrap_or_default();
+    roots.extend(typed.into_iter().filter(|&n| instance_of(g, n, &classes)));
+    let parameters = EVALUATED.iter().chain(&KNOWN_UNEVALUATED);
+    for p in ["targetClass", "targetNode", "targetSubjectsOf", "targetObjectsOf", "target", "targetWhere", "path"].iter().chain(parameters) {
         if let Some(p) = sh(p) {
-            roots.extend(g.with_predicate(p).iter().map(|t| t[2]));
+            roots.extend(g.with_predicate(p).iter().map(|t| t[2]).filter(|n| !declarations.contains(n)));
         }
     }
     // named shapes by name, then blank ones in the order the text gives them
@@ -217,13 +343,15 @@ pub fn compile(g: &Graph) -> Vec<Shape> {
         let name = g.term(n).to_string();
         c.shape(n, name);
     }
-    c.shapes
+    Compiled { shapes: c.shapes, refusals }
 }
 
 struct Compiler<'a> {
     g: &'a Graph,
     index: HashMap<u32, usize>,
     shapes: Vec<Shape>,
+    /// Each parameter of a declared constraint component, with the components.
+    custom: HashMap<u32, Vec<u32>>,
 }
 
 impl Compiler<'_> {
@@ -246,6 +374,9 @@ impl Compiler<'_> {
             severity: violation,
             messages: Vec::new(),
             deactivated: false,
+            unknown: Vec::new(),
+            values: None,
+            default_value: None,
         });
         let paths = g.all(n, &format!("{SH}path"));
         let path = match paths.as_slice() {
@@ -259,6 +390,7 @@ impl Compiler<'_> {
             other => other.to_string(),
         });
         let mut s = self.shapes[i].clone();
+        let on_predicate = matches!(path, Some(Ok(Path::Predicate(_))));
         s.path = path;
         if let Some(sev) = g.one(n, &format!("{SH}severity")) {
             if let Term::NamedNode(sev) = g.term(sev) {
@@ -269,8 +401,20 @@ impl Compiler<'_> {
         s.messages.sort_by_key(|m| m.to_string());
         s.deactivated = g.one(n, &format!("{SH}deactivated")).is_some_and(|d| matches!(g.term(d), Term::Literal(l) if l.value() == "true"));
         let mut children = 0usize;
-        for &[_, p, o] in g.about(n) {
-            let Term::NamedNode(p) = g.term(p) else { continue };
+        for &[_, pid, o] in g.about(n) {
+            let Term::NamedNode(p) = g.term(pid) else { continue };
+            if let Some(components) = self.custom.get(&pid) {
+                for &c in components {
+                    match g.term(c) {
+                        Term::NamedNode(x) => s.components.push(Component::Unevaluated {
+                            component: x.as_str().to_string(),
+                            reason: format!("{p} is a parameter of the constraint component {x}, which is not evaluated"),
+                        }),
+                        other => s.unknown.push(format!("{p} is a parameter of the constraint component {other}, which has no IRI and is not evaluated, so the shape is not evaluated")),
+                    }
+                }
+                continue;
+            }
             let Some(local) = sh_local(p.as_str()) else { continue };
             let object = g.term(o);
             let iri = || match object {
@@ -293,10 +437,43 @@ impl Compiler<'_> {
                     s.unread_targets.push("sh:target (a SPARQL-based target) is not evaluated".to_string());
                     continue;
                 }
-                "class" => Component::Class(object.clone()),
-                "datatype" => match iri() {
-                    Some(d) => Component::Datatype(d),
-                    None => malformed("is not an IRI"),
+                "targetWhere" => {
+                    s.unread_targets.push("sh:targetWhere is not evaluated".to_string());
+                    continue;
+                }
+                "values" | "defaultValue" => {
+                    let constant = matches!(object, Term::NamedNode(_) | Term::Literal(_));
+                    let slot = if local == "values" { &mut s.values } else { &mut s.default_value };
+                    let why = if !on_predicate {
+                        Some("is on a shape with no predicate path")
+                    } else if !constant {
+                        Some("is a node expression, not evaluated here")
+                    } else if slot.is_some() {
+                        Some("has more than one value")
+                    } else {
+                        None
+                    };
+                    match why {
+                        None => *slot = Some(object.clone()),
+                        Some(why) => s.unknown.push(format!("sh:{local} {why}: {object}, so the shape is not evaluated")),
+                    }
+                    continue;
+                }
+                "class" => match object {
+                    Term::NamedNode(_) => Component::Class(vec![object.clone()]),
+                    Term::BlankNode(_) => match iri_list(g, o) {
+                        Ok(classes) => Component::Class(classes.into_iter().map(Term::NamedNode).collect()),
+                        Err(why) => malformed(&why),
+                    },
+                    _ => malformed("is not an IRI or a list of IRIs"),
+                },
+                "datatype" => match object {
+                    Term::NamedNode(d) => Component::Datatype(vec![d.clone()]),
+                    Term::BlankNode(_) => match iri_list(g, o) {
+                        Ok(datatypes) => Component::Datatype(datatypes),
+                        Err(why) => malformed(&why),
+                    },
+                    _ => malformed("is not an IRI"),
                 },
                 "nodeKind" => {
                     let kind = match iri().as_ref().and_then(|k| sh_local(k.as_str()).map(str::to_string)).as_deref() {
@@ -347,7 +524,11 @@ impl Compiler<'_> {
                     }
                     Err(why) => malformed(&why),
                 },
-                other => Component::Unevaluated { component: component_of(other), reason: format!("sh:{other} is not evaluated") },
+                l if KNOWN_UNEVALUATED.contains(&l) => Component::Unevaluated { component: component_of(l), reason: format!("sh:{l} is not evaluated") },
+                other => {
+                    s.unknown.push(format!("sh:{other} is not evaluated here and could change any result, so the shape is not evaluated"));
+                    continue;
+                }
             };
             s.components.push(component);
         }
@@ -366,11 +547,9 @@ impl Compiler<'_> {
             };
             s.targets.push(target);
         }
-        // a shape that is also a class targets its instances
-        if let (Some(t), Some(class)) = (g.iri(&format!("{RDF}type")), g.iri("http://www.w3.org/2000/01/rdf-schema#Class")) {
-            if g.objects(n, t).any(|c| c == class) {
-                s.targets.push(Target::Class(g.term(n).clone()));
-            }
+        // a shape that is also a class, or a sh:ShapeClass, targets its instances
+        if instance_of(g, n, &[format!("{RDFS}Class"), format!("{SH}ShapeClass")]) {
+            s.targets.push(Target::Class(g.term(n).clone()));
         }
         self.shapes[i] = s;
         i

@@ -61,24 +61,23 @@ fn integer(text: &str) -> Result<Option<WideInteger>, String> {
     WideInteger::parse(body, BUDGET).map(Some).map_err(|e| format!("fastwsp refused the integer: {e}"))
 }
 
-/// `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`, exactly.
+/// `[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)`, exactly, read by fastwsp's own decimal
+/// reader (`-?[0-9]+(\.[0-9]+)?`) once XSD's other forms (`+1`, `1.`, `.5`)
+/// are written as it reads them.
 fn decimal(text: &str) -> Result<Option<WideRational>, String> {
-    let (negative, body) = match text.as_bytes().first() {
-        Some(b'-') => (true, &text[1..]),
-        Some(b'+') => (false, &text[1..]),
-        _ => (false, text),
+    let (sign, body) = match text.as_bytes().first() {
+        Some(b'-') => ("-", &text[1..]),
+        Some(b'+') => ("", &text[1..]),
+        _ => ("", text),
     };
     let (whole, fraction) = body.split_once('.').unwrap_or((body, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if (whole.is_empty() && fraction.is_empty()) || !digits(whole) || !digits(fraction) {
         return Ok(None);
     }
-    let numerator = format!("{}{whole}{fraction}", if negative { "-" } else { "" });
-    let denominator = format!("1{}", "0".repeat(fraction.len()));
-    let refused = |e: fastwsp::Error| format!("fastwsp refused the decimal: {e}");
-    let n = WideInteger::parse(&numerator, BUDGET).map_err(refused)?;
-    let d = WideInteger::parse(&denominator, BUDGET).map_err(refused)?;
-    WideRational::new(&n, &d).map(Some).map_err(refused)
+    let whole = if whole.is_empty() { "0" } else { whole };
+    let text = if fraction.is_empty() { format!("{sign}{whole}") } else { format!("{sign}{whole}.{fraction}") };
+    WideRational::parse(&text, BUDGET).map(Some).map_err(|e| format!("fastwsp refused the decimal: {e}"))
 }
 
 /// The value of a literal of a numeric XSD type.

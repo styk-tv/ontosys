@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.22.9 — a shape it cannot read whole is never passed
+
+- A term that is not one more constraint and could change any result, such
+  as `sh:condition` or an `sh:` term `validate` does not know, now leaves its
+  whole shape unevaluated. Before, it was read as one more constraint, and four
+  W3C SHACL 1.2 tests passed where violations were expected. `sh:targetWhere`,
+  an unsupported `sh:entailment` and the parameters of a constraint component
+  the shapes declare are unevaluated too, never ignored.
+- SHACL 1.2's `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
+  datatypes, constant `sh:values` and `sh:defaultValue`, and severities that
+  do not break conformance (`sh:Debug`, `sh:Trace`) are read.
+- One result for each constraint and each route to a shared shape, as W3C
+  counts them. Before, equal results were merged.
+
 ## 0.22.8 — a build checked against its own shapes
 
 - `ontosys validate` checks a build, or any N-Triples, against SHACL shapes

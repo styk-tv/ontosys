@@ -331,3 +331,147 @@ fn a_node_shape_result_names_its_value_and_no_path() {
     assert!(t.contains("<http://www.w3.org/ns/shacl#value> <http://e/a> .") && !t.contains("resultPath"), "{t}");
     assert!(r.text(5).contains("result <http://e/a> sh:NodeKindConstraintComponent value <http://e/a> (shape <http://e/S>)"), "{}", r.text(5));
 }
+
+#[test]
+fn a_term_that_could_change_any_result_leaves_the_whole_shape_unevaluated() {
+    // an unknown term is never one more constraint: the known one failing must
+    // not decide, and its negation must not pass
+    let r = check(":S sh:targetNode :a ; sh:foo 1 ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert_eq!(found(&r), Vec::<String>::new(), "no result from a shape that is not evaluated");
+    assert_eq!(unread(&r), ["- -: sh:foo is not evaluated here and could change any result, so the shape is not evaluated"]);
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    let r = check(":T sh:targetNode :a ; sh:not :S . :S sh:condition :C ; sh:nodeKind sh:Literal . :C sh:nodeKind sh:IRI .", ":a :p :b .");
+    assert_eq!(found(&r), Vec::<String>::new(), "sh:not of a guarded shape is no pass");
+    assert!(unread(&r).iter().any(|u| u.starts_with("<a> sh:Not: a nested shape could not be evaluated")), "{:?}", unread(&r));
+    assert!(unread(&r).iter().any(|u| u.contains("sh:condition is not evaluated here")), "{:?}", unread(&r));
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    // a target not read is reported whether or not anything else is targeted
+    let r = check(":S sh:targetWhere [ sh:nodeKind sh:IRI ] ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert_eq!(unread(&r), ["- -: sh:targetWhere is not evaluated"]);
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    // a deactivated shape is not checked, whatever it holds
+    assert_eq!(check(":S sh:targetNode :a ; sh:deactivated true ; sh:foo 1 .", ":a :p :b .").verdict(), Verdict::Conforms);
+}
+
+#[test]
+fn other_components_stay_one_more_constraint_and_annotations_change_nothing() {
+    let r = check(":S sh:targetNode :a ; sh:singleLine true ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert_eq!(found(&r), ["<a> sh:NodeKind <a>"], "a known constraint not evaluated leaves the others deciding");
+    assert_eq!(unread(&r), ["<a> sh:SingleLine: sh:singleLine is not evaluated"]);
+    let annotations = "sh:name \"n\" ; sh:description \"d\" ; sh:order 1 ; sh:group :G ; sh:intent \"i\" ; sh:agentInstruction \"x\" ; sh:codeIdentifier \"C\" ; sh:unit \"m\" ; sh:rule :R ; sh:shape :Other ; sh:incomplete true ; sh:qualifiedMinCount 1";
+    let r = check(&format!(":S sh:targetNode :a ; {annotations} ; sh:nodeKind sh:IRI ."), ":a :p :b .");
+    assert_eq!(r.verdict(), Verdict::Conforms, "{}", r.text(5));
+}
+
+#[test]
+fn the_data_names_a_nodes_shape_by_sh_shape() {
+    let shapes = ":S a sh:NodeShape ; sh:property [ sh:path :p ; sh:minCount 1 ] .";
+    let r = check(shapes, ":a sh:shape :S . :b sh:shape :S ; :p 1 . :c :p 2 .");
+    assert_eq!(found(&r), ["<a> sh:MinCount -"]);
+    assert_eq!(r.checks, 2);
+    // a value the shapes graph says nothing about is no shape: nothing to check
+    assert_eq!(check(shapes, ":a sh:shape :Nowhere .").verdict(), Verdict::Conforms);
+    // one it speaks of in SHACL's terms, unread, and one that is not an IRI, are not passed
+    let r = check(":Odd sh:conditionally :x .", ":a sh:shape :Odd . :b sh:shape \"S\" .");
+    assert_eq!(unread(&r), ["<a> -: sh:shape names <Odd>, which was not read as a shape", "<b> -: a sh:shape value is not an IRI: \"S\""]);
+    assert!(!r.turtle().contains("sourceShape"), "no source shape to name: {}", r.turtle());
+}
+
+#[test]
+fn shape_classes_and_classes_by_subclass_target_their_instances() {
+    let r = check(":Person a sh:ShapeClass ; sh:property [ sh:path :name ; sh:minCount 1 ] .", ":Kid rdfs:subClassOf :Person . :ann a :Kid . :bob a :Person ; :name \"Bob\" .");
+    assert_eq!(found(&r), ["<ann> sh:MinCount -"], "a sh:ShapeClass is a shape and a class");
+    let shapes = "owl:Class rdfs:subClassOf rdfs:Class . :MyShape rdfs:subClassOf sh:NodeShape . :Person a owl:Class , :MyShape ; sh:nodeKind sh:BlankNode .";
+    let r = check(&format!("@prefix owl: <http://www.w3.org/2002/07/owl#> . {shapes}"), ":ann a :Person .");
+    assert_eq!(found(&r), ["<ann> sh:NodeKind <ann>"], "instances of a class through the shapes graph's subclasses");
+    let cycle = ":A rdfs:subClassOf :B . :B rdfs:subClassOf :A , rdfs:Class . :Person a :A , :B ; sh:targetNode :x ; sh:nodeKind sh:BlankNode .";
+    let r = check(cycle, ":ann a :Person .");
+    assert_eq!(found(&r), ["<ann> sh:NodeKind <ann>", "<x> sh:NodeKind <x>"], "a cycle of subclasses ends, each class once");
+}
+
+#[test]
+fn class_and_datatype_lists_allow_any_of_their_members() {
+    let data = ":a :p :cat , :rock , 3 , \"x\" , \"y\"@en . :cat a :Cat . :rock a :Stone .";
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:class ( :Cat :Stone ) ] .", data);
+    assert_eq!(found(&r).len(), 3, "the three literals: {:?}", found(&r));
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:datatype ( xsd:integer xsd:string ) ] .", data);
+    assert_eq!(found(&r).len(), 3, "the two IRIs and the language string: {:?}", found(&r));
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:class :Cat , :Animal ] .", ":a :p :cat . :cat a :Cat .");
+    assert_eq!(found(&r), ["<a> sh:Class <cat>"], "two values of sh:class are both required");
+    for (c, want) in [
+        ("sh:class ( :Cat \"x\" )", "sh:class is not a list of IRIs"),
+        ("sh:class \"Cat\"", "sh:class is not an IRI or a list of IRIs"),
+        ("sh:class [ :x :y ]", "is not a well-formed list"),
+        ("sh:datatype \"x\"", "sh:datatype is not an IRI"),
+        ("sh:datatype [ :x :y ]", "is not a well-formed list"),
+        ("sh:nodeKind \"IRI\"", "sh:nodeKind is not a node kind: \"IRI\""),
+        ("sh:datatype ( 1 )", "sh:datatype is not a list of IRIs"),
+    ] {
+        let got = unread(&check(&format!(":S sh:targetNode :a ; sh:property [ sh:path :p ; {c} ] ."), data));
+        assert!(got.len() == 1 && got[0].contains(want), "{c}\n  wanted {want}\n  got {got:?}");
+    }
+}
+
+#[test]
+fn values_and_default_values_add_their_constants_to_the_value_nodes() {
+    let r = check(":S sh:targetNode :a , :b ; sh:property [ sh:path :p ; sh:defaultValue \"x\" ; sh:datatype xsd:integer ] .", ":b :p 1 .");
+    assert_eq!(found(&r), ["<a> sh:Datatype \"x\""], "the default where there is no value, and only there");
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:values 2 ; sh:maxCount 1 ] .", ":a :p 1 .");
+    assert_eq!(found(&r), ["<a> sh:MaxCount -"], "a value added to the data's");
+    assert_eq!(check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:values 1 ; sh:maxCount 1 ] .", ":a :p 1 .").verdict(), Verdict::Conforms, "a set: once");
+    for (c, want) in [
+        ("sh:path :p ; sh:values [ :x :y ]", "sh:values is a node expression, not evaluated here"),
+        ("sh:path [ sh:inversePath :p ] ; sh:defaultValue 1", "sh:defaultValue is on a shape with no predicate path"),
+        ("sh:path :p ; sh:defaultValue 1 , 2", "sh:defaultValue has more than one value"),
+    ] {
+        let r = check(&format!(":S sh:targetNode :a ; sh:property [ {c} ; sh:minCount 1 ] ."), ":b :p 1 .");
+        assert!(found(&r).is_empty() && unread(&r).iter().any(|u| u.contains(want)), "{c}: {:?}", unread(&r));
+    }
+}
+
+#[test]
+fn each_constraint_and_each_route_gives_its_own_result() {
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minCount 2 ] , [ sh:path :p ; sh:minCount 3 ] .", ":a :p 1 .");
+    assert_eq!(found(&r), ["<a> sh:MinCount -", "<a> sh:MinCount -"], "two shapes, two results");
+    let r = check(":A sh:targetNode :a ; sh:property :P . :B sh:targetNode :a ; sh:property :P . :P sh:path :p ; sh:minCount 1 .", ":a :q 1 .");
+    assert_eq!(r.results().len(), 2, "one shared shape reached by two routes: {}", r.text(5));
+    assert_eq!(r.turtle().matches("<http://www.w3.org/ns/shacl#result> ").count(), 2);
+}
+
+#[test]
+fn an_entailment_not_supported_is_a_failure_of_the_whole_graph() {
+    let r = check("<http://e/> sh:entailment <http://www.w3.org/ns/entailment/RDFS> . :S sh:targetNode :a ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert_eq!((r.checks, r.results().len()), (0, 0));
+    assert_eq!(unread(&r), ["- -: sh:entailment <http://www.w3.org/ns/entailment/RDFS> is not supported here, so no shape is evaluated"]);
+    assert_eq!(r.unevaluated()[0].shape, "(the shapes graph)");
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+}
+
+#[test]
+fn a_declared_constraint_component_is_unevaluated_never_ignored() {
+    let declared = ":Max a sh:ConstraintComponent ; sh:parameter [ sh:path :maxSize ; sh:optional false ; sh:class sh:Shape ] .";
+    let r = check(&format!("{declared} :S sh:targetNode :a ; :maxSize 3 ; sh:nodeKind sh:IRI ."), ":a :p :b .");
+    assert_eq!(unread(&r), ["<a> Max: <maxSize> is a parameter of the constraint component <Max>, which is not evaluated"], "and the declaration is no shape");
+    let r = check(&format!("{declared} :S sh:targetNode :a ; :maxSize 3 ; sh:nodeKind sh:Literal ."), ":a :p :b .");
+    assert_eq!(found(&r), ["<a> sh:NodeKind <a>"], "one more constraint: the others still decide");
+    let r = check("[ a sh:ConstraintComponent ; sh:parameter [ sh:path :size ] ] . :S sh:targetNode :a ; :size 1 ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert!(found(&r).is_empty() && unread(&r)[0].contains("which has no IRI and is not evaluated, so the shape is not evaluated"), "{:?}", unread(&r));
+    // SHACL's own parameters, declared where the vocabulary is imported, stay its own
+    let r = check("sh:ClassConstraintComponent sh:parameter [ sh:path sh:class ] . :S sh:targetNode :a ; sh:class :C .", ":a a :C .");
+    assert_eq!(r.verdict(), Verdict::Conforms, "{}", r.text(5));
+}
+
+#[test]
+fn results_of_severities_outside_the_disallowed_set_do_not_break_conformance() {
+    let shapes = |sev: &str| format!(":S sh:targetNode :a ; sh:severity {sev} ; sh:nodeKind sh:Literal .");
+    for sev in ["sh:Debug", "sh:Trace", ":Mine"] {
+        let r = check(&shapes(sev), ":a :p :b .");
+        assert_eq!((r.results().len(), r.verdict()), (1, Verdict::Conforms), "{sev}: reported, and conforms");
+        assert!(r.turtle().contains("<http://www.w3.org/ns/shacl#conforms> \"true\""), "{sev}");
+    }
+    for sev in ["sh:Violation", "sh:Warning", "sh:Info"] {
+        assert_eq!(check(&shapes(sev), ":a :p :b .").verdict(), Verdict::Violated, "{sev}");
+    }
+    let r = check(&format!("{} :T sh:targetNode :a ; sh:closed true .", shapes("sh:Debug")), ":a :p :b .");
+    assert_eq!(r.verdict(), Verdict::Unevaluated, "a debug result is no pass for what went unevaluated");
+}
