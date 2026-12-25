@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.22.18 — where targets, unique values and lists of node kinds
+
+- `sh:targetWhere` is evaluated: a shape targets every node of the data that
+  conforms to the where shape. `sh:uniqueValuesFor` is evaluated against the
+  shape's own target nodes. `sh:nodeKind` may be a list of node kinds, any one
+  of which will do, and `sh:TripleTerm` is read. Before, each was unevaluated.
+
 ## 0.22.17 — conditions, and severities in nested checks
 
 - `sh:condition` is evaluated: a shape applies only to the focus nodes that

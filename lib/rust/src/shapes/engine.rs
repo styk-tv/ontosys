@@ -3,6 +3,7 @@
 //! shape has three answers, and an unevaluated one is never a pass.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use fastwsp::know::infer::{horn_check, horn_closure, HornRules};
 use oxigraph::model::{NamedNode, Term};
@@ -47,6 +48,13 @@ pub struct Sink {
     pub unread: Vec<Unread>,
 }
 
+/// The target nodes of a shape, and how many of them have each set of values
+/// for some properties: what `sh:uniqueValuesFor` compares a value node with.
+struct Keys {
+    targets: BTreeSet<u32>,
+    counts: HashMap<Vec<Vec<u32>>, usize>,
+}
+
 pub struct Engine<'a> {
     shapes: &'a [Shape],
     g: &'a Graph,
@@ -61,6 +69,8 @@ pub struct Engine<'a> {
     rules: Vec<(Vec<u32>, u32)>,
     supers: HashMap<u32, Result<BTreeSet<u32>, String>>,
     stack: Vec<(usize, u32)>,
+    /// `sh:uniqueValuesFor`'s keys, by shape and properties, computed once.
+    keys: HashMap<(usize, Vec<NamedNode>), Rc<Result<Keys, String>>>,
     /// The most atom occurrences the class rules may hold: fastwsp's own
     /// limit for Horn rules, checked here first so the reason is plain.
     limit: usize,
@@ -83,6 +93,7 @@ impl<'a> Engine<'a> {
             rules: Vec::new(),
             supers: HashMap::new(),
             stack: Vec::new(),
+            keys: HashMap::new(),
             limit,
             checks: 0,
             closures: 0,
@@ -272,6 +283,21 @@ impl<'a> Engine<'a> {
                         out.extend(g.with_predicate(p).iter().map(|r| r[1]));
                     }
                 }
+                Target::Where(w) => {
+                    let mut unknown = 0;
+                    for n in g.nodes() {
+                        match self.conforms(*w, n) {
+                            Tri::Yes => {
+                                out.insert(n);
+                            }
+                            Tri::Unknown => unknown += 1,
+                            Tri::No => {}
+                        }
+                    }
+                    if unknown > 0 {
+                        why.push(format!("{unknown} nodes could not be checked against the sh:targetWhere shape, so its targets are not known"));
+                    }
+                }
             }
         }
         // the data names a node's shape by `sh:shape`
@@ -281,6 +307,44 @@ impl<'a> Engine<'a> {
             }
         }
         (out, why)
+    }
+
+    /// The values of `n` for each property, or `None` where it has none for
+    /// any of them.
+    fn key(&self, n: u32, properties: &[Option<u32>]) -> Option<Vec<Vec<u32>>> {
+        if !self.in_data(n) {
+            return None;
+        }
+        let key: Vec<Vec<u32>> = properties.iter().map(|p| p.map(|p| self.g.objects(n, p).collect()).unwrap_or_default()).collect();
+        key.iter().any(|v| !v.is_empty()).then_some(key)
+    }
+
+    /// The target nodes of shape `si` and their keys for the properties, or
+    /// why they are not known: a target not evaluated, or targets that
+    /// depend on the shape itself.
+    fn keys(&mut self, si: usize, properties: &[NamedNode]) -> Rc<Result<Keys, String>> {
+        let at = (si, properties.to_vec());
+        if let Some(k) = self.keys.get(&at) {
+            return k.clone();
+        }
+        self.keys.insert(at.clone(), Rc::new(Err("the target nodes of the shape depend on the shape itself".to_string())));
+        let (targets, mut why) = self.focus_nodes(si);
+        why.extend(self.shapes[si].unread_targets.iter().cloned());
+        let ids: Vec<Option<u32>> = properties.iter().map(|p| self.g.iri(p.as_str())).collect();
+        let out = if why.is_empty() {
+            let mut counts = HashMap::new();
+            for &t in &targets {
+                if let Some(key) = self.key(t, &ids) {
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+            }
+            Ok(Keys { targets, counts })
+        } else {
+            Err(format!("the target nodes of the shape are not known, so no value node is compared with them: {}", why.join("; ")))
+        };
+        let out = Rc::new(out);
+        self.keys.insert(at, out.clone());
+        out
     }
 
     /// Every shape on every node it targets.
@@ -433,18 +497,19 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            Component::NodeKind(k) => {
+            Component::NodeKind(kinds) => {
                 for &v in values {
                     let t = self.term(v);
                     let (iri, blank, literal) = (matches!(t, Term::NamedNode(_)), matches!(t, Term::BlankNode(_)), matches!(t, Term::Literal(_)));
-                    let ok = match k {
+                    let ok = kinds.iter().any(|k| match k {
                         NodeKind::Iri => iri,
                         NodeKind::BlankNode => blank,
                         NodeKind::Literal => literal,
                         NodeKind::BlankNodeOrIri => blank || iri,
                         NodeKind::BlankNodeOrLiteral => blank || literal,
                         NodeKind::IriOrLiteral => iri || literal,
-                    };
+                        NodeKind::TripleTerm => false,
+                    });
                     if !ok {
                         found(sink, Some(t));
                     }
@@ -727,6 +792,19 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
+            Component::UniqueValuesFor(properties) => match self.keys(si, properties).as_ref() {
+                Err(why) => unread(sink, why.clone()),
+                Ok(keys) => {
+                    let ids: Vec<Option<u32>> = properties.iter().map(|p| self.g.iri(p.as_str())).collect();
+                    for &v in values {
+                        // another target node with the same values for every property
+                        let same = self.key(v, &ids).map_or(0, |key| keys.counts.get(&key).copied().unwrap_or(0) - usize::from(keys.targets.contains(&v)));
+                        if same > 0 {
+                            found(sink, None);
+                        }
+                    }
+                }
+            },
             Component::Unevaluated { reason, .. } => unread(sink, reason.clone()),
         }
     }

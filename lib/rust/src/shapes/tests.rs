@@ -384,8 +384,8 @@ fn a_term_that_could_change_any_result_leaves_the_whole_shape_unevaluated() {
     assert_eq!(check(&guarded("sh:IRI"), ":a :p :b .").verdict(), Verdict::Conforms);
     assert_eq!(found(&check(&guarded("sh:Literal"), ":a :p :b .")), ["<a> sh:Not <a>"]);
     // a target not read is reported whether or not anything else is targeted
-    let r = check(":S sh:targetWhere [ sh:nodeKind sh:IRI ] ; sh:nodeKind sh:Literal .", ":a :p :b .");
-    assert_eq!(unread(&r), ["- -: sh:targetWhere is not evaluated"]);
+    let r = check(":S sh:target [ ] ; sh:nodeKind sh:Literal .", ":a :p :b .");
+    assert_eq!(unread(&r), ["- -: sh:target (a SPARQL-based target) is not evaluated"]);
     assert_eq!(r.verdict(), Verdict::Unevaluated);
     // a deactivated shape is not checked, whatever it holds
     assert_eq!(check(":S sh:targetNode :a ; sh:deactivated true ; sh:foo 1 .", ":a :p :b .").verdict(), Verdict::Conforms);
@@ -833,4 +833,61 @@ fn nested_checks_break_only_on_disallowed_severities() {
     assert_eq!(found(&check(":S sh:targetNode :a ; sh:not [ sh:class :X ; sh:severity sh:Debug ] .", ":a :p 1 .")), ["<a> sh:Not <a>"]);
     assert_eq!(check(":S sh:targetNode :a ; sh:node [ sh:class :X ; sh:severity sh:Debug ] .", ":a :p 1 .").verdict(), Verdict::Conforms);
     assert_eq!(found(&check(":S sh:targetNode :a ; sh:node [ sh:class :X ; sh:severity sh:Info ] .", ":a :p 1 .")), ["<a> sh:Node <a>"]);
+}
+
+#[test]
+fn where_targets_are_the_nodes_that_conform_to_their_shape() {
+    // W3C's targetWhere-001: adults are the people aged 18 or more
+    let shapes = ":S sh:targetWhere [ sh:class :Person ; sh:property [ sh:path :age ; sh:minCount 1 ; sh:minInclusive 18 ] ] ; sh:property [ sh:path :votedFor ; sh:minCount 1 ] .";
+    let data = ":a a :Person ; :age 18 . :b a :Person ; :age 17 . :c a :Person ; :age 19 ; :votedFor :a . :d :age 30 .";
+    assert_eq!(found(&check(shapes, data)), ["<a> sh:MinCount -"]);
+    // a node the where shape cannot be checked against leaves the targets unknown
+    let r = check(":S sh:targetWhere [ sh:sparql [ ] ] ; sh:class :Never .", ":a :p 1 .");
+    assert_eq!(unread(&r), ["- -: 2 nodes could not be checked against the sh:targetWhere shape, so its targets are not known"]);
+}
+
+#[test]
+fn unique_values_are_compared_with_the_shapes_own_targets() {
+    // W3C's uniqueValuesFor-002: a composite key; no result for a node with no values (004)
+    let shapes = ":S sh:targetClass :C ; sh:uniqueValuesFor ( :n :s ) .";
+    let data = ":v1 a :C ; :n \"A1\" ; :s :S1 . :v2 a :C ; :n \"A2\" ; :s :S1 . :x1 a :C ; :n \"A1\" ; :s :S2 . :x2 a :C ; :n \"A1\" ; :s :S2 . :e1 a :C . :e2 a :C .";
+    let mut got = found(&check(shapes, data));
+    got.sort();
+    assert_eq!(got, ["<x1> sh:UniqueValuesFor -", "<x2> sh:UniqueValuesFor -"]);
+    // values are compared as sets: one more value is another key
+    assert_eq!(check(":S sh:targetClass :C ; sh:uniqueValuesFor :n .", ":a a :C ; :n 1 , 2 . :b a :C ; :n 1 .").verdict(), Verdict::Conforms);
+    // a node reached through sh:node is compared with the shape's own targets (006)
+    let r = check(":R sh:targetClass :Record ; sh:uniqueValuesFor :id . :O sh:targetNode :out ; sh:node :R .", ":r a :Record ; :id \"X\" . :out :id \"X\" . :other :id \"Y\" .");
+    assert_eq!(found(&r), ["<out> sh:Node <out>"]);
+    // a node the data does not hold has no values
+    assert_eq!(check(":R sh:targetClass :Record ; sh:uniqueValuesFor :id . :O sh:targetNode :nowhere ; sh:node :R .", ":r a :Record ; :id \"X\" .").verdict(), Verdict::Conforms);
+    // targets not known, or that depend on the shape itself, leave it unevaluated
+    let r = check(":S sh:targetClass :C ; sh:target [ ] ; sh:uniqueValuesFor :n .", ":a a :C ; :n 1 .");
+    assert!(unread(&r).iter().any(|u| u.contains("the target nodes of the shape are not known")), "{:?}", unread(&r));
+    let r = check(":S sh:targetWhere [ sh:node :S ] ; sh:uniqueValuesFor :n .", ":a :n 1 . :b :n 1 .");
+    assert_eq!(r.verdict(), Verdict::Unevaluated);
+    assert_eq!(unread(&r), ["- -: 3 nodes could not be checked against the sh:targetWhere shape, so its targets are not known"], "inside, the keys found themselves being computed");
+    for (c, why) in [("sh:uniqueValuesFor \"n\"", "is not an IRI or a list of IRIs"), ("sh:uniqueValuesFor ( 1 )", "is not a list of IRIs")] {
+        let r = check(&format!(":S sh:targetNode :a ; {c} ."), ":a :p 1 .");
+        assert!(unread(&r)[0].contains(why), "{c}: {:?}", unread(&r));
+    }
+}
+
+#[test]
+fn node_kinds_may_be_a_list_any_of_which_will_do() {
+    // W3C's nodeKind-002
+    let r = check(":S sh:nodeKind ( sh:BlankNode sh:IRI ) ; sh:targetNode :john , _:bob , true .", ":john :p 1 .");
+    assert_eq!(found(&r), ["\"true\"^^<http://www.w3.org/2001/XMLSchema#boolean> sh:NodeKind \"true\"^^<http://www.w3.org/2001/XMLSchema#boolean>"]);
+    // no term read here is a triple term
+    assert_eq!(check(":S sh:nodeKind ( sh:Literal sh:TripleTerm ) ; sh:targetNode 1 .", ":a :p 1 .").verdict(), Verdict::Conforms);
+    assert_eq!(found(&check(":S sh:nodeKind sh:TripleTerm ; sh:targetNode :a .", ":a :p 1 .")), ["<a> sh:NodeKind <a>"]);
+    for (c, why) in [
+        ("( sh:BlankNodeOrIRI )", "is not a list of sh:BlankNode, sh:IRI, sh:Literal or sh:TripleTerm"),
+        ("( \"IRI\" )", "is not a list of sh:BlankNode"),
+        ("( )", "is not a node kind"),
+        ("[ rdf:first sh:IRI ]", "is not a well-formed list"),
+    ] {
+        let r = check(&format!(":S sh:targetNode :a ; sh:nodeKind {c} ."), ":a :p 1 .");
+        assert!(unread(&r)[0].contains(why), "{c}: {:?}", unread(&r));
+    }
 }

@@ -366,9 +366,10 @@ reads SHACL Core's targets, every SHACL path, and the components `class`, `datat
 `minCount`, `maxCount`, the four ranges, `minLength`, `maxLength`, `pattern`, `in`, `hasValue`, `node`, `property`,
 `and`, `or`, `not`, `xone`, `equals`, `disjoint`, `lessThan`, `lessThanOrEquals`, `languageIn`, `uniqueLang`, `closed`
 (with `ignoredProperties`, and SHACL 1.2's `sh:ByTypes`) and `qualifiedValueShape` (its counts, and disjoint from its
-siblings), and SHACL 1.2's `singleLine`, `subsetOf`, `someValue`, `rootClass`, and the list components `memberShape`,
-`minListLength`, `maxListLength` and `uniqueMembers` (a value node that is not a SHACL list in the data, such as one
-whose `rdf:rest` never ends or that has two `rdf:first`, is a result). `lessThan` and the ranges order integers and decimals exactly, strings by code point, booleans, and
+siblings), and SHACL 1.2's `singleLine`, `subsetOf`, `someValue`, `rootClass`, `uniqueValuesFor` (compared with the
+shape's own target nodes, however the node was reached), and the list components `memberShape`, `minListLength`,
+`maxListLength` and `uniqueMembers` (a value node that is not a SHACL list in the data, such as one whose `rdf:rest`
+never ends or that has two `rdf:first`, is a result). `lessThan` and the ranges order integers and decimals exactly, strings by code point, booleans, and
 `xsd:dateTime` by XSD's partial order (oxsdatatypes, oxigraph's own): a time without a timezone within 14 hours of one with a
 timezone has no order, so it is a result, as W3C's tests have it. Values of two datatypes no SPARQL operator
 compares, such as a date and a number, are a result too. An `xsd:double` or `xsd:float` text is read exactly and
@@ -378,8 +379,9 @@ lies halfway between two floats is unevaluated: the double cannot say which floa
 language-tagged strings is not ordered yet, so it is unevaluated. `datatype` checks the texts of the integer
 types, `xsd:decimal`, `xsd:double`, `xsd:float`, `xsd:boolean`, the strings, `rdf:HTML` and XSD's nine date and time types (by XSD 1.1's patterns, and the days of
 each month). A switch such as `sh:closed` is on only for
-the term `true`, as the W3C tests read it. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, lists of classes or
-datatypes (any one will do), and constant `sh:values` and `sh:defaultValue`.
+the term `true`, as the W3C tests read it. From SHACL 1.2 it reads `sh:shape` in the data, `sh:ShapeClass`, `sh:targetWhere`
+(every node of the data that conforms to its shape), lists of classes, datatypes or node kinds (any one will do),
+and constant `sh:values` and `sh:defaultValue`.
 
 A path of more than one step (a sequence, an alternative, an inverse of either, or `*`, `+` and `?`) is compiled
 into one of fastwsp's automata and walked over the data, so a cycle in the data ends the walk, never loops it. A
@@ -399,9 +401,9 @@ results of a severity that breaks conformance, as the report is: a `sh:Debug` re
 A term that is not one more constraint, and could change any result, leaves its whole shape unevaluated: an `sh:`
 term `validate` does not know. It is never read as a constraint, and never skipped.
 An `sh:entailment` it does not support leaves every shape unevaluated, as SHACL requires. On the W3C test suites
-(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 154 of 173. One test sets its own list of the severities that
-break conformance, which `validate` does not take yet. The rest are unevaluated, or use RDF 1.2 syntax it does not
-read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
+(`w3c/data-shapes` at commit `81ce3541`) it never shows a pass where W3C expects a violation. It agrees on all 98 SHACL 1.0 Core tests. On SHACL 1.2 Core it agrees on 162 of 173, and leaves none unevaluated. One test sets its own list of the
+severities that break conformance, which `validate` does not take yet. The other 10 are written in RDF 1.2 syntax,
+which it does not read yet. Results of `sh:Debug`, `sh:Trace` or a shapes graph's own severity are reported, and do not break
 conformance, as SHACL 1.2 has it.
 
 Any N-Triples can be checked against any shapes: `ontosys validate data.nt --shapes shapes.ttl`.

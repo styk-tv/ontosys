@@ -1,7 +1,7 @@
 //! A graph held for checking: every term once, by number, and its triples
 //! sorted two ways, by subject and by predicate and object.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use oxigraph::io::{RdfFormat, RdfParser};
 use oxigraph::model::{NamedNode, Term};
@@ -108,6 +108,12 @@ impl Graph {
             Some(p) => self.objects(s, p).collect(),
             None => Vec::new(),
         }
+    }
+
+    /// The nodes of the graph: the subject and the object of every triple,
+    /// each once.
+    pub fn nodes(&self) -> BTreeSet<u32> {
+        self.spo.iter().flat_map(|t| [t[0], t[2]]).collect()
     }
 
     /// Every triple of `s`, as `(predicate, object)`.

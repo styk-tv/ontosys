@@ -149,6 +149,8 @@ pub enum Target {
     SubjectsOf(NamedNode),
     /// Every object of the predicate.
     ObjectsOf(NamedNode),
+    /// Every node of the data that conforms to the shape (`sh:targetWhere`).
+    Where(usize),
 }
 
 /// `sh:nodeKind`'s values.
@@ -160,6 +162,8 @@ pub enum NodeKind {
     BlankNodeOrIri,
     BlankNodeOrLiteral,
     IriOrLiteral,
+    /// SHACL 1.2's: no term read here is one, as RDF 1.2's syntax is not read.
+    TripleTerm,
 }
 
 /// The four range components.
@@ -179,7 +183,9 @@ pub enum Component {
     Class(Vec<Term>),
     /// The datatypes of `sh:datatype`: one, or the members of a list.
     Datatype(Vec<NamedNode>),
-    NodeKind(NodeKind),
+    /// The node kinds of `sh:nodeKind`: one, or the members of a list, any
+    /// of which will do.
+    NodeKind(Vec<NodeKind>),
     MinCount(u64),
     MaxCount(u64),
     Range(Bound, Term),
@@ -225,6 +231,9 @@ pub enum Component {
     /// Each value node is one of the classes, or a subclass of one in the
     /// data.
     RootClass(Vec<Term>),
+    /// No other target node of the shape has the same values as a value node
+    /// for all of the properties.
+    UniqueValuesFor(Vec<NamedNode>),
     /// A constraint not evaluated here: its component, and why.
     Unevaluated { component: String, reason: String },
 }
@@ -309,6 +318,7 @@ impl Component {
             Component::UniqueMembers => "UniqueMembers",
             Component::SomeValue(_) => "SomeValue",
             Component::RootClass(_) => "RootClass",
+            Component::UniqueValuesFor(_) => "UniqueValuesFor",
             Component::Unevaluated { component, .. } => return component.clone(),
         };
         format!("{SH}{local}ConstraintComponent")
@@ -396,16 +406,17 @@ fn list(g: &Graph, head: u32) -> Result<Vec<u32>, String> {
 }
 
 /// The parameters of the constraint components evaluated here.
-const EVALUATED: [&str; 36] = [
+const EVALUATED: [&str; 37] = [
     "class", "datatype", "nodeKind", "minCount", "maxCount", "minInclusive", "maxInclusive", "minExclusive", "maxExclusive", "minLength", "maxLength", "pattern", "in",
     "hasValue", "node", "property", "not", "and", "or", "xone", "equals", "disjoint", "lessThan", "lessThanOrEquals", "languageIn", "uniqueLang", "closed",
     "qualifiedValueShape", "singleLine", "memberShape", "minListLength", "maxListLength", "uniqueMembers", "subsetOf", "someValue", "rootClass",
+    "uniqueValuesFor",
 ];
 
 /// The parameters of SHACL 1.2's other constraint components, not evaluated
 /// here. Each is one more condition on the shape, so where another one fails
 /// the shape still fails.
-const KNOWN_UNEVALUATED: [&str; 5] = ["expression", "nodeByExpression", "reifierShape", "sparql", "uniqueValuesFor"];
+const KNOWN_UNEVALUATED: [&str; 4] = ["expression", "nodeByExpression", "reifierShape", "sparql"];
 
 /// Terms that are not constraints and change no result: targets, the
 /// non-validating properties, parameters read with another, rules (run only
@@ -701,10 +712,6 @@ impl Compiler<'_> {
             }
             let Some(local) = sh_local(p.as_str()) else { continue };
             let object = g.term(o);
-            let iri = || match object {
-                Term::NamedNode(x) => Some(x.clone()),
-                _ => None,
-            };
             let malformed = |why: &str| Component::Unevaluated { component: component_of(local), reason: format!("sh:{local} {why}: {object}") };
             let mut child = |c: &mut Compiler, node: u32| {
                 children += 1;
@@ -722,7 +729,8 @@ impl Compiler<'_> {
                     continue;
                 }
                 "targetWhere" => {
-                    s.unread_targets.push("sh:targetWhere is not evaluated".to_string());
+                    let w = child(self, o);
+                    s.targets.push(Target::Where(w));
                     continue;
                 }
                 "values" | "defaultValue" => {
@@ -764,16 +772,33 @@ impl Compiler<'_> {
                     _ => malformed("is not an IRI"),
                 },
                 "nodeKind" => {
-                    let kind = match iri().as_ref().and_then(|k| sh_local(k.as_str()).map(str::to_string)).as_deref() {
-                        Some("IRI") => Some(NodeKind::Iri),
-                        Some("BlankNode") => Some(NodeKind::BlankNode),
-                        Some("Literal") => Some(NodeKind::Literal),
-                        Some("BlankNodeOrIRI") => Some(NodeKind::BlankNodeOrIri),
-                        Some("BlankNodeOrLiteral") => Some(NodeKind::BlankNodeOrLiteral),
-                        Some("IRIOrLiteral") => Some(NodeKind::IriOrLiteral),
+                    // a list holds only the four plain kinds
+                    let kind = |t: &Term, alone: bool| match (t, alone) {
+                        (Term::NamedNode(k), _) => match (sh_local(k.as_str()), alone) {
+                            (Some("IRI"), _) => Some(NodeKind::Iri),
+                            (Some("BlankNode"), _) => Some(NodeKind::BlankNode),
+                            (Some("Literal"), _) => Some(NodeKind::Literal),
+                            (Some("TripleTerm"), _) => Some(NodeKind::TripleTerm),
+                            (Some("BlankNodeOrIRI"), true) => Some(NodeKind::BlankNodeOrIri),
+                            (Some("BlankNodeOrLiteral"), true) => Some(NodeKind::BlankNodeOrLiteral),
+                            (Some("IRIOrLiteral"), true) => Some(NodeKind::IriOrLiteral),
+                            _ => None,
+                        },
                         _ => None,
                     };
-                    kind.map(Component::NodeKind).unwrap_or_else(|| malformed("is not a node kind"))
+                    match object {
+                        Term::BlankNode(_) => match list(g, o) {
+                            Ok(members) => members
+                                .iter()
+                                .map(|&m| kind(g.term(m), false))
+                                .collect::<Option<Vec<_>>>()
+                                .filter(|kinds| !kinds.is_empty())
+                                .map(Component::NodeKind)
+                                .unwrap_or_else(|| malformed("is not a list of sh:BlankNode, sh:IRI, sh:Literal or sh:TripleTerm")),
+                            Err(why) => malformed(&why),
+                        },
+                        t => kind(t, true).map(|k| Component::NodeKind(vec![k])).unwrap_or_else(|| malformed("is not a node kind")),
+                    }
                 }
                 "minCount" | "maxCount" if !is_property => malformed("is on a shape with no sh:path"),
                 "minCount" | "maxCount" | "minLength" | "maxLength" | "minListLength" | "maxListLength" => match count(object) {
@@ -908,6 +933,11 @@ impl Compiler<'_> {
                 }
                 "node" => Component::Node(child(self, o)),
                 "memberShape" => Component::MemberShape(child(self, o)),
+                "uniqueValuesFor" => match object {
+                    Term::NamedNode(p) => Component::UniqueValuesFor(vec![p.clone()]),
+                    Term::BlankNode(_) => iri_list(g, o).map(Component::UniqueValuesFor).unwrap_or_else(|why| malformed(&why)),
+                    _ => malformed("is not an IRI or a list of IRIs"),
+                },
                 "someValue" => Component::SomeValue(child(self, o)),
                 "property" => Component::Property(child(self, o)),
                 "not" => Component::Not(child(self, o)),
