@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.22.10 — on fastwsp 0.9.19
+
+- fastwsp 0.9.19, its latest release. Nothing ontosys calls changed; 0.9.19
+  adds exact square roots and the nearest double to a fraction, each with its
+  check. ontosys follows each fastwsp release, still pinned exactly.
+
 ## 0.22.9 — a shape it cannot read whole is never passed
 
 - A term that is not one more constraint and could change any result, such

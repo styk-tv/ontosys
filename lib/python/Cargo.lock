@@ -349,9 +349,9 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "fastwsp"
-version = "0.9.17"
+version = "0.9.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841bb556b8225069511117c711af8d9d06de1242313bb157b6b2081f58d4d56c"
+checksum = "4372957a3b132d26dac64894c06cbb83350dbfc1dfac556947a038158ecf81f2"
 
 [[package]]
 name = "find-msvc-tools"
@@ -748,7 +748,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "ontosys"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "anyhow",
  "fastwsp",
@@ -774,7 +774,7 @@ dependencies = [
 
 [[package]]
 name = "ontosys-py"
-version = "0.22.9"
+version = "0.22.10"
 dependencies = [
  "anyhow",
  "ontosys",
