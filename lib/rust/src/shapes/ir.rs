@@ -8,19 +8,134 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use fastwsp::ground::pattern::Automaton;
+use fastwsp::ground::pattern::{Automaton, Pattern, MAX_STATES};
 use oxigraph::model::{NamedNode, Term};
 
 use super::graph::Graph;
 use super::{number, regex, RDF, RDFS, SH};
 
-/// The values a property shape follows from its focus node.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The values a property shape follows from its focus node: a SHACL path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Path {
     /// The objects of the focus node by the predicate.
     Predicate(NamedNode),
-    /// The subjects that have the focus node by the predicate.
-    Inverse(NamedNode),
+    /// The path walked backwards (`sh:inversePath`).
+    Inverse(Box<Path>),
+    /// Each path after the one before (an RDF list).
+    Sequence(Vec<Path>),
+    /// Any of the paths (`sh:alternativePath`).
+    Alternative(Vec<Path>),
+    /// The path any number of times, none included (`sh:zeroOrMorePath`).
+    ZeroOrMore(Box<Path>),
+    /// The path once or more (`sh:oneOrMorePath`).
+    OneOrMore(Box<Path>),
+    /// The path once or not at all (`sh:zeroOrOnePath`).
+    ZeroOrOne(Box<Path>),
+}
+
+impl Path {
+    /// The path in SPARQL's property-path syntax, every part that is not one
+    /// predicate in brackets: `<p>`, `^<p>`, `<p>/(^<q>)`, `(<p>|<q>)*`.
+    pub fn text(&self) -> String {
+        let part = |p: &Path| match p {
+            Path::Predicate(_) => p.text(),
+            _ => format!("({})", p.text()),
+        };
+        let parts = |ps: &[Path], by: &str| ps.iter().map(part).collect::<Vec<_>>().join(by);
+        match self {
+            Path::Predicate(p) => format!("<{}>", p.as_str()),
+            Path::Inverse(p) => format!("^{}", part(p)),
+            Path::Sequence(ps) => parts(ps, "/"),
+            Path::Alternative(ps) => parts(ps, "|"),
+            Path::ZeroOrMore(p) => format!("{}*", part(p)),
+            Path::OneOrMore(p) => format!("{}+", part(p)),
+            Path::ZeroOrOne(p) => format!("{}?", part(p)),
+        }
+    }
+
+    /// The single predicate a path follows forward or backward in one step, if
+    /// it is that simple.
+    pub fn step(&self) -> Option<(&NamedNode, bool)> {
+        match self {
+            Path::Predicate(p) => Some((p, false)),
+            Path::Inverse(p) => match p.as_ref() {
+                Path::Predicate(p) => Some((p, true)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
+/// A path of more than one step, as fastwsp's automaton (PATTERN-DERIVATIVE)
+/// over the steps it may take: letter `2i` follows its `i`-th predicate
+/// forward, `2i + 1` backward. The transitions are tabulated once.
+#[derive(Debug, Clone)]
+pub struct Walk {
+    /// The predicates, in the order the letters number them.
+    pub predicates: Vec<NamedNode>,
+    /// `next[state * letters + letter]`, or `u32::MAX` where the walk dies.
+    pub next: Vec<u32>,
+    pub accepts: Vec<bool>,
+}
+
+impl Walk {
+    /// The automaton of `path`, starting in state 0, or why fastwsp refused it.
+    pub fn of(path: &Path) -> Result<Walk, String> {
+        let mut predicates = Vec::new();
+        let refused = |e: fastwsp::Error| format!("fastwsp refused the automaton of the path {}: {e}", path.text());
+        let pattern = steps(path, false, &mut predicates).map_err(refused)?;
+        let automaton = Automaton::compile(&pattern, MAX_STATES).map_err(refused)?;
+        let letters = 2 * predicates.len();
+        let states = automaton.states() as usize;
+        let mut next = vec![u32::MAX; states * letters];
+        let mut accepts = vec![false; states];
+        for s in 0..states {
+            accepts[s] = automaton.accepts(s as u32).map_err(refused)?;
+            for l in 0..letters {
+                let t = automaton.next(s as u32, automaton.letter(l as u32)).map_err(refused)?;
+                if automaton.alive(t).map_err(refused)? {
+                    next[s * letters + l] = t;
+                }
+            }
+        }
+        Ok(Walk { predicates, next, accepts })
+    }
+}
+
+/// The pattern of the steps `path` takes, backwards when `inverse`: an
+/// inverse turns a sequence round and each step over.
+fn steps(path: &Path, inverse: bool, predicates: &mut Vec<NamedNode>) -> Result<Pattern, fastwsp::Error> {
+    let each = |ps: &[Path], predicates: &mut Vec<NamedNode>| ps.iter().map(|p| steps(p, inverse, predicates)).collect::<Result<Vec<_>, _>>();
+    match path {
+        Path::Predicate(p) => {
+            let i = match predicates.iter().position(|q| q == p) {
+                Some(i) => i,
+                None => {
+                    predicates.push(p.clone());
+                    predicates.len() - 1
+                }
+            };
+            let letter = (2 * i + usize::from(inverse)) as u32;
+            Pattern::symbols(&[(letter, letter)])
+        }
+        Path::Inverse(p) => steps(p, !inverse, predicates),
+        Path::Sequence(ps) => {
+            let mut parts = each(ps, predicates)?;
+            if inverse {
+                parts.reverse();
+            }
+            Pattern::seq(&parts)
+        }
+        Path::Alternative(ps) => Pattern::alt(&each(ps, predicates)?),
+        Path::ZeroOrMore(p) => steps(p, inverse, predicates)?.star(),
+        Path::OneOrMore(p) => {
+            let once = steps(p, inverse, predicates)?;
+            let more = once.star()?;
+            Pattern::seq(&[once, more])
+        }
+        Path::ZeroOrOne(p) => Pattern::alt(&[Pattern::empty(), steps(p, inverse, predicates)?]),
+    }
 }
 
 /// Which nodes a shape is checked on.
@@ -123,6 +238,8 @@ pub struct Shape {
     pub name: String,
     /// A property shape's path, or why it is not read; none for a node shape.
     pub path: Option<Result<Path, String>>,
+    /// The automaton of a path of more than one step.
+    pub walk: Option<Walk>,
     pub targets: Vec<Target>,
     /// Targets not evaluated here, each with why.
     pub unread_targets: Vec<String>,
@@ -166,6 +283,9 @@ fn count(t: &Term) -> Option<u64> {
         _ => None,
     }
 }
+
+/// How deep paths may nest: past it a path is taken to hold itself.
+const MAX_PATH_DEPTH: usize = 64;
 
 /// The members of the RDF list at `head`.
 fn list(g: &Graph, head: u32) -> Result<Vec<u32>, String> {
@@ -368,6 +488,7 @@ impl Compiler<'_> {
             node: g.term(n).clone(),
             name: name.clone(),
             path: None,
+            walk: None,
             targets: Vec::new(),
             unread_targets: Vec::new(),
             components: Vec::new(),
@@ -379,9 +500,16 @@ impl Compiler<'_> {
             default_value: None,
         });
         let paths = g.all(n, &format!("{SH}path"));
+        let mut walk = None;
         let path = match paths.as_slice() {
             [] => None,
-            [p] => Some(self.path(*p)),
+            [p] => Some(self.path(*p, 0).and_then(|path| match path.step() {
+                Some(_) => Ok(path),
+                None => Walk::of(&path).map(|w| {
+                    walk = Some(w);
+                    path
+                }),
+            })),
             _ => Some(Err("a shape with more than one sh:path".to_string())),
         };
         let is_property = path.is_some();
@@ -392,6 +520,7 @@ impl Compiler<'_> {
         let mut s = self.shapes[i].clone();
         let on_predicate = matches!(path, Some(Ok(Path::Predicate(_))));
         s.path = path;
+        s.walk = walk;
         if let Some(sev) = g.one(n, &format!("{SH}severity")) {
             if let Term::NamedNode(sev) = g.term(sev) {
                 s.severity = sev.clone();
@@ -555,28 +684,42 @@ impl Compiler<'_> {
         i
     }
 
-    fn path(&self, p: u32) -> Result<Path, String> {
+    /// The path at `p`, `depth` paths down, or why it is not read.
+    fn path(&self, p: u32, depth: usize) -> Result<Path, String> {
         let g = self.g;
-        match g.term(p) {
+        let term = g.term(p);
+        if depth > MAX_PATH_DEPTH {
+            return Err(format!("the path {term} nests past {MAX_PATH_DEPTH} levels, or holds itself"));
+        }
+        let inner = |o: u32| self.path(o, depth + 1).map(Box::new);
+        let at_least_two = |o: u32, what: &str| match list(g, o) {
+            Ok(members) if members.len() >= 2 => members.into_iter().map(|m| self.path(m, depth + 1)).collect::<Result<Vec<_>, _>>(),
+            Ok(_) => Err(format!("the {what} path {term} has fewer than two members")),
+            Err(why) => Err(why),
+        };
+        match term {
             Term::NamedNode(x) => Ok(Path::Predicate(x.clone())),
-            other => {
+            Term::BlankNode(_) if g.one(p, &format!("{RDF}first")).is_some() => at_least_two(p, "sequence").map(Path::Sequence),
+            Term::BlankNode(_) => {
                 let about = g.about(p);
-                // a predicate is always an IRI: its text is `<iri>`
-                let predicate = |t: &[u32; 3]| g.term(t[1]).to_string().trim_start_matches('<').trim_end_matches('>').to_string();
-                if let [t @ [_, _, o]] = about {
-                    if let (true, Term::NamedNode(o)) = (predicate(t) == format!("{SH}inversePath"), g.term(*o)) {
-                        return Ok(Path::Inverse(o.clone()));
-                    }
+                let [[_, q, o]] = about else { return Err(format!("the path {term} is not a SHACL path")) };
+                let (q, o) = (Some(*q), *o);
+                let key = |k: &str| g.iri(&format!("{SH}{k}"));
+                if q == key("inversePath") {
+                    inner(o).map(Path::Inverse)
+                } else if q == key("alternativePath") {
+                    at_least_two(o, "alternative").map(Path::Alternative)
+                } else if q == key("zeroOrMorePath") {
+                    inner(o).map(Path::ZeroOrMore)
+                } else if q == key("oneOrMorePath") {
+                    inner(o).map(Path::OneOrMore)
+                } else if q == key("zeroOrOnePath") {
+                    inner(o).map(Path::ZeroOrOne)
+                } else {
+                    Err(format!("the path {term} is not a SHACL path"))
                 }
-                let kind = about.iter().find_map(|t| {
-                    let q = predicate(t);
-                    sh_local(&q).map(str::to_string).or_else(|| (q == format!("{RDF}first")).then(|| "sequence".to_string()))
-                });
-                Err(match kind {
-                    Some(k) => format!("the path {other} ({k}) is not evaluated"),
-                    None => format!("the path {other} is not evaluated"),
-                })
             }
+            _ => Err(format!("the path {term} is not a SHACL path")),
         }
     }
 }

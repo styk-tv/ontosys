@@ -178,8 +178,8 @@ fn what_is_not_read_is_listed_with_why() {
         (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minCount -1 ] .", "<a> sh:MinCount: sh:minCount is not a non-negative integer: \"-1\"^^<http://www.w3.org/2001/XMLSchema#integer>"),
         (":S sh:targetNode :a ; sh:in :notalist .", "<a> sh:In: sh:in <notalist> is not a well-formed list: <notalist>"),
         (":S sh:targetNode :a ; sh:or :notalist .", "<a> sh:Or: sh:or <notalist> is not a well-formed list: <notalist>"),
-        (":S sh:targetNode :a ; sh:property [ sh:path ( :p :q ) ; sh:minCount 1 ] .", "<a> -: the path"),
-        (":S sh:targetNode :a ; sh:property [ sh:path [ sh:zeroOrMorePath :p ] ] .", "(zeroOrMorePath) is not evaluated"),
+        (":S sh:targetNode :a ; sh:property [ sh:path ( :p ) ; sh:minCount 1 ] .", "<a> -: the sequence path"),
+        (":S sh:targetNode :a ; sh:property [ sh:path [ sh:zeroOrMorePath :p ; sh:oneOrMorePath :q ] ] .", "is not a SHACL path"),
         (":S sh:targetNode :a ; sh:property [ sh:path :p , :q ] .", "<a> -: a shape with more than one sh:path"),
         (":S sh:target [ ] ; sh:nodeKind sh:IRI .", "- -: sh:target (a SPARQL-based target) is not evaluated"),
         (":S sh:targetSubjectsOf \"p\" ; sh:nodeKind sh:IRI .", "- -: sh:targetSubjectsOf \"p\" is not an IRI"),
@@ -191,10 +191,10 @@ fn what_is_not_read_is_listed_with_why() {
         assert_eq!(r.verdict(), Verdict::Unevaluated, "{shapes}");
         assert!(r.turtle().contains("<http://www.w3.org/ns/shacl#conforms> \"false\""), "never a pass: {shapes}");
     }
-    let r = check(":S sh:targetNode :a ; sh:property [ sh:path ( :p :q ) ] .", ":a :p :b .");
-    assert!(unread(&r)[0].contains("(sequence) is not evaluated"), "{:?}", unread(&r));
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path [ sh:alternativePath ( :p ) ] ] .", ":a :p :b .");
+    assert!(unread(&r)[0].contains("has fewer than two members"), "{:?}", unread(&r));
     let r = check(":S sh:targetNode :a ; sh:property [ sh:path [ :x :y ] ] .", ":a :p :b .");
-    assert!(unread(&r)[0].ends_with(" is not evaluated") && !unread(&r)[0].contains('('), "{:?}", unread(&r));
+    assert!(unread(&r)[0].ends_with(" is not a SHACL path"), "{:?}", unread(&r));
 }
 
 #[test]
@@ -316,7 +316,7 @@ fn the_last_ranges_lengths_lists_flags_and_paths() {
         (":S sh:targetNode :a ; sh:property [ sh:path :p ; sh:minCount \"two\" ] .", "sh:minCount is not a non-negative integer: \"two\""),
         (":S sh:targetNode :a ; sh:in :l . :l rdf:first :b ; rdf:rest :l .", "<l> is a list with no end"),
         (":S sh:targetNode :a ; sh:pattern \"x\" ; sh:flags :i .", "sh:flags \"<i>\" are not evaluated"),
-        (":S sh:targetNode :a ; sh:property [ sh:path [ sh:inversePath [ sh:zeroOrMorePath :p ] ] ] .", "(inversePath) is not evaluated"),
+        (":S sh:targetNode :a ; sh:property [ sh:path [ sh:inversePath \"p\" ] ] .", "the path \"p\" is not a SHACL path"),
     ];
     for (shapes, want) in cases {
         let got = unread(&check(shapes, ":a :p :b ."));
@@ -474,4 +474,89 @@ fn results_of_severities_outside_the_disallowed_set_do_not_break_conformance() {
     }
     let r = check(&format!("{} :T sh:targetNode :a ; sh:closed true .", shapes("sh:Debug")), ":a :p :b .");
     assert_eq!(r.verdict(), Verdict::Unevaluated, "a debug result is no pass for what went unevaluated");
+}
+
+#[test]
+fn every_shacl_path_is_walked_by_fastwsps_automaton() {
+    // a -p-> b -p-> c -q-> d, and e -p-> a
+    let data = ":a :p :b . :b :p :c . :c :q :d . :e :p :a .";
+    let values = |path: &str| {
+        let r = check(&format!(":S sh:targetNode :a ; sh:property [ sh:path {path} ; sh:hasValue :none ] ."), data);
+        let mut v: Vec<String> = Vec::new();
+        let r2 = check(&format!(":S sh:targetNode :a ; sh:property [ sh:path {path} ; sh:in ( ) ] ."), data);
+        for f in r2.results() {
+            v.push(short(f.value.as_deref().unwrap_or("-")));
+        }
+        v.sort();
+        (short(r.results()[0].path.as_deref().unwrap()), v)
+    };
+    let cases = [
+        ("( :p :p )", "<p>/<p>", vec!["<c>"]),
+        ("( :p :p :q )", "<p>/<p>/<q>", vec!["<d>"]),
+        ("[ sh:alternativePath ( :p :q ) ]", "<p>|<q>", vec!["<b>"]),
+        ("[ sh:zeroOrMorePath :p ]", "<p>*", vec!["<a>", "<b>", "<c>"]),
+        ("[ sh:oneOrMorePath :p ]", "<p>+", vec!["<b>", "<c>"]),
+        ("[ sh:zeroOrOnePath :p ]", "<p>?", vec!["<a>", "<b>"]),
+        ("[ sh:inversePath ( :p :p ) ]", "^(<p>/<p>)", vec![]),
+        ("[ sh:inversePath [ sh:oneOrMorePath :p ] ]", "^(<p>+)", vec!["<e>"]),
+        ("( [ sh:inversePath :p ] [ sh:oneOrMorePath :p ] )", "(^<p>)/(<p>+)", vec!["<a>", "<b>", "<c>"]),
+        ("[ sh:zeroOrMorePath [ sh:alternativePath ( :p [ sh:inversePath :p ] ) ] ]", "(<p>|(^<p>))*", vec!["<a>", "<b>", "<c>", "<e>"]),
+        ("[ sh:inversePath [ sh:inversePath :p ] ]", "^(^<p>)", vec!["<b>"]),
+    ];
+    for (path, text, want) in cases {
+        assert_eq!(values(path), (text.to_string(), want.iter().map(|w| w.to_string()).collect::<Vec<_>>()), "{path}");
+    }
+    // a focus the data does not hold reaches only itself, by a path that may take no step
+    let r = check(":S sh:targetNode :ghost ; sh:property [ sh:path [ sh:zeroOrMorePath :p ] ; sh:minCount 2 ] .", data);
+    assert_eq!(found(&r), ["<ghost> sh:MinCount -"]);
+    // a predicate the data never uses is a step nowhere
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path ( :p :absent ) ; sh:minCount 1 ] .", data);
+    assert_eq!(found(&r), ["<a> sh:MinCount -"]);
+}
+
+#[test]
+fn a_path_is_reported_in_shacls_own_syntax() {
+    let sh = |l: &str| format!("<{SH}{l}>");
+    let cases = [
+        ("[ sh:alternativePath ( ( :p :q ) [ sh:zeroOrOnePath [ sh:inversePath :p ] ] ) ]", "(<p>/<q>)|((^<p>)?)", 4),
+        ("( [ sh:zeroOrMorePath :p ] [ sh:oneOrMorePath [ sh:inversePath :q ] ] )", "(<p>*)/((^<q>)+)", 2),
+    ];
+    for (path, text, firsts) in cases {
+        let shapes = format!(":S sh:targetNode :a ; sh:property [ sh:path {path} ; sh:minCount 9 ] .");
+        let r = check(&shapes, ":a :p :b .");
+        assert_eq!(short(r.results()[0].path.as_deref().unwrap()), text);
+        let t = r.turtle();
+        for key in ["alternativePath", "zeroOrOnePath", "zeroOrMorePath", "oneOrMorePath", "inversePath"] {
+            assert_eq!(t.matches(&sh(key)).count(), usize::from(path.contains(key)), "{key}: {t}");
+        }
+        assert_eq!(t.matches("<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>").count(), firsts, "{t}");
+        assert_eq!(t, check(&shapes, ":a :p :b .").turtle(), "blank path nodes are named in order, never by the parser");
+        // the report's path, read back as the path of a shape, is the same path
+        let line = t.lines().find(|l| l.contains(&sh("resultPath"))).unwrap();
+        let node = line.split(' ').nth(2).unwrap();
+        let again = format!("{t}<http://e/S2> <{SH}targetNode> <http://e/a> .\n<http://e/S2> <{SH}path> {node} .\n<http://e/S2> <{SH}minCount> 9 .\n");
+        let shapes = Shapes::read_turtle(&[&again]).unwrap();
+        let data = Data::read_turtle(&["<http://e/a> <http://e/p> <http://e/b> ."]).unwrap();
+        let back = validate(&shapes, &data);
+        assert_eq!(back.results().len(), 1, "{:?}", back.unevaluated());
+        assert_eq!(back.results()[0].path, r.results()[0].path);
+    }
+}
+
+#[test]
+fn a_path_fastwsp_refuses_or_that_holds_itself_is_unevaluated() {
+    // more than the 256 nodes a fastwsp pattern may hold
+    let many: Vec<String> = (0..300).map(|i| format!(":p{i}")).collect();
+    let r = check(&format!(":S sh:targetNode :a ; sh:property [ sh:path [ sh:alternativePath ( {} ) ] ; sh:minCount 1 ] .", many.join(" ")), ":a :p0 :b .");
+    assert!(unread(&r)[0].contains("fastwsp refused the automaton of the path"), "{:?}", unread(&r));
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path _:loop ; sh:minCount 1 ] . _:loop sh:zeroOrMorePath _:loop .", ":a :p :b .");
+    assert!(unread(&r)[0].contains("nests past 64 levels, or holds itself"), "{:?}", unread(&r));
+    // a list that is not one, under a sequence or an alternative
+    for path in ["_:l . _:l rdf:first :p ; rdf:rest :q", "[ sh:alternativePath :p ]"] {
+        let r = check(&format!(":S sh:targetNode :a ; sh:property _:x . _:x sh:minCount 1 ; sh:path {path} ."), ":a :p :b .");
+        assert_eq!(unread(&r).len(), 1, "{path}: {:?}", unread(&r));
+        assert!(!unread(&r)[0].contains("fewer than two"), "{path}: {:?}", unread(&r));
+    }
+    let r = check(":S sh:targetNode :a ; sh:property [ sh:path [ sh:inversePath :p ] ; sh:values 1 ] .", ":a :p :b .");
+    assert!(unread(&r)[0].contains("no predicate path"), "an inverse is not a predicate path: {:?}", unread(&r));
 }

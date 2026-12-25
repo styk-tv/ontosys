@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.11 — every SHACL path
+
+- `validate` reads every SHACL path: sequences, alternatives, inverses of
+  either, and `*`, `+` and `?`. A path is compiled into a fastwsp automaton
+  and walked over the data; a cycle ends the walk. Before, any path but a
+  predicate or its inverse was unevaluated. All the W3C path tests now agree.
+- A result's path is written in SPARQL property-path syntax, and the W3C
+  report writes it back as SHACL path triples, so the report reads back as
+  the same path.
+
 ## 0.22.10 — on fastwsp 0.9.19
 
 - fastwsp 0.9.19, its latest release. Nothing ontosys calls changed; 0.9.19

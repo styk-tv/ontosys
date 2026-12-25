@@ -2,13 +2,13 @@
 //! each component on the value nodes. Whether a node conforms to a nested
 //! shape has three answers, and an unevaluated one is never a pass.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fastwsp::know::infer::{horn_check, horn_closure, HornRules};
 use oxigraph::model::Term;
 
 use super::graph::Graph;
-use super::ir::{Bound, Component, NodeKind, Path, Shape, Target};
+use super::ir::{Bound, Component, NodeKind, Path, Shape, Target, Walk};
 use super::number::{self, Compared};
 use super::{regex, RDF, RDFS, SH};
 
@@ -128,19 +128,44 @@ impl<'a> Engine<'a> {
         (id as usize) < self.g.terms()
     }
 
-    fn values(&self, focus: u32, path: &Path) -> Vec<u32> {
-        if !self.in_data(focus) {
-            return Vec::new();
+    /// The value nodes of `path` from `focus`: one step looked up, a longer
+    /// path walked over (node, state) pairs by its automaton, each pair once.
+    fn values(&self, focus: u32, path: &Path, walk: Option<&Walk>) -> Vec<u32> {
+        let g = self.g;
+        if let Some((p, inverse)) = path.step() {
+            return match (self.in_data(focus), g.iri(p.as_str())) {
+                (true, Some(p)) if inverse => g.subjects(p, focus).collect(),
+                (true, Some(p)) => g.objects(focus, p).collect(),
+                _ => Vec::new(),
+            };
         }
-        let (p, inverse) = match path {
-            Path::Predicate(p) => (p, false),
-            Path::Inverse(p) => (p, true),
-        };
-        match self.g.iri(p.as_str()) {
-            None => Vec::new(),
-            Some(p) if inverse => self.g.subjects(p, focus).collect(),
-            Some(p) => self.g.objects(focus, p).collect(),
+        let Some(walk) = walk else { return Vec::new() };
+        let ids: Vec<Option<u32>> = walk.predicates.iter().map(|p| g.iri(p.as_str())).collect();
+        let letters = 2 * ids.len();
+        let mut out = BTreeSet::new();
+        let mut seen = HashSet::from([(focus, 0u32)]);
+        let mut todo = vec![(focus, 0u32)];
+        while let Some((n, state)) = todo.pop() {
+            if walk.accepts[state as usize] {
+                out.insert(n);
+            }
+            if !self.in_data(n) {
+                continue;
+            }
+            for (letter, id) in (0..letters).map(|l| (l, ids[l / 2])) {
+                let (next, Some(p)) = (walk.next[state as usize * letters + letter], id) else { continue };
+                if next == u32::MAX {
+                    continue;
+                }
+                let step: Vec<u32> = if letter % 2 == 0 { g.objects(n, p).collect() } else { g.subjects(p, n).collect() };
+                for m in step {
+                    if seen.insert((m, next)) {
+                        todo.push((m, next));
+                    }
+                }
+            }
         }
+        out.into_iter().collect()
     }
 
     /// The classes `t` is a subclass of, itself included: the least model of
@@ -283,7 +308,7 @@ impl<'a> Engine<'a> {
         let values = match &shape.path {
             None => vec![focus],
             Some(Ok(p)) => {
-                let mut values = self.values(focus, p);
+                let mut values = self.values(focus, p, shape.walk.as_ref());
                 if let Some(c) = &shape.values {
                     let c = self.id(c);
                     if !values.contains(&c) {

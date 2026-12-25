@@ -3,7 +3,7 @@
 # package.json's and the release tag.
 [package]
 name = "ontosys-js"
-version = "0.22.10"
+version = "0.22.11"
 edition = "2021"
 authors = ["Peter Styk"]
 license = "MIT"

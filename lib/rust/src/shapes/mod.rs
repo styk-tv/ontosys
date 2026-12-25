@@ -160,7 +160,9 @@ impl Verdict {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Finding {
     pub focus: String,
-    /// The shape's path: `<p>`, or `^<p>` for the inverse of `p`.
+    /// The shape's path in SPARQL's property-path syntax: `<p>`, `^<p>` for
+    /// the inverse of `p`, `<p>/<q>`, `(<p>|<q>)*`, every part that is not one
+    /// predicate in brackets.
     pub path: Option<String>,
     pub value: Option<String>,
     /// The constraint component's IRI.
@@ -175,6 +177,8 @@ pub struct Finding {
     source: String,
     /// The messages as literals.
     message_terms: Vec<String>,
+    /// The path, for the report's `sh:resultPath`.
+    path_rdf: Option<Path>,
 }
 
 /// A check not made, and why.
@@ -233,10 +237,8 @@ pub(crate) fn validate_within(shapes: &Shapes, data: &Data, limit: usize) -> Rep
             let s = &shapes.shapes[f.shape];
             Finding {
                 focus: f.focus.to_string(),
-                path: s.path.as_ref().and_then(|p| p.as_ref().ok()).map(|p| match p {
-                    Path::Predicate(p) => format!("<{}>", p.as_str()),
-                    Path::Inverse(p) => format!("^<{}>", p.as_str()),
-                }),
+                path: s.path.as_ref().and_then(|p| p.as_ref().ok()).map(Path::text),
+                path_rdf: s.path.as_ref().and_then(|p| p.as_ref().ok()).cloned(),
                 value: f.value.map(|v| v.to_string()),
                 component: f.component,
                 shape: s.name.clone(),
@@ -294,6 +296,46 @@ fn unread_shape_names(shapes: &Shapes, data: &Data) -> Vec<Unevaluated> {
     out
 }
 
+/// A path as RDF, in SHACL's own syntax: a predicate as itself, anything else
+/// as blank nodes named `_:shPath<result>_<n>`, their triples into `out`.
+fn path_rdf(p: &Path, result: usize, out: &mut Vec<[String; 3]>) -> String {
+    let node = |out: &Vec<[String; 3]>| format!("_:shPath{result}_{}", out.len() + 1);
+    let one = |key: &str, inner: &Path, out: &mut Vec<[String; 3]>| {
+        let at = node(out);
+        out.push([at.clone(), format!("<{SH}{key}>"), String::new()]);
+        let slot = out.len() - 1;
+        out[slot][2] = path_rdf(inner, result, out);
+        at
+    };
+    let list = |ps: &[Path], out: &mut Vec<[String; 3]>| {
+        let mut head = format!("<{RDF}nil>");
+        for p in ps.iter().rev() {
+            let at = node(out);
+            out.push([at.clone(), format!("<{RDF}rest>"), head]);
+            out.push([at.clone(), format!("<{RDF}first>"), String::new()]);
+            let slot = out.len() - 1;
+            out[slot][2] = path_rdf(p, result, out);
+            head = at;
+        }
+        head
+    };
+    match p {
+        Path::Predicate(x) => format!("<{}>", x.as_str()),
+        Path::Inverse(x) => one("inversePath", x, out),
+        Path::ZeroOrMore(x) => one("zeroOrMorePath", x, out),
+        Path::OneOrMore(x) => one("oneOrMorePath", x, out),
+        Path::ZeroOrOne(x) => one("zeroOrOnePath", x, out),
+        Path::Sequence(ps) => list(ps, out),
+        Path::Alternative(ps) => {
+            let at = node(out);
+            out.push([at.clone(), format!("<{SH}alternativePath>"), String::new()]);
+            let slot = out.len() - 1;
+            out[slot][2] = list(ps, out);
+            at
+        }
+    }
+}
+
 impl Report {
     /// Conforms, violated or unevaluated: never folded.
     pub fn verdict(&self) -> Verdict {
@@ -335,14 +377,13 @@ impl Report {
             line(report, &sh("result"), &node);
             line(&node, &format!("<{RDF}type>"), &sh("ValidationResult"));
             line(&node, &sh("focusNode"), &r.focus);
-            match r.path.as_deref() {
-                Some(p) if p.starts_with('^') => {
-                    let path = format!("_:shPath{}", i + 1);
-                    line(&node, &sh("resultPath"), &path);
-                    line(&path, &sh("inversePath"), &p[1..]);
+            if let Some(p) = &r.path_rdf {
+                let mut triples = Vec::new();
+                let term = path_rdf(p, i + 1, &mut triples);
+                line(&node, &sh("resultPath"), &term);
+                for [s, p, o] in &triples {
+                    line(s, p, o);
                 }
-                Some(p) => line(&node, &sh("resultPath"), p),
-                None => {}
             }
             if let Some(v) = &r.value {
                 line(&node, &sh("value"), v);
