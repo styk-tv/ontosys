@@ -114,6 +114,18 @@ pub fn tier_c_triples(
     catalog_version: &str,
     out: &mut TripleSet,
 ) {
+    tier_c_triples_of(m, est, 0..m.fns.len(), findings, catalog_version, out);
+}
+
+/// [`tier_c_triples`] of the functions in `range` alone: `findings` holds theirs, the first function's first.
+pub fn tier_c_triples_of(
+    m: &super::model::Model,
+    est: &[super::estimate::Estimate],
+    range: std::ops::Range<usize>,
+    findings: &[Vec<super::findings::Finding>],
+    catalog_version: &str,
+    out: &mut TripleSet,
+) {
     use super::cost::GrowthClass;
     use super::estimate::Basis;
     use super::loops::BoundClass;
@@ -123,7 +135,9 @@ pub fn tier_c_triples(
         other => OC.iri(&format!("{other:?}")),
     };
     let lit = |s: &str| Literal::string(clip(s));
-    for (i, f) in m.fns.iter().enumerate() {
+    let first = range.start;
+    for i in range {
+        let f = &m.fns[i];
         let (fi, e) = (&f.iri, &est[i]);
         let ei = Iri::new(format!("{}/estimate", fi.as_str()));
         put(out, &ei, "estimates", fi.clone().into());
@@ -216,7 +230,7 @@ pub fn tier_c_triples(
             }
             out.add(Triple::type_of(bi, OC.iri("Blocker")));
         }
-        for (k, fd) in findings.get(i).into_iter().flatten().enumerate() {
+        for (k, fd) in findings.get(i - first).into_iter().flatten().enumerate() {
             let di = Iri::new(format!("{}/finding/{}", fi.as_str(), k + 1));
             out.add(Triple::new(
                 di.clone(),

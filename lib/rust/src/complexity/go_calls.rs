@@ -753,9 +753,15 @@ fn target_ambiguous(mut v: Vec<usize>) -> Target {
 /// a `code:ExternalSymbol`; when repository functions may be the one, the
 /// symbol lists them as `code:candidates` and nothing links to them.
 pub fn call_triples(project: &str, m: &super::model::Model, out: &mut TripleSet) {
+    call_triples_of(project, m, 0..m.fns.len(), out);
+}
+
+/// As [`call_triples`], for the functions in `range` of the model's: ranges given in turn give the triples of the
+/// whole, in its order.
+pub fn call_triples_of(project: &str, m: &super::model::Model, range: std::ops::Range<usize>, out: &mut TripleSet) {
     use crate::ontology::{instance_iri, Triple, OC};
     use sha2::{Digest, Sha256};
-    for f in m.fns.iter().filter(|f| matches!(f.grammar, super::Grammar::Go | super::Grammar::Python | super::Grammar::Rust | super::Grammar::JavaScript | super::Grammar::TypeScript | super::Grammar::Tsx)) {
+    for f in m.fns[range].iter().filter(|f| matches!(f.grammar, super::Grammar::Go | super::Grammar::Python | super::Grammar::Rust | super::Grammar::JavaScript | super::Grammar::TypeScript | super::Grammar::Tsx)) {
         for d in &f.defs {
             for (call, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 let to = match t {

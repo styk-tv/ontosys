@@ -37,6 +37,11 @@ impl Triple {
         )
     }
 
+    /// The triple read in place, owning nothing.
+    pub fn borrowed(&self) -> TripleRef<'_> {
+        TripleRef { subject: self.subject.borrowed(), predicate: self.predicate.as_str(), object: self.object.borrowed() }
+    }
+
     /// Convert to N-Triples format
     pub fn to_ntriples(&self) -> String {
         format!("{} {} {} .", self.subject, self.predicate, self.object)
@@ -46,6 +51,37 @@ impl Triple {
     pub fn to_turtle(&self) -> String {
         self.to_ntriples() // Simplified; full Turtle needs prefix context
     }
+}
+
+/// A term read in place: what a step that reads a graph it does not own sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermRef<'a> {
+    Iri(&'a str),
+    String(&'a str),
+    LangString { value: &'a str, lang: &'a str },
+    Typed { value: &'a str, datatype: &'a str },
+    BlankNode(&'a str),
+}
+
+impl Term {
+    /// The term read in place, owning nothing.
+    pub fn borrowed(&self) -> TermRef<'_> {
+        match self {
+            Term::Iri(i) => TermRef::Iri(i.as_str()),
+            Term::Literal(Literal::String(s)) => TermRef::String(s),
+            Term::Literal(Literal::LangString { value, lang }) => TermRef::LangString { value, lang },
+            Term::Literal(Literal::Typed { value, datatype }) => TermRef::Typed { value, datatype: datatype.as_str() },
+            Term::BlankNode(b) => TermRef::BlankNode(b),
+        }
+    }
+}
+
+/// A triple read in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TripleRef<'a> {
+    pub subject: TermRef<'a>,
+    pub predicate: &'a str,
+    pub object: TermRef<'a>,
 }
 
 impl fmt::Display for Triple {

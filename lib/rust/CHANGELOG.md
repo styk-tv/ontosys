@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.22.21 — builds in a memory budget
+
+- `ontosys build --spill` and `build::from_files_to_dir` write the triples to
+  disk as they make them, a batch of files at a time, and sort them there:
+  the same bytes as the build in memory, in a fraction of its memory (vLLM:
+  1.4 GiB, against 9.3 GiB). `--memory-budget` (`memory_budget_mb`) sets the
+  memory they may hold, by default 85% of the cgroup's limit, else the
+  machine's; over it, the build stops with an error naming the step and
+  writes nothing, instead of being killed.
+- `hdt::write_files` writes the HDT file from a build's files on disk.
+- `memory` gives the limit a process runs under and what it holds.
+- Each member-link step reads a graph it does not own:
+  `member_triples_of`, over `TripleRef`.
+
 ## 0.22.20 — node expressions
 
 - SHACL 1.2's node expressions are evaluated: the `shnex:` library and the

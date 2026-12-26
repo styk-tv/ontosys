@@ -59,6 +59,56 @@ pub fn write(files: &[(&str, &[u8])]) -> anyhow::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// [`write`] of a build's N-Triples files on disk, each named as [`Loaded::from_bytes`] names it (`graph.nt`, and
+/// `complexity.nt` or `build.nt` beside it), read a line at a time and written to `out`: the same bytes `write` gives
+/// for them, with no file held whole. HDT holds each term once and three numbers a triple while it writes. A blank
+/// node, a line that does not parse or a term holding U+0000 is refused, as `write` refuses the last: a build's own
+/// files hold none of them. The triples written are returned.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_files(files: &[(&str, &std::path::Path)], out: &mut impl std::io::Write) -> anyhow::Result<usize> {
+    use oxigraph::io::{RdfFormat, RdfParser};
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, _) in files {
+        anyhow::ensure!(*name == "graph.nt" || (name.ends_with(".nt") && super::store::BESIDE_GRAPH.contains(name)), "{name}: not an N-Triples file of a build (graph.nt, complexity.nt, build.nt)");
+        anyhow::ensure!(seen.insert(*name), "{name} is given twice");
+    }
+    anyhow::ensure!(seen.contains("graph.nt"), "graph.nt is missing");
+    let mut readers = Vec::new();
+    for (name, path) in files {
+        let file = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{name} ({}): {e}", path.display()))?;
+        readers.push((*name, RdfParser::from_format(RdfFormat::NTriples).for_reader(std::io::BufReader::with_capacity(1 << 20, file))));
+    }
+    let failed: std::cell::RefCell<Option<anyhow::Error>> = std::cell::RefCell::new(None);
+    let read = std::cell::Cell::new(0usize);
+    let triples = readers.into_iter().flat_map(|(name, parser)| parser.map(move |q| (name, q))).map_while(|(name, quad)| {
+        let fail = |e: anyhow::Error| {
+            *failed.borrow_mut() = Some(e);
+            None
+        };
+        let quad = match quad {
+            Ok(q) => q,
+            Err(e) => return fail(anyhow::anyhow!("{name}: {e}")),
+        };
+        if quad.subject.is_blank_node() || quad.object.is_blank_node() {
+            return fail(anyhow::anyhow!("{name}: a blank node, which only write takes: {quad}"));
+        }
+        let triple = [encode(&quad.subject.clone().into()), quad.predicate.as_str().to_owned(), encode(&quad.object)];
+        if triple.iter().any(|t| t.contains('\0')) {
+            return fail(anyhow::anyhow!("HDT cannot store U+0000, which a term of this triple holds: {quad}"));
+        }
+        read.set(read.get() + 1);
+        Some(triple)
+    });
+    let hdt = Hdt::from_triples(triples, BASE).map_err(|e| anyhow::anyhow!("HDT: {e}"))?;
+    if let Some(e) = failed.into_inner() {
+        return Err(e);
+    }
+    let kept = hdt.triples.adjlist_z.len();
+    anyhow::ensure!(kept <= read.get(), "HDT holds {kept} triples of {} read", read.get());
+    hdt.write(out).map_err(|e| anyhow::anyhow!("HDT: {e}"))?;
+    Ok(kept)
+}
+
 /// A term as our HDT files hold it: an IRI as itself, a blank node as `_:` and its id, a literal as `"`, its value,
 /// `"`, then `@` and its language or `^^<` its datatype `>` (none for xsd:string). The value is not escaped.
 fn encode(term: &Term) -> String {
@@ -428,6 +478,60 @@ mod tests {
             let (nt, hdt) = both(&files, &q, usize::MAX, false);
             assert_eq!(nt, hdt, "{q}");
         }
+    }
+
+    /// A build's files written from disk a line at a time are the bytes `write` gives for them; a repeat across files
+    /// is one triple, as it is in the store.
+    #[test]
+    fn a_build_written_from_its_files_on_disk_is_the_hdt_write_gives() {
+        let shop = [
+            ("orders.py", "def contains(items, value):\n    for item in items:\n        if item == value:\n            return True\n    return False\n"),
+            ("web/app.ts", "export function twice(n: number): number {\n  return n * 2;\n}\n"),
+        ];
+        let named: Vec<(&str, &[u8])> = shop.iter().map(|(n, t)| (*n, t.as_bytes())).collect();
+        let out = from_files(&named, &FilesOptions::default()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for (name, text) in out.files() {
+            std::fs::write(dir.path().join(name), text).unwrap();
+            paths.push((name, dir.path().join(name)));
+        }
+        let files: Vec<(&str, &[u8])> = out.files().into_iter().map(|(n, t)| (n, t.as_bytes())).collect();
+        let on_disk: Vec<(&str, &std::path::Path)> = paths.iter().map(|(n, p)| (*n, p.as_path())).collect();
+        let mut streamed = Vec::new();
+        let kept = write_files(&on_disk, &mut streamed).unwrap();
+        assert_eq!(streamed, write(&files).unwrap());
+        assert_eq!(kept, Loaded::from_bytes(&files).unwrap().store.len().unwrap());
+        // build.nt's lines again, as complexity.nt: each one is still one triple.
+        std::fs::copy(dir.path().join("build.nt"), dir.path().join("again.nt")).unwrap();
+        let mut twice = Vec::new();
+        write_files(&[("graph.nt", &dir.path().join("graph.nt")), ("complexity.nt", &dir.path().join("again.nt")), ("build.nt", &dir.path().join("build.nt"))], &mut twice).unwrap();
+        let only: Vec<(&str, &[u8])> = files.iter().filter(|(n, _)| *n != "complexity.nt").copied().collect();
+        assert_eq!(twice, write(&only).unwrap());
+    }
+
+    /// What `write_files` does not take: a file not of a build, one given twice, no graph.nt, a file that cannot be
+    /// opened, a line that does not parse, a blank node and a term HDT cannot store.
+    #[test]
+    fn what_write_files_does_not_take_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let ok = file("ok.nt", "<http://e/a> <http://e/p> <http://e/b> .\n");
+        let err = |files: &[(&str, &std::path::Path)]| write_files(files, &mut Vec::new()).unwrap_err().to_string();
+        assert!(err(&[("graph.nt", &ok), ("narratives.jsonl", &ok)]).contains("narratives.jsonl: not an N-Triples file of a build"));
+        assert!(err(&[("graph.nt", &ok), ("graph.nt", &ok)]).contains("graph.nt is given twice"));
+        assert_eq!(err(&[("build.nt", &ok)]), "graph.nt is missing");
+        assert!(err(&[("graph.nt", &dir.path().join("none.nt"))]).starts_with("graph.nt ("));
+        let bad = file("bad.nt", "<http://e/a> <http://e/p> .\n");
+        assert!(err(&[("graph.nt", &bad)]).starts_with("graph.nt: "));
+        let blank = file("blank.nt", "_:x <http://e/p> <http://e/b> .\n");
+        assert!(err(&[("graph.nt", &blank)]).contains("a blank node, which only write takes"));
+        let nul = file("nul.nt", &format!("<http://e/f1> <{LABEL}> \"a\\u0000b\" .\n"));
+        assert!(err(&[("graph.nt", &nul)]).contains("U+0000"));
     }
 
     #[test]

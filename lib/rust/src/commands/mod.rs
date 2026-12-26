@@ -17,6 +17,7 @@ pub mod impact;
 pub mod survey;
 pub mod validate;
 pub mod store;
+mod spill;
 #[cfg(feature = "hdt")]
 pub mod hdt;
 

@@ -71,6 +71,14 @@ What lands in `.ontosys/data/`:
 
 After the code changes, `ontosys build` builds again.
 
+`ontosys build --spill` builds in a memory budget. It writes the triples to disk as it makes them, a batch of files
+at a time, sorts them there, and holds in memory only what links the files. `graph.nt`, `complexity.nt` and
+`build.nt` are the same bytes the build in memory writes. The budget is `--memory-budget MIB`, by default 85% of the
+cgroup's limit (else the machine's): over it, the build stops with an error that names the step and writes no graph,
+where a build in memory would be killed. `build-meta.json` records the budget and the peak. It writes no
+`graph.ttl`, `graph.json` or `docs.json`, removes those of an earlier build, and does not take `--narratives`. On
+vLLM (5.3 M graph triples) it peaks at 1.4 GiB with a 1.5 GiB budget, against 9.3 GiB in memory.
+
 With `ontosys build --narratives`, a docstring of `total` in `orders.py` is one line of `narratives.jsonl`:
 
 ```json
@@ -494,6 +502,8 @@ Every command also takes `-p, --path PATH`, the repository to work on (default: 
 |---|---|
 | `-l, --languages LIST` | Only these languages, comma-separated: `c`, `go`, `rust`, `python`, `typescript`, `javascript` |
 | `-j, --jobs N` | Parallel workers (default 4) |
+| `--spill` | Write the triples to disk as they are made and sort them there: the same `graph.nt`, `complexity.nt` and `build.nt`, in the memory the budget allows. No `graph.ttl`, `graph.json` or `docs.json`; not with `--narratives` |
+| `--memory-budget MIB` | With `--spill`: the memory the build may let the process hold (default 85% of the cgroup's limit, else the machine's). Over it, the build stops with an error naming the step and writes no graph |
 | `--narratives` | Off by default. Also read the commit's comments, docs and texts, its documents by section (markdown, reStructuredText, AsciiDoc, plain text, README, LICENSE and the like, whatever `--languages` says), the code names and paths its comments, documents and commit messages write, linked when exactly one thing in scope has the name, and the history of HEAD, every local and remote branch and every tag (commits with their whole messages, parents and hashed people, the people their trailers name, the refs, the merge requests the messages name, annotated tags' messages, notes, and the files each commit touched), into `narratives.jsonl`, from the local repository only (nothing is fetched, nothing in `.git` is written). A link that fails its checks is not written; `build-meta.json` counts it. A build without the flag removes an earlier `narratives.jsonl` |
 
 **`ontosys query SPARQL`**: ask the graph a question.

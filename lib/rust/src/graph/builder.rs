@@ -188,18 +188,40 @@ impl GraphBuilder {
         // A counting pass finds the IRIs that more than one definition would take.
         let mut probe = GraphBuilder::new(self.project_id.clone());
         probe.counting = Some(std::collections::HashMap::new());
-        probe.emit(nodes)?;
+        probe.emit(nodes, true)?;
         let counts = probe.counting.take().unwrap_or_default();
         self.shared = counts.into_iter().filter(|(_, n)| *n > 1).map(|(iri, _)| iri).collect();
         self.holders = holders_of(nodes);
-        self.emit(nodes)?;
+        self.emit(nodes, true)?;
         Ok(self.triples)
     }
 
-    fn emit(&mut self, nodes: &[AstNode]) -> Result<(), PipelineError> {
+    /// The triples of one batch of files, taken in the order a build of all of them takes them: batches given in
+    /// turn give together the triples [`build_from_ast`](Self::build_from_ast) gives for all their nodes, the
+    /// project's own triples with the first batch only. Each file's nodes are all in one batch. The IRIs claimed are
+    /// kept across batches; a definition's IRI is its file's, so the counting pass of a batch sees every definition
+    /// that could take it. A top-level node with no location would hang off the project, where definitions of other
+    /// batches could take its IRI, so it is refused.
+    pub fn build_batch(&mut self, nodes: &[AstNode], first: bool) -> Result<TripleSet, PipelineError> {
+        if nodes.iter().any(|n| n.location().is_none()) {
+            return Err(PipelineError::BuildError(format!("{}: a definition with no location cannot be built in batches", self.project_id)));
+        }
+        let mut probe = GraphBuilder::new(self.project_id.clone());
+        probe.counting = Some(std::collections::HashMap::new());
+        probe.emit(nodes, true)?;
+        let counts = probe.counting.take().unwrap_or_default();
+        self.shared = counts.into_iter().filter(|(_, n)| *n > 1).map(|(iri, _)| iri).collect();
+        self.holders = holders_of(nodes);
+        self.emit(nodes, first)?;
+        Ok(std::mem::take(&mut self.triples))
+    }
+
+    fn emit(&mut self, nodes: &[AstNode], with_project: bool) -> Result<(), PipelineError> {
         // Create the project entity
         let project = Project::new(&self.project_id, &self.project_id);
-        self.triples.extend(project.to_triples());
+        if with_project {
+            self.triples.extend(project.to_triples());
+        }
 
         // Process each top-level AST node
         for node in nodes {
@@ -1299,6 +1321,36 @@ fn visibility_to_string(vis: &crate::parser::Visibility) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Batches of files given in turn give the triples one build of all of them gives, in the same order: names
+    /// shared inside a file (two classes' `get`, a redefinition) are told apart within its batch, and the project's
+    /// own triples come with the first batch only. A top-level node with no location is refused.
+    #[test]
+    fn batches_of_files_give_the_triples_of_one_build() {
+        let parser = crate::parser::MultiLanguageParser::new().unwrap();
+        let files = [
+            ("a.py", "class A:\n    def get(self):\n        pass\n\nclass B:\n    def get(self):\n        pass\n\ndef f():\n    pass\n\ndef f():\n    pass\n"),
+            ("b.py", "def f():\n    pass\n\nclass A:\n    def get(self):\n        pass\n"),
+            ("c.go", "package c\n\ntype T struct{ X int }\n\nfunc (t T) Get() int { return t.X }\n"),
+            ("d.rs", "pub struct P;\nimpl P { pub fn new() -> P { P } }\nimpl Default for P { fn default() -> P { P } }\n"),
+        ];
+        let parsed: Vec<Vec<AstNode>> = files.iter().map(|(p, src)| parser.parse_file(std::path::Path::new(p), src).unwrap()).collect();
+        let all: Vec<AstNode> = parsed.iter().flatten().cloned().collect();
+        let whole = GraphBuilder::new("p").build_from_ast(&all).unwrap();
+        let mut batched = TripleSet::new();
+        let mut b = GraphBuilder::new("p");
+        for (i, nodes) in parsed.iter().enumerate() {
+            batched.extend(b.build_batch(nodes, i == 0).unwrap().into_iter());
+        }
+        assert_eq!(batched.to_ntriples(), whole.to_ntriples());
+        assert!(whole.to_ntriples().contains("get~A>"), "names shared in a file are told apart");
+        let mut nowhere = all.iter().find(|n| matches!(n, AstNode::Function(_))).unwrap().clone();
+        if let AstNode::Function(f) = &mut nowhere {
+            f.location = None;
+        }
+        let err = GraphBuilder::new("p").build_batch(&[nowhere], true).unwrap_err().to_string();
+        assert!(err.contains("a definition with no location cannot be built in batches"), "{err}");
+    }
 
     /// A flag is stated once, with its value, in the languages that have it:
     /// Rust's async, const and unsafe; async in Python, JavaScript and

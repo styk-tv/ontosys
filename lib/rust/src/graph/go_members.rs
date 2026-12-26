@@ -25,27 +25,28 @@ const LABEL: &str = "http://www.w3.org/2000/01/rdf-schema#label";
 const CODE_NS: &str = "http://example.org/code/";
 const CO_NS: &str = "http://codeontology.org/ontology/";
 
+/// What the graph says of one node, borrowed from the graph.
 #[derive(Default)]
-struct Facts {
-    types: BTreeSet<String>,
-    label: Option<String>,
-    path: Option<String>,
-    import_path: Option<String>,
-    alias: Option<String>,
-    annotation: Option<String>,
+struct Facts<'a> {
+    types: BTreeSet<&'a str>,
+    label: Option<&'a str>,
+    path: Option<&'a str>,
+    import_path: Option<&'a str>,
+    alias: Option<&'a str>,
+    annotation: Option<&'a str>,
 }
 
-fn iri_of(t: &Term) -> Option<&str> {
+fn iri_of(t: TermRef<'_>) -> Option<&str> {
     match t {
-        Term::Iri(i) => Some(i.as_str()),
+        TermRef::Iri(i) => Some(i),
         _ => None,
     }
 }
 
-fn text_of(t: &Term) -> Option<&str> {
+fn text_of(t: TermRef<'_>) -> Option<&str> {
     match t {
-        Term::Literal(Literal::String(s)) => Some(s),
-        Term::Literal(Literal::Typed { value, .. }) | Term::Literal(Literal::LangString { value, .. }) => Some(value),
+        TermRef::String(s) => Some(s),
+        TermRef::Typed { value, .. } | TermRef::LangString { value, .. } => Some(value),
         _ => None,
     }
 }
@@ -107,6 +108,12 @@ struct Import<'a> {
 }
 
 pub fn member_triples(project_id: &str, modules: &GoModules, triples: &mut TripleSet) {
+    let out = member_triples_of(project_id, modules, triples.iter().map(Triple::borrowed));
+    triples.extend(out);
+}
+
+/// The links this step adds, from a graph read in place (in the order it was built: later facts win).
+pub fn member_triples_of<'a>(project_id: &str, modules: &GoModules, graph: impl IntoIterator<Item = TripleRef<'a>>) -> Vec<Triple> {
     let mut facts: HashMap<&str, Facts> = HashMap::new();
     let mut owner_of: HashMap<&str, &str> = HashMap::new();
     let mut type_params: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -114,43 +121,43 @@ pub fn member_triples(project_id: &str, modules: &GoModules, triples: &mut Tripl
     let has_field = format!("{CO_NS}hasField");
     let has_type_param = format!("{CODE_NS}hasTypeParameter");
     let has_import = format!("{CODE_NS}hasImport");
-    for t in triples.iter() {
-        let Some(s) = iri_of(&t.subject) else { continue };
-        let p = t.predicate.as_str();
+    for t in graph {
+        let Some(s) = iri_of(t.subject) else { continue };
+        let p = t.predicate;
         if p == RDF_TYPE {
-            if let Some(o) = iri_of(&t.object) {
-                facts.entry(s).or_default().types.insert(o.to_string());
+            if let Some(o) = iri_of(t.object) {
+                facts.entry(s).or_default().types.insert(o);
             }
         } else if p == has_field {
-            if let Some(o) = iri_of(&t.object) {
+            if let Some(o) = iri_of(t.object) {
                 owner_of.insert(o, s);
             }
         } else if p == has_type_param {
-            if let Some(o) = iri_of(&t.object) {
+            if let Some(o) = iri_of(t.object) {
                 type_params.entry(s).or_default().push(o);
             }
         } else if p == has_import {
-            if let Some(o) = iri_of(&t.object) {
+            if let Some(o) = iri_of(t.object) {
                 imports_of.entry(s).or_default().push(o);
             }
         } else if let Some(local) = p.strip_prefix(CODE_NS) {
-            let Some(v) = text_of(&t.object) else { continue };
+            let Some(v) = text_of(t.object) else { continue };
             let f = facts.entry(s).or_default();
             match local {
-                "filePath" => f.path = Some(v.to_string()),
-                "importPath" => f.import_path = Some(v.to_string()),
-                "importAlias" => f.alias = Some(v.to_string()),
-                "typeAnnotation" => f.annotation = Some(v.to_string()),
+                "filePath" => f.path = Some(v),
+                "importPath" => f.import_path = Some(v),
+                "importAlias" => f.alias = Some(v),
+                "typeAnnotation" => f.annotation = Some(v),
                 _ => {}
             }
         } else if p == LABEL {
-            if let Some(v) = text_of(&t.object) {
-                facts.entry(s).or_default().label = Some(v.to_string());
+            if let Some(v) = text_of(t.object) {
+                facts.entry(s).or_default().label = Some(v);
             }
         }
     }
     let is_go = |f: &Facts| f.path.as_deref().is_some_and(|p| p.ends_with(".go"));
-    let has_type = |f: &Facts, local: &str| f.types.contains(&format!("{CODE_NS}{local}")) || f.types.contains(&format!("{CO_NS}{local}"));
+    let has_type = |f: &Facts, local: &str| f.types.contains(format!("{CODE_NS}{local}").as_str()) || f.types.contains(format!("{CO_NS}{local}").as_str());
 
     // Each Go file: its IRI, its package (the package clause), its imports.
     let mut file_iri: HashMap<&str, &str> = HashMap::new();
@@ -296,7 +303,7 @@ pub fn member_triples(project_id: &str, modules: &GoModules, triples: &mut Tripl
             out.push(Triple::new(Iri::new(*file), OC.iri("inModule"), mod_iri(d).0));
         }
     }
-    triples.extend(out);
+    out
 }
 
 #[cfg(test)]

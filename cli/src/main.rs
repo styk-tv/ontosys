@@ -73,6 +73,17 @@ enum Commands {
         /// git and the graph, into narratives.jsonl beside the graph
         #[arg(long)]
         narratives: bool,
+
+        /// Write the triples to disk as they are made and sort them there: the
+        /// same graph.nt, complexity.nt and build.nt in far less memory (no
+        /// graph.ttl, graph.json or docs.json)
+        #[arg(long)]
+        spill: bool,
+
+        /// With --spill, the memory the build may hold, in MiB (default 85% of
+        /// the container's or the machine's limit); over it, the build stops
+        #[arg(long, value_name = "MIB", requires = "spill")]
+        memory_budget: Option<u64>,
     },
 
     /// Show statistics about the knowledge graph
@@ -269,9 +280,11 @@ fn main() -> anyhow::Result<()> {
             explore_hint("  → Next: run 'ontosys serve' to explore the graph");
             Ok(())
         }
-        Commands::Build { incremental: _, languages, jobs, narratives } => {
+        Commands::Build { incremental: _, languages, jobs, narratives, spill, memory_budget } => {
             let mut options = cmd::build::BuildOptions::default();
             options.narratives = narratives;
+            options.spill = spill;
+            options.memory_budget_mb = memory_budget;
             cmd::build::run_with(&repo_path, languages, jobs, &options)?;
             explore_hint("  Run ontosys serve to visualize the graph");
             Ok(())

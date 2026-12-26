@@ -108,17 +108,23 @@ pub fn rs_shape(text: &str) -> (Vec<&'static str>, Option<String>) {
     (shape, is_path.then(|| t.to_string()))
 }
 
-fn lit(t: &Term) -> Option<&str> {
+fn lit(t: TermRef<'_>) -> Option<&str> {
     match t {
-        Term::Literal(Literal::String(s)) => Some(s.as_str()),
-        Term::Literal(Literal::Typed { value, .. }) => Some(value.as_str()),
+        TermRef::String(s) => Some(s),
+        TermRef::Typed { value, .. } => Some(value),
         _ => None,
     }
 }
 
 pub fn member_triples(files: &RsFiles, triples: &mut TripleSet) {
+    let out = member_triples_of(files, triples.iter().map(Triple::borrowed));
+    triples.extend(out);
+}
+
+/// The links this step adds, from a graph read in place (in the order it was built: later facts win).
+pub fn member_triples_of<'a>(files: &RsFiles, graph: impl IntoIterator<Item = TripleRef<'a>>) -> Vec<Triple> {
     if files.scopes.is_empty() {
-        return;
+        return Vec::new();
     }
     let resolver = RsResolver::new(&[], files);
     let mut types: HashMap<&str, BTreeSet<&str>> = HashMap::new();
@@ -134,12 +140,11 @@ pub fn member_triples(files: &RsFiles, triples: &mut TripleSet) {
     let mut imported: HashMap<&str, &str> = HashMap::new();
     let (has_field, has_tp, has_import) = (format!("{CO_NS}hasField"), format!("{CODE_NS}hasTypeParameter"), format!("{CODE_NS}hasImport"));
     let imported_name = OC.iri("importedName");
-    for t in triples.iter() {
-        let Term::Iri(s) = &t.subject else { continue };
-        let s = s.as_str();
-        let p = t.predicate.as_str();
-        let o_iri = match &t.object {
-            Term::Iri(i) => Some(i.as_str()),
+    for t in graph {
+        let TermRef::Iri(s) = t.subject else { continue };
+        let p = t.predicate;
+        let o_iri = match t.object {
+            TermRef::Iri(i) => Some(i),
             _ => None,
         };
         if p == RDF_TYPE {
@@ -147,7 +152,7 @@ pub fn member_triples(files: &RsFiles, triples: &mut TripleSet) {
                 types.entry(s).or_default().insert(o);
             }
         } else if p == LABEL {
-            if let Some(v) = lit(&t.object) {
+            if let Some(v) = lit(t.object) {
                 label.insert(s, v);
             }
         } else if p == has_field {
@@ -163,11 +168,11 @@ pub fn member_triples(files: &RsFiles, triples: &mut TripleSet) {
                 imports_of.entry(s).or_default().push(o);
             }
         } else if p == imported_name.as_str() {
-            if let Some(v) = lit(&t.object) {
+            if let Some(v) = lit(t.object) {
                 imported.insert(s, v);
             }
         } else if let Some(local) = p.strip_prefix(CODE_NS) {
-            let Some(v) = lit(&t.object) else { continue };
+            let Some(v) = lit(t.object) else { continue };
             match local {
                 "filePath" => {
                     path.insert(s, v);
@@ -270,7 +275,7 @@ pub fn member_triples(files: &RsFiles, triples: &mut TripleSet) {
             out.push(Triple::new(iri, OC.iri("typeVia"), Iri::new(*one)));
         }
     }
-    triples.extend(out);
+    out
 }
 
 #[cfg(test)]

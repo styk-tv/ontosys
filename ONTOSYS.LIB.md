@@ -3,8 +3,8 @@
 One of three pages: **the library** · [the command line](ONTOSYS.CLI.md) · [the explorer](ONTOSYS.SERVE.md) ·
 back to the [README](README.md).
 
-**Status:** draft for discussion, 2026-12-19, against v0.17 (`cf4efbf`). **Decided the same day:** git revisions are
-read with gix (§10.2), and no gix type appears in ontosys's API.
+**Status:** draft for discussion, 2026-12-19, against v0.17 (`cf4efbf`). **Decided 2026-12-26** (reversing the
+decision of 2026-12-19): no gix inside ontosys (§10.2); a caller that reads git hands ontosys the files.
 
 - §2 and §3 describe what the `ontosys` crate does today. Every input and output in them comes from a real build.
 - §4 onward is a proposal. None of it is built.
@@ -124,6 +124,33 @@ let out = build::from_files(&files, &options)?;
 Each file is named by its path from the root. The files are the repository's boundary as given (no `.gitignore` is
 read), less what a build passes over on disk: dependency and output folders and a Go vendor folder. Comments,
 documents and history (`narratives`) are not read in memory yet.
+
+**In a memory budget:** the same build, written to a folder as it is made. The files are parsed and built a batch at
+a time, each batch's triples written to disk at once, and the files sorted on disk at the end, so the bytes are the
+ones `from_files` gives. What stays in memory is what links the files: the call model, each file's scope, and the
+triples the member links read.
+
+```rust
+use ontosys::commands::build;
+use std::path::Path;
+
+let mut options = build::FilesOptions::default();
+options.project = "shop".into();
+options.memory_budget_mb = Some(870);      // None: 85% of the cgroup's limit, else of the machine's
+let written = build::from_files_to_dir(&files, &options, Path::new("out"))?;
+// out/graph.nt, out/complexity.nt, out/build.nt: the bytes from_files gives; written.peak_mb, written.budget
+```
+
+After each batch and each step, the process's resident memory is held to the budget: over it, the build stops with
+an error that names the step, and writes nothing. The budget is checked between steps, not inside them, so it needs
+room above it: by default it is 85% of the limit, which leaves 15%. The batches are sized from the budget (a 256th
+of it, at most 8 MiB of source). While it works, the build needs about twice the graph's size on disk, in a folder
+of its own inside `out`, removed when it ends. `ontosys build --spill` is the same build from the command line.
+`hdt::write_files` writes the HDT file from the files on disk.
+
+On vLLM (7,279 files, 5.3 M graph triples), the build in memory peaks at 9.3 GiB; written to disk with a 1.5 GiB
+budget it peaks at 1.4 GiB, and the files are the same bytes. With 1 GiB it stops after the last batch: what links
+vLLM's files is about 1 GiB.
 
 ### 2.2 Ask it questions
 
@@ -330,8 +357,8 @@ match evaluate(&shapes, &data, "_:e", Some("<http://e/a>"), &[])? {
 - Nothing written unless asked.
 - The same bytes as the command line.
 - What was read, and by which ontosys, travels with the result.
-- Git revisions are read with gix, inside ontosys (decided 2026-12-19, §10.2). No gix type appears in ontosys's API,
-  so a gix upgrade never breaks a user. No other new crates.
+- No gix inside ontosys (decided 2026-12-26, §10.2): a caller that reads git hands ontosys a revision's files as
+  bytes. No new crates.
 
 ## 5. Approaches
 
@@ -477,7 +504,7 @@ files being written.
 2. Should a comparison report growth changes? That means `diff` reading `complexity.nt` too (§3.8).
 3. How should git sources be read: through the `git` command, as ontosys already does, or with an embedded git library
    (no git needed on the machine, but many more crates)? §10 measures the options and recommends gix. **Decided
-   2026-12-19: gix, its types kept private.**
+   2026-12-26: no gix inside ontosys** (reversing 2026-12-19's gix); the caller reads git and hands over the files.
 4. Memory: comparing two large repositories holds two graphs at once. `build-meta.json` records peak memory per phase;
    measure on the largest corpus before promising a ceiling.
 5. Which of this becomes public, stable API on crates.io in 0.x? Does `commands` stay public beside it?
@@ -536,10 +563,15 @@ returned the same results. One finding came from that check:
 `git archive` was not measured. Its tar stream carries no blob ids, and `export-ignore` and `export-subst` change what
 it contains.
 
-### 10.2 Recommendation: gix, behind ontosys's own types (decided 2026-12-19)
+### 10.2 Decision: no gix inside ontosys (2026-12-26)
 
-**Decision:** gix, as recommended. Its types stay private: everything it returns becomes ontosys's own paths, bytes,
-ids and errors. The fallback below is kept as the record of what was weighed.
+**Decision (2026-12-26):** ontosys does not take gix; this reverses the decision of 2026-12-19. A caller that reads
+git, with gix or anything else, hands ontosys a revision's files as bytes (`build::from_files`,
+`build::from_files_to_dir`). Where ontosys reads a repository on disk itself, it keeps the `git` command. The
+recommendation below is kept as the record of what was weighed.
+
+**The recommendation as it stood (2026-12-19):** gix, its types private, everything it returns becoming ontosys's
+own paths, bytes, ids and errors.
 
 - **Fastest** in every run, and the fixed cost per revision is small: 5–13 ms. A comparison reads two revisions.
 - **Self-contained:** no C compiler, no system library, no `git` on the machine. That suits a library embedded in a
@@ -594,7 +626,8 @@ that the cache could have saved.
 
 ### 10.4 What it changes in the proposal
 
-- §6.1's `Source::git` reads through gix. `Source::git(repo, rev).only(["a/", "c/"])` limits it to some folders or
+- (Written for the 2026-12-19 decision, reversed 2026-12-26: §10.2.) §6.1's `Source::git` reads through gix.
+  `Source::git(repo, rev).only(["a/", "c/"])` limits it to some folders or
   files, by filtering the tree walk on path prefixes, with no checkout.
 - The parse cache keyed by blob id makes approach C (§5) almost free once B exists. A comparison parses the shared
   files once.

@@ -131,16 +131,22 @@ pub fn py_shape(text: &str) -> (Vec<&'static str>, Option<String>) {
     (shape, is_name.then_some(t))
 }
 
-fn lit(t: &Term) -> Option<&str> {
+fn lit(t: TermRef<'_>) -> Option<&str> {
     match t {
-        Term::Literal(Literal::String(s)) => Some(s.as_str()),
+        TermRef::String(s) => Some(s),
         _ => None,
     }
 }
 
 pub fn member_triples(files: &PyFiles, triples: &mut TripleSet) {
+    let out = member_triples_of(files, triples.iter().map(Triple::borrowed));
+    triples.extend(out);
+}
+
+/// The links this step adds, from a graph read in place (in the order it was built: later facts win).
+pub fn member_triples_of<'a>(files: &PyFiles, graph: impl IntoIterator<Item = TripleRef<'a>>) -> Vec<Triple> {
     if files.0.is_empty() {
-        return;
+        return Vec::new();
     }
     let resolver = PyResolver::new(&[], files);
     // What the graph says: fields and their owners, classes by file, imports by file.
@@ -154,12 +160,11 @@ pub fn member_triples(files: &PyFiles, triples: &mut TripleSet) {
     let mut imports_of: HashMap<&str, Vec<&str>> = HashMap::new();
     let has_field = format!("{CO_NS}hasField");
     let has_import = format!("{CODE_NS}hasImport");
-    for t in triples.iter() {
-        let Term::Iri(s) = &t.subject else { continue };
-        let s = s.as_str();
-        let p = t.predicate.as_str();
-        let o_iri = match &t.object {
-            Term::Iri(i) => Some(i.as_str()),
+    for t in graph {
+        let TermRef::Iri(s) = t.subject else { continue };
+        let p = t.predicate;
+        let o_iri = match t.object {
+            TermRef::Iri(i) => Some(i),
             _ => None,
         };
         if p == RDF_TYPE {
@@ -167,7 +172,7 @@ pub fn member_triples(files: &PyFiles, triples: &mut TripleSet) {
                 types.entry(s).or_default().insert(o);
             }
         } else if p == LABEL {
-            if let Some(v) = lit(&t.object) {
+            if let Some(v) = lit(t.object) {
                 label.insert(s, v);
             }
         } else if p == has_field {
@@ -179,7 +184,7 @@ pub fn member_triples(files: &PyFiles, triples: &mut TripleSet) {
                 imports_of.entry(s).or_default().push(o);
             }
         } else if let Some(local) = p.strip_prefix(CODE_NS) {
-            let Some(v) = lit(&t.object) else { continue };
+            let Some(v) = lit(t.object) else { continue };
             match local {
                 "filePath" => {
                     path.insert(s, v);
@@ -253,7 +258,7 @@ pub fn member_triples(files: &PyFiles, triples: &mut TripleSet) {
             }
         }
     }
-    triples.extend(out);
+    out
 }
 
 #[cfg(test)]

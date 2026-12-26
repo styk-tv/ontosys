@@ -25,6 +25,14 @@ pub struct BuildOptions {
     /// Read the built commit's comments, docs and texts, checked against git
     /// and the graph, into `narratives.jsonl` beside the graph.
     pub narratives: bool,
+    /// Write the triples to disk as they are made and sort them there (see
+    /// [`from_files_to_dir`]): the same graph.nt, complexity.nt and build.nt,
+    /// in the memory [`memory_budget_mb`](Self::memory_budget_mb) allows.
+    /// The Turtle, the explorer's graph.json and docs.json are not written.
+    pub spill: bool,
+    /// With `spill`, the memory the build may let the process hold, in MiB;
+    /// `None` takes 85% of the limit the process runs under.
+    pub memory_budget_mb: Option<u64>,
 }
 
 /// How [`from_files`] builds: what a repository's `.ontosys/config.json` says,
@@ -47,6 +55,10 @@ pub struct FilesOptions {
     pub commit: Option<String>,
     /// Whether the files differ from that commit (default unknown).
     pub dirty: Option<bool>,
+    /// For [`from_files_to_dir`]: the memory the build may let the process
+    /// hold, in MiB; `None` (the default) takes 85% of the limit the process
+    /// runs under (its cgroup's, else the machine's).
+    pub memory_budget_mb: Option<u64>,
 }
 
 impl Default for FilesOptions {
@@ -58,6 +70,7 @@ impl Default for FilesOptions {
             redact_emails: true,
             commit: None,
             dirty: None,
+            memory_budget_mb: None,
         }
     }
 }
@@ -87,6 +100,89 @@ impl Outputs {
 /// `.ontosys/cost-catalog.ttl` and `.ontosys/claims/complexity.ttl` among them
 /// are read as the command line reads them.
 pub fn from_files(files: &[(&str, &[u8])], options: &FilesOptions) -> anyhow::Result<Outputs> {
+    let languages = languages_of(files, options)?;
+    let tree = Files::memory(files);
+    let plan = memory_plan(&tree, &languages, options);
+    let built = build_files(&tree, &plan)?.ok_or_else(|| no_source(&languages))?;
+    Ok(Outputs { graph_nt: built.graph_nt, complexity_nt: built.complexity_nt, build_nt: built.build_nt })
+}
+
+/// What [`from_files_to_dir`] wrote, and the memory it worked in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Written {
+    /// `graph.nt`, `complexity.nt` and `build.nt`, each with the path it was
+    /// written to, in the order a build writes them.
+    pub files: Vec<(&'static str, std::path::PathBuf)>,
+    /// The lines of `graph.nt` and of `complexity.nt`.
+    pub graph_triples: usize,
+    pub complexity_triples: usize,
+    /// The budget the build worked in.
+    pub budget: crate::memory::Budget,
+    /// The most memory the process held (resident) by the build's end, in MiB;
+    /// 0 where the system does not say.
+    pub peak_mb: u64,
+}
+
+/// The build [`from_files`] makes, written into `dir` as `graph.nt`,
+/// `complexity.nt` and `build.nt`: the same bytes, made in the memory
+/// `options.memory_budget_mb` allows. The files are parsed and built a batch
+/// at a time, each batch's triples written to disk as they are made, and the
+/// files sorted on disk at the end; what stays in memory is what links the
+/// files (the call model, each file's scope, the triples the member links
+/// read). The build works in a folder of its own inside `dir`, removed when it
+/// ends, so `dir` needs room for about twice the graph. After each batch and
+/// each step the process is held to the budget: over it, the build stops with
+/// an error naming the step and writes nothing.
+pub fn from_files_to_dir(files: &[(&str, &[u8])], options: &FilesOptions, dir: &Path) -> anyhow::Result<Written> {
+    let budget = crate::memory::Budget::new(options.memory_budget_mb);
+    files_to_dir(files, options, dir, budget, Tuning::of(&budget))
+}
+
+fn files_to_dir(files: &[(&str, &[u8])], options: &FilesOptions, dir: &Path, budget: crate::memory::Budget, tuning: Tuning) -> anyhow::Result<Written> {
+    let languages = languages_of(files, options)?;
+    let tree = Files::memory(files);
+    let plan = memory_plan(&tree, &languages, options);
+    let work = WorkDir::create(&dir.join(".ontosys-build"))?;
+    let built = build_files_spilled(&tree, &plan, &Spill { work: &work.0, budget, tuning })?.ok_or_else(|| no_source(&languages))?;
+    let mut written = Vec::new();
+    for name in ["graph.nt", "complexity.nt", "build.nt"] {
+        let to = dir.join(name);
+        fs::rename(work.0.join(name), &to)?;
+        written.push((name, to));
+    }
+    Ok(Written {
+        files: written,
+        graph_triples: built.graph.lines,
+        complexity_triples: built.complexity.lines,
+        budget,
+        peak_mb: crate::journal::peak_mb(),
+    })
+}
+
+/// A build's own folder, made empty and removed with all it holds when the
+/// build ends, whether it ends well or not.
+struct WorkDir(std::path::PathBuf);
+
+impl WorkDir {
+    fn create(path: &Path) -> anyhow::Result<WorkDir> {
+        if path.exists() {
+            fs::remove_dir_all(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        }
+        fs::create_dir_all(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        Ok(WorkDir(path.to_path_buf()))
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The languages `options` names, checking `files` are each named once, by a
+/// path from the root; with none named, as `ontosys init` chooses.
+fn languages_of(files: &[(&str, &[u8])], options: &FilesOptions) -> anyhow::Result<Vec<Language>> {
     let mut seen = std::collections::HashSet::new();
     for (name, _) in files {
         if name.starts_with('/') || name.contains('\\') || name.split('/').any(|s| matches!(s, "" | "." | "..")) {
@@ -96,16 +192,19 @@ pub fn from_files(files: &[(&str, &[u8])], options: &FilesOptions) -> anyhow::Re
             anyhow::bail!("{name} is given twice");
         }
     }
-    let languages: Vec<Language> = match &options.languages {
+    Ok(match &options.languages {
         Some(names) => names.iter().map(|n| n.parse().map_err(|e: String| anyhow::anyhow!(e))).collect::<anyhow::Result<_>>()?,
         None => {
             let has_c = files.iter().any(|(n, _)| Path::new(n).extension().is_some_and(|x| x == "c") && !n.split('/').any(|s| matches!(s, ".git" | "target" | "node_modules" | ".ontosys")));
             init::languages_for(has_c).iter().filter_map(|l| l.parse().ok()).collect()
         }
-    };
-    let tree = Files::memory(files);
-    let plan = Plan {
-        languages: &languages,
+    })
+}
+
+/// The plan of a build of files held in memory.
+fn memory_plan<'a>(tree: &Files, languages: &'a [Language], options: &'a FilesOptions) -> Plan<'a> {
+    Plan {
+        languages,
         project_id: &options.project,
         extract_docs: options.extract_docs,
         redact_emails: options.redact_emails,
@@ -114,11 +213,11 @@ pub fn from_files(files: &[(&str, &[u8])], options: &FilesOptions) -> anyhow::Re
         commit: options.commit.clone(),
         dirty: options.dirty,
         jobs: None,
-    };
-    let built = build_files(&tree, &plan)?.ok_or_else(|| {
-        anyhow::anyhow!("no source file of the languages read ({})", languages.iter().map(|l| l.name()).collect::<Vec<_>>().join(", "))
-    })?;
-    Ok(Outputs { graph_nt: built.graph_nt, complexity_nt: built.complexity_nt, build_nt: built.build_nt })
+    }
+}
+
+fn no_source(languages: &[Language]) -> anyhow::Error {
+    anyhow::anyhow!("no source file of the languages read ({})", languages.iter().map(|l| l.name()).collect::<Vec<_>>().join(", "))
 }
 
 pub fn run(
@@ -199,11 +298,93 @@ pub fn run_with(
         dirty: git_dirty,
         jobs: Some(jobs),
     };
+    if options.spill {
+        anyhow::ensure!(!options.narratives, "--narratives reads the graph in memory; it cannot be given with --spill");
+        let budget = crate::memory::Budget::new(options.memory_budget_mb);
+        info(&format!(
+            "Writing to disk as it builds, budget {}",
+            budget.bytes.map_or("none (no limit found)".to_string(), |b| format!("{} MiB", b >> 20))
+        ));
+        let work = WorkDir::create(&ontosys_path.join("cache").join("build"))?;
+        let Some(built) = build_files_spilled(&files, &plan, &Spill { work: &work.0, budget, tuning: Tuning::of(&budget) })? else {
+            return Ok(());
+        };
+        return write_build_spilled(&ontosys_path.join("data"), &work.0, built, budget);
+    }
     let Some(built) = build_files(&files, &plan)? else {
         return Ok(());
     };
 
     write_build(&git_root, &ontosys_path.join("data"), &plan, options, &files, built)
+}
+
+/// Write a build that wrote to disk into `data_path`: its three files moved
+/// from `work`, the inputs, build-meta, the vocabulary and the C prepass. The
+/// files only the build in memory writes (the Turtle, graph.json, docs.json,
+/// the narratives) are removed, as they would describe another build.
+fn write_build_spilled(data_path: &Path, work: &Path, built: BuiltOnDisk, budget: crate::memory::Budget) -> anyhow::Result<()> {
+    info("Saving outputs...");
+    for name in ["graph.nt", "complexity.nt", "build.nt"] {
+        let to = data_path.join(name);
+        fs::rename(work.join(name), &to)?;
+        crate::report::line(&format!("  → {name} ({} bytes)", fs::metadata(&to)?.len()));
+    }
+    fs::write(data_path.join("inputs.sha256"), &built.inputs_manifest)?;
+    crate::report::line(&format!("  → inputs.sha256 ({} files)", built.inputs_manifest.lines().count()));
+    let mut removed = Vec::new();
+    for name in ["graph.ttl", "graph.json", "docs.json", "narratives.jsonl", "narratives.context.jsonld"] {
+        if fs::remove_file(data_path.join(name)).is_ok() {
+            removed.push(name);
+        }
+    }
+    crate::report::line("  graph.ttl, graph.json and docs.json are written by the build in memory only");
+    if !removed.is_empty() {
+        crate::report::line(&format!("  removed from an earlier build: {}", removed.join(", ")));
+    }
+    warn_islands(&built.meta.closure);
+    let (phases_ms, slowest_functions) = crate::journal::summary();
+    let has_c = built.meta.c_files > 0;
+    let metadata = BuildMetadata {
+        phases_ms,
+        slowest_functions,
+        timestamp: jiff::Timestamp::now().display_with_offset(jiff::tz::Offset::UTC).to_string(),
+        memory: Some(MemoryMeta { budget, peak_mb: crate::journal::peak_mb() }),
+        ..built.meta
+    };
+    fs::write(data_path.join("build-meta.json"), serde_json::to_string_pretty(&metadata)?)?;
+    write_vocabulary_and_prepass(data_path, has_c, &built.macro_lists)?;
+    crate::report::blank();
+    crate::journal::line("build complete");
+    success("Build complete!");
+    crate::report::blank();
+    Ok(())
+}
+
+/// The vocabulary every term in a build's output is declared in, and the C
+/// parse input in full (none when the build read no C).
+/// A warning when part of the graph is not connected to the project.
+fn warn_islands(closure: &ClosureMeta) {
+    if closure.island_nodes > 0 {
+        warn(&format!("{} nodes are not connected to the project (build-meta.json: closure)", closure.island_nodes));
+    }
+}
+
+fn write_vocabulary_and_prepass(data_path: &Path, has_c: bool, macro_lists: &lang_c::prepass::MacroLists) -> anyhow::Result<()> {
+    for (file, text) in crate::ontology::ONTOLOGY_FILES {
+        fs::write(data_path.join(file), text)?;
+    }
+    let prepass_path = data_path.join("prepass.json");
+    if !has_c {
+        let _ = fs::remove_file(&prepass_path);
+    } else {
+        let text = serde_json::to_string_pretty(&serde_json::json!({
+            "loop_macros": macro_lists.loop_macros,
+            "short_loop_macros": macro_lists.short_loop_macros,
+            "erased_macros": macro_lists.erased,
+        }))?;
+        fs::write(&prepass_path, text)?;
+    }
+    Ok(())
 }
 
 /// What a build reads besides its files, and the names it gives.
@@ -328,34 +509,7 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
         overall_pb.inc(1);
     });
 
-    // C: read every file once, derive the loop and erased macros from the
-    // tree's own #defines (never from a shipped list), then parse with them.
-    // A file that is not valid UTF-8 is parsed from a lossy decode, which is
-    // not its bytes: such files get no definition hashes.
-    let (c_sources, c_exact): (Vec<(String, String)>, Vec<bool>) = c_paths
-        .par_iter()
-        .map(|rel| {
-            let bytes = files.read(rel).unwrap_or_default();
-            let exact = std::str::from_utf8(&bytes).is_ok();
-            let raw = String::from_utf8_lossy(&bytes).into_owned();
-            ((rel.clone(), raw), exact)
-        })
-        .unzip();
-    let macro_lists = lang_c::prepass::derive_macros(&c_sources);
-    let unresolved_macro_statements: usize = c_sources
-        .par_iter()
-        .map(|(_, raw)| lang_c::prepass::unresolved_macro_statements(raw, &macro_lists.defined))
-        .sum();
-    let mut c_files: Vec<CFile> = c_sources
-        .par_iter()
-        .zip(c_exact.par_iter())
-        .map_init(lang_c::new_parser, |parser, ((rel, raw), exact)| {
-            let f = lang_c::extract_with(parser, rel, raw, Some(&macro_lists), *exact);
-            overall_pb.inc(1);
-            f
-        })
-        .collect();
-    c_files.sort_by(|a, b| a.path.cmp(&b.path));
+    let (c_files, macro_lists, unresolved_macro_statements) = parse_c(files, &c_paths, &overall_pb);
 
     overall_pb.finish("Parsing complete");
     crate::report::blank();
@@ -371,60 +525,8 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
     let parsed_count = success_count.load(Ordering::Relaxed);
     let errors = error_count.load(Ordering::Relaxed);
 
-    // Every file this build reads, and every file it passes over by extension.
-    let md_files = if plan.extract_docs { files.with_extension(|ext| ext.eq_ignore_ascii_case("md")) } else { Vec::new() };
-    let has_extension = |exts: &[&str]| sources.iter().any(|f| Path::new(f).extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)));
-    // The folder a file is in, from the root ("" at the root).
-    let dir_of = |rel: &str| rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-    // Go: what an import path means comes from the repository's go.mod files,
-    // so they are inputs of the build like the sources.
-    let go_mod_paths: Vec<String> = if has_extension(&["go"]) { files.named("go.mod") } else { Vec::new() };
-    let go_modules = complexity::go_calls::GoModules::new(
-        go_mod_paths
-            .iter()
-            .filter_map(|rel| complexity::go_calls::GoModules::from_go_mod(&dir_of(rel), &files.text(rel)?))
-            .collect(),
-    );
-    // JavaScript and TypeScript: a bare import names a package the repository
-    // holds through its package.json, so those are inputs too.
-    let package_json_paths: Vec<String> = if has_extension(&["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]) {
-        files.named("package.json")
-    } else {
-        Vec::new()
-    };
-    let js_packages: Vec<complexity::js_calls::JsPackage> = {
-        let mut v: Vec<complexity::js_calls::JsPackage> = package_json_paths
-            .iter()
-            .filter_map(|rel| complexity::js_calls::JsPackage::from_json(&dir_of(rel), &files.text(rel)?))
-            .collect();
-        // Two packages of one name are no name to import by.
-        let names: Vec<String> = v.iter().map(|p| p.name.clone()).collect();
-        v.retain(|p| names.iter().filter(|n| **n == p.name).count() == 1);
-        v
-    };
-    // Rust: a crate's name and roots come from its Cargo.toml, so those are inputs too.
-    let rust_rel: Vec<String> = sources.iter().filter(|f| Path::new(f).extension().is_some_and(|x| x == "rs")).cloned().collect();
-    let cargo_toml_paths: Vec<String> = if rust_rel.is_empty() { Vec::new() } else { files.named("Cargo.toml") };
-    let rs_crates: Vec<complexity::rs_calls::RsCrate> = cargo_toml_paths
-        .iter()
-        .filter_map(|rel| complexity::rs_calls::RsCrate::from_cargo_toml(&dir_of(rel), &files.text(rel)?, &rust_rel))
-        .collect();
-    let read_inputs: Vec<String> = sources
-        .iter()
-        .chain(&c_paths)
-        .chain(&md_files)
-        .chain(&go_mod_paths)
-        .chain(&package_json_paths)
-        .chain(&cargo_toml_paths)
-        .cloned()
-        .collect();
-    let inputs_manifest_text = inputs_manifest(files, &read_inputs)?;
-    let mut unparsed = unparsed_by_extension(files, |ext| {
-        read_extensions.contains(ext) || (plan.extract_docs && ext.eq_ignore_ascii_case("md"))
-    });
-    if !cpp_headers.is_empty() {
-        unparsed.insert(".h (c++)".to_string(), cpp_headers.len());
-    }
+    let Inputs { md_files, go_modules, js_packages, rs_crates, inputs_manifest_text, unparsed } =
+        inputs_of(files, plan, &sources, &c_paths, &cpp_headers, &read_extensions)?;
 
     crate::report::line(&format!("  ✓ Parsed: {} files", parsed_count + c_files.len()));
     let c_functions: usize = c_files.iter().map(|f| f.functions.len()).sum();
@@ -762,6 +864,7 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
         todo_count: None,
         narratives: None,
         narratives_sha256: None,
+        memory: None,
     };
     Ok(Some(Built {
         triples,
@@ -776,6 +879,513 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
         build_facts,
         meta,
     }))
+}
+
+/// The sizes a build that writes to disk works in.
+#[derive(Debug, Clone, Copy)]
+struct Tuning {
+    /// Source bytes parsed and built at once.
+    batch_bytes: usize,
+    /// Record bytes a sort holds at once.
+    sort_buffer: usize,
+    /// Functions whose growth estimates are written at once.
+    functions_per_batch: usize,
+}
+
+impl Tuning {
+    fn of(budget: &crate::memory::Budget) -> Tuning {
+        Tuning { batch_bytes: budget.batch_bytes(), sort_buffer: budget.sort_buffer(), functions_per_batch: budget.functions_per_batch() }
+    }
+}
+
+/// Where and in how much memory a build that writes to disk works.
+struct Spill<'a> {
+    /// A folder of the build's own, for its records and sorted runs; its
+    /// graph.nt, complexity.nt and build.nt are written here.
+    work: &'a Path,
+    budget: crate::memory::Budget,
+    tuning: Tuning,
+}
+
+/// A build written to disk: its three files in the work folder, and what the
+/// command writes beside them.
+struct BuiltOnDisk {
+    graph: super::spill::Sorted,
+    complexity: super::spill::Sorted,
+    inputs_manifest: String,
+    macro_lists: lang_c::prepass::MacroLists,
+    meta: BuildMetadata,
+}
+
+/// The sources cut into batches in order, each of about `bytes` source bytes,
+/// at least one file each.
+fn batches<'s>(files: &Files, sources: &'s [String], bytes: usize) -> Vec<&'s [String]> {
+    let mut out = Vec::new();
+    let (mut start, mut held) = (0, 0usize);
+    for (i, rel) in sources.iter().enumerate() {
+        held = held.saturating_add(files.size(rel) as usize);
+        if held >= bytes {
+            out.push(&sources[start..=i]);
+            (start, held) = (i + 1, 0);
+        }
+    }
+    if start < sources.len() {
+        out.push(&sources[start..]);
+    }
+    out
+}
+
+/// `total` with `more` added to it.
+fn add_stats(total: &mut std::collections::BTreeMap<complexity::Grammar, complexity::join::AttachStats>, more: std::collections::BTreeMap<complexity::Grammar, complexity::join::AttachStats>) {
+    for (grammar, st) in more {
+        let t = total.entry(grammar).or_default();
+        t.analysed += st.analysed;
+        t.attached += st.attached;
+        t.error_nodes += st.error_nodes;
+        for (why, n) in st.not_attached {
+            *t.not_attached.entry(why).or_insert(0) += n;
+        }
+    }
+}
+
+/// The build of `files` by `plan` as [`build_files`] makes it, the same three
+/// files, made with the triples sent to disk as they are made: the files are
+/// parsed, built and attached a batch at a time, the graph's and the
+/// complexity's triples written to records files, and the records sorted on
+/// disk at the end. What stays in memory is what links the files: the call
+/// model and each file's scope, and the triples the member links read. After
+/// each batch and each step the process is held to the budget. `None` when no
+/// file is of a language read.
+fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Result<Option<BuiltOnDisk>> {
+    use super::spill as sp;
+    let target_languages = plan.languages;
+    let read_extensions: std::collections::HashSet<&str> =
+        target_languages.iter().flat_map(|l| l.extensions()).copied().collect();
+    let sources = files.with_extension(|ext| read_extensions.contains(ext));
+
+    if sources.is_empty() {
+        warn("No source files found.");
+        return Ok(None);
+    }
+
+    crate::report::line(&format!("  Found {} files to process\n", sources.len()));
+    crate::journal::line(&format!("found {} files to parse", sources.len()));
+    let budget = &spill.budget;
+    let tuning = spill.tuning;
+    crate::journal::line(&format!(
+        "writing to disk as it builds: budget {}, batches of {} KiB of source, sort buffer {} MiB",
+        budget.bytes.map_or("none".to_string(), |b| format!("{} MiB", b >> 20)),
+        tuning.batch_bytes >> 10,
+        tuning.sort_buffer >> 20
+    ));
+
+    let (c_paths, sources): (Vec<String>, Vec<String>) = sources.into_iter().partition(|p| {
+        matches!(Path::new(p).extension().and_then(|e| e.to_str()), Some("c" | "h"))
+    });
+    let (cpp_headers, c_paths): (Vec<_>, Vec<_>) = {
+        let skip = cpp_header_paths(files, &c_paths);
+        c_paths.into_iter().partition(|p| skip.contains(p))
+    };
+    let h_files = cpp_headers.len() + c_paths.iter().filter(|p| Path::new(p).extension().is_some_and(|e| e == "h")).count();
+    if h_files > 0 {
+        crate::journal::line(&format!(
+            "not read as C: {} of {} .h files",
+            crate::journal::count(cpp_headers.len(), "C++ header"),
+            h_files
+        ));
+    }
+    let Inputs { md_files: _, go_modules, js_packages, rs_crates, inputs_manifest_text, unparsed } =
+        inputs_of(files, plan, &sources, &c_paths, &cpp_headers, &read_extensions)?;
+
+    let parse_started = crate::clock::Instant::now();
+    crate::journal::begin("parse");
+    let overall_pb = crate::report::bar((sources.len() + c_paths.len()) as u64, "files");
+    let parser = MultiLanguageParser::new()?;
+    if let Some(jobs) = plan.jobs {
+        rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global().ok();
+    }
+    let project_id = plan.project_id;
+    let redact = plan.redact_emails;
+    let mut gsink = sp::Records::create(spill.work.join("graph.records"))?;
+    let mut csink = sp::Records::create(spill.work.join("complexity.records"))?;
+    // What the member links read of the graph built so far, in its order.
+    let mut view = sp::MemberView::default();
+    let mut builder = GraphBuilder::new(project_id);
+    let (mut parsed_count, mut errors) = (0usize, 0usize);
+    let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
+    let (mut go_scopes, mut py_scopes, mut js_scopes, mut rs_scopes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut attached = Vec::new();
+    let mut tier_a_stats = std::collections::BTreeMap::new();
+    let mut unattached_names: std::collections::BTreeSet<(complexity::Grammar, String)> = std::collections::BTreeSet::new();
+    let mut tier_a_ms = 0u64;
+    let all = batches(files, &sources, tuning.batch_bytes);
+    for (b, batch) in all.iter().enumerate() {
+        let read: Vec<(String, anyhow::Result<Vec<AstNode>>)> = batch
+            .par_iter()
+            .map(|rel| {
+                let r = process_file(&parser, files, rel);
+                overall_pb.inc(1);
+                (rel.clone(), r)
+            })
+            .collect();
+        let mut nodes: Vec<(String, Vec<AstNode>)> = Vec::new();
+        for (rel, r) in read {
+            match r {
+                Ok(n) => {
+                    parsed_count += 1;
+                    if !n.is_empty() {
+                        nodes.push((rel, n));
+                    }
+                }
+                Err(e) => {
+                    crate::report::warn(&format!("Failed to parse {}: {}", rel, e));
+                    errors += 1;
+                }
+            }
+        }
+        nodes.sort_by(|a, b| Path::new(&a.0).cmp(Path::new(&b.0)));
+        let ast: Vec<AstNode> = nodes.into_iter().flat_map(|(_, n)| n).collect();
+        let triples = builder.build_batch(&ast, b == 0)?;
+        drop(ast);
+        // Tier A of the batch: each file scanned, attached to its declarations.
+        let started = crate::clock::Instant::now();
+        let scanned: Vec<(String, complexity::scan::ScanOut, complexity::Grammar)> = batch
+            .par_iter()
+            .filter_map(|rel| {
+                let grammar = complexity::Grammar::for_path(rel).filter(|g| *g != complexity::Grammar::C)?;
+                let bytes = files.read(rel).ok()?;
+                Some((rel.clone(), complexity::scan::scan_file_full(rel, &bytes, grammar), grammar))
+            })
+            .collect();
+        let mut per_file = std::collections::BTreeMap::new();
+        for (rel, out, grammar) in scanned {
+            *scan_errors.entry(grammar).or_default() += out.errors;
+            go_scopes.extend(out.scope.map(|s| (rel.clone(), s)));
+            py_scopes.extend(out.py_scope.map(|s| (rel.clone(), s)));
+            js_scopes.extend(out.js_scope.map(|s| (rel.clone(), s)));
+            rs_scopes.extend(out.rs_scope.map(|s| (rel.clone(), s)));
+            per_file.insert(rel, out.facts);
+        }
+        let (here, stats) = complexity::join::attach(&triples, &per_file);
+        add_stats(&mut tier_a_stats, stats);
+        {
+            let seen: std::collections::BTreeSet<(&str, usize, &str)> = here.iter().map(|(_, f)| (f.file.as_str(), f.name_line, f.name.as_str())).collect();
+            unattached_names.extend(
+                per_file
+                    .values()
+                    .flatten()
+                    .filter(|f: &&complexity::scan::FunctionFacts| !seen.contains(&(f.file.as_str(), f.name_line, f.name.as_str())))
+                    .map(|f| (f.grammar, f.name.clone())),
+            );
+        }
+        drop(per_file);
+        sp::graph(triples, &mut gsink, redact, Some(&mut view))?;
+        // Tier A's facts name no term the member links read.
+        let mut tier_a = TripleSet::new();
+        for (iri, facts) in &here {
+            complexity::rdf::tier_a_triples(iri, &facts.tier_a, facts.definition_sha256.as_deref(), &mut tier_a);
+        }
+        sp::graph(tier_a, &mut gsink, redact, None)?;
+        attached.extend(here);
+        tier_a_ms += started.elapsed().as_millis() as u64;
+        budget.check(&format!("batch {} of {} ({} files)", b + 1, all.len(), batch.len()))?;
+    }
+    crate::journal::line(&format!(
+        "held across batches: {} member-view triples, {} attached functions, {} scopes, {} unattached names",
+        view.len(),
+        attached.len(),
+        go_scopes.len() + py_scopes.len() + js_scopes.len() + rs_scopes.len(),
+        unattached_names.len()
+    ));
+    // As `attach` orders what it attached, over all files.
+    attached.sort_by(|a: &(crate::ontology::Iri, complexity::scan::FunctionFacts), b| a.0.as_str().cmp(b.0.as_str()));
+    for (grammar, errors) in scan_errors {
+        tier_a_stats.entry(grammar).or_default().error_nodes += errors;
+    }
+
+    let (c_files, macro_lists, unresolved_macro_statements) = parse_c(files, &c_paths, &overall_pb);
+    overall_pb.finish("Parsing complete");
+    crate::report::blank();
+    let parse_ms = parse_started.elapsed().as_millis() as u64;
+    crate::journal::end("parse");
+    budget.check("the C files")?;
+
+    crate::report::line(&format!("  ✓ Parsed: {} files", parsed_count + c_files.len()));
+    let c_functions: usize = c_files.iter().map(|f| f.functions.len()).sum();
+    let c_errors: usize = c_files.iter().map(|f| f.parse_errors).sum();
+    let c_error_files: Vec<CErrorFile> = {
+        let mut v: Vec<CErrorFile> = c_files
+            .iter()
+            .filter(|f| f.parse_errors > 0)
+            .map(|f| CErrorFile { file: f.path.clone(), error_nodes: f.parse_errors })
+            .collect();
+        v.sort_by(|a, b| b.error_nodes.cmp(&a.error_nodes).then_with(|| a.file.cmp(&b.file)));
+        v.truncate(10);
+        v
+    };
+    if errors > 0 {
+        crate::report::line(&format!("  ⚠ Errors: {} files", errors));
+    }
+    crate::report::blank();
+
+    let c_index = (!c_files.is_empty()).then(|| lang_c::rdf::index(project_id, &c_files));
+    if let Some(ix) = &c_index {
+        let mut c_triples = TripleSet::new();
+        lang_c::rdf::to_triples(project_id, &c_files, ix, &mut c_triples);
+        lang_c::rdf::oc_call_triples(project_id, &c_files, ix, &mut c_triples);
+        sp::graph(c_triples, &mut gsink, redact, Some(&mut view))?;
+    }
+    let go_modules = go_modules.with_scopes(go_scopes);
+    let py_files = complexity::py_calls::PyFiles(py_scopes);
+    let js_files = complexity::js_calls::JsFiles { scopes: js_scopes, packages: js_packages };
+    let rs_files = complexity::rs_calls::RsFiles { scopes: rs_scopes, crates: rs_crates };
+    let tier_b_started = crate::clock::Instant::now();
+    let mut model = match &c_index {
+        Some(ix) => {
+            crate::journal::begin("c model");
+            let mut links = TripleSet::new();
+            complexity::rdf::macro_links(project_id, &c_files, ix, &mut links);
+            sp::complexity(links, &mut csink, redact)?;
+            let m = complexity::model::model_from_c(project_id, &c_files, ix);
+            crate::journal::end("c model");
+            m
+        }
+        None => complexity::model::Model::default(),
+    };
+    complexity::model::model_add_scanned_all(&mut model, attached, &unattached_names, &go_modules, &py_files, &js_files, &rs_files);
+    drop(unattached_names);
+    budget.check("the call model")?;
+    crate::journal::begin("links and members");
+    let mut from = 0;
+    while from < model.fns.len() {
+        let range = from..(from + tuning.functions_per_batch).min(model.fns.len());
+        let mut calls = TripleSet::new();
+        complexity::go_calls::call_triples_of(project_id, &model, range.clone(), &mut calls);
+        sp::graph(calls, &mut gsink, redact, Some(&mut view))?;
+        from = range.end;
+    }
+    // The member links read the graph built so far and what each before them added.
+    crate::journal::line(&format!("member view: {} triples", view.len()));
+    crate::journal::begin("go members");
+    let go = crate::graph::go_members::member_triples_of(project_id, &go_modules, view.iter());
+    crate::journal::end("go members");
+    view.extend(&go)?;
+    crate::journal::begin("python members");
+    let py = crate::graph::py_members::member_triples_of(&py_files, view.iter());
+    crate::journal::end("python members");
+    view.extend(&py)?;
+    crate::journal::begin("javascript members");
+    let js = crate::graph::js_members::member_triples_of(&js_files, view.iter());
+    crate::journal::end("javascript members");
+    view.extend(&js)?;
+    crate::journal::begin("rust members");
+    let rs = crate::graph::rs_members::member_triples_of(&rs_files, view.iter());
+    crate::journal::end("rust members");
+    drop(view);
+    for links in [go, py, js, rs] {
+        sp::graph(links.into_iter().collect(), &mut gsink, redact, None)?;
+    }
+    drop((go_modules, py_files, js_files, rs_files));
+    crate::journal::end("links and members");
+    budget.check("the member links")?;
+
+    crate::journal::begin("complexity");
+    let mut catalog = complexity::catalog::shipped();
+    let mut overlay_sha256 = None;
+    if let Some(overlay) = &plan.overlay {
+        overlay_sha256 = Some(sha256_hex(overlay.as_bytes()));
+        catalog = catalog
+            .with_repository_overlay(overlay)
+            .map_err(|e| anyhow::anyhow!(".ontosys/cost-catalog.ttl: {e}"))?;
+    }
+    let (tier_b, call_cycles) = complexity::tier_b::tier_b(&model);
+    let tier_b_ms = tier_b_started.elapsed().as_millis() as u64;
+    let call_edges: usize = model.fns.iter().flat_map(|f| &f.defs).map(|d| d.targets.len()).sum();
+    let tier_c_started = crate::clock::Instant::now();
+    let mut loops_by_class: std::collections::BTreeMap<complexity::loops::BoundClass, usize> = std::collections::BTreeMap::new();
+    for f in &model.fns {
+        for d in &f.defs {
+            for l in &d.loops {
+                *loops_by_class.entry(l.class).or_default() += 1;
+            }
+        }
+    }
+    let mut tb = TripleSet::new();
+    complexity::rdf::tier_b_triples(project_id, &model, &tier_b, &call_cycles, &mut tb);
+    sp::complexity(tb, &mut csink, redact)?;
+    drop(tier_b);
+    let macro_bodies = complexity::estimate::macro_bodies(project_id, &c_files);
+    let estimates = complexity::estimate::estimate_all(&model, &call_cycles, &catalog, &macro_bodies);
+    drop(macro_bodies);
+    let mut findings_by_kind: std::collections::BTreeMap<complexity::findings::FindingKind, usize> = std::collections::BTreeMap::new();
+    let n = model.fns.len();
+    let mut from = 0;
+    while from < n {
+        let range = from..(from + tuning.functions_per_batch).min(n);
+        let findings: Vec<Vec<complexity::findings::Finding>> = model.fns[range.clone()]
+            .iter()
+            .map(|f| f.defs.iter().flat_map(|d| complexity::findings::findings(d, &d.evidence, &catalog, f.grammar, &f.name)).collect())
+            .collect();
+        for fd in findings.iter().flatten() {
+            *findings_by_kind.entry(fd.kind).or_default() += 1;
+        }
+        let mut tc = TripleSet::new();
+        complexity::rdf::tier_c_triples_of(&model, &estimates, range.clone(), &findings, &catalog.version, &mut tc);
+        sp::complexity(tc, &mut csink, redact)?;
+        from = range.end;
+    }
+    let tier_c_ms = tier_c_started.elapsed().as_millis() as u64;
+    budget.check("the growth estimates")?;
+    let mut claims_sha256 = None;
+    let claims = match &plan.claims {
+        Some(ttl) => {
+            claims_sha256 = Some(sha256_hex(ttl.as_bytes()));
+            complexity::claims::parse_claims(ttl).map_err(|e| anyhow::anyhow!(".ontosys/claims/complexity.ttl: {e}"))?
+        }
+        None => Vec::new(),
+    };
+    let mut ct = TripleSet::new();
+    let claim_stats = complexity::claims::claim_triples(&claims, &model, &mut ct);
+    sp::complexity(ct, &mut csink, redact)?;
+    let mut by_assumption: std::collections::BTreeMap<complexity::loops::Assumption, usize> = std::collections::BTreeMap::new();
+    for e in &estimates {
+        for k in e.assumptions.keys() {
+            *by_assumption.entry(*k).or_default() += 1;
+        }
+    }
+    let unlock: Vec<UnlockEntry> = complexity::estimate::unlock(&model, &estimates, 50)
+        .into_iter()
+        .map(|(name, functions)| UnlockEntry { name, functions })
+        .collect();
+    let mut by_basis: std::collections::BTreeMap<complexity::estimate::Basis, usize> = std::collections::BTreeMap::new();
+    let mut by_reason: std::collections::BTreeMap<complexity::estimate::Reason, usize> = std::collections::BTreeMap::new();
+    for e in &estimates {
+        *by_basis.entry(e.basis).or_default() += 1;
+        let reasons: std::collections::BTreeSet<_> = e.blockers.iter().map(|b| b.reason).collect();
+        for r in reasons {
+            *by_reason.entry(r).or_default() += 1;
+        }
+    }
+    let hash_skipped = c_files.iter().filter(|f| f.hash_skipped).count();
+    let c_count = c_files.len();
+    drop((estimates, model, call_cycles, c_index, c_files));
+    crate::journal::end("complexity");
+
+    // What links the files is gone: the records are sorted into the files.
+    let buffer = budget.room_for(tuning.sort_buffer);
+    crate::journal::line(&format!("sort buffer: {} KiB", buffer >> 10));
+    crate::journal::begin("sort graph");
+    let graph = sp::sort(gsink, &spill.work.join("graph.nt"), spill.work, buffer, "graph")?;
+    crate::journal::end("sort graph");
+    crate::journal::line(&format!("graph: {} triples", graph.lines));
+    crate::report::line(&format!("  Generated {} RDF triples", graph.lines));
+    crate::report::blank();
+    if c_count > 0 {
+        crate::report::line(&format!("  C prepass (derived from the tree's own #defines): {} loop macros, {} erased macros, {} statement macros with no definition", macro_lists.loop_macros.len(), macro_lists.erased.len(), unresolved_macro_statements));
+        crate::report::blank();
+    }
+    crate::journal::begin("sort complexity");
+    let complexity = sp::sort(csink, &spill.work.join("complexity.nt"), spill.work, buffer, "complexity.nt")?;
+    crate::journal::end("sort complexity");
+
+    let (ontosys_commit, ontosys_dirty) = tool_commit();
+    let build_facts = crate::graph::build_node::BuildFacts {
+        commit: plan.commit.clone(),
+        working_tree_dirty: plan.dirty,
+        ontosys_version: env!("CARGO_PKG_VERSION").to_string(),
+        ontosys_commit: ontosys_commit.to_string(),
+        ontosys_dirty,
+        languages: target_languages.iter().map(|l| l.name().to_string()).collect(),
+        files_read: inputs_manifest_text.lines().count(),
+        files_parsed: parsed_count + c_count,
+        files_failed: errors,
+        not_read: unparsed.clone(),
+        c_parse_error_nodes: (c_count > 0).then_some(c_errors),
+        inputs_sha256: sha256_hex(inputs_manifest_text.as_bytes()),
+        graph_sha256: graph.sha256.clone(),
+        complexity_sha256: complexity.sha256.clone(),
+        catalog_version: catalog.version.clone(),
+        redact_emails: plan.redact_emails,
+    };
+    let build_text = complexity::output::canonical("build.nt", build_facts.to_triples(project_id))?;
+    fs::write(spill.work.join("build.nt"), &build_text)?;
+    crate::journal::begin("closure");
+    let closure = ClosureMeta::from(crate::closure::check_files(&[&spill.work.join("graph.nt"), &spill.work.join("complexity.nt"), &spill.work.join("build.nt")])?);
+    crate::journal::end("closure");
+    let meta = BuildMetadata {
+        phases_ms: Vec::new(),
+        slowest_functions: Vec::new(),
+        ontosys_version: env!("CARGO_PKG_VERSION"),
+        ontosys_commit,
+        ontosys_dirty,
+        redact_emails: plan.redact_emails,
+        timestamp: String::new(),
+        git_head: plan.commit.clone(),
+        git_dirty: plan.dirty,
+        project: project_id.to_string(),
+        c_files: c_count,
+        c_functions,
+        c_parse_error_nodes: c_errors,
+        c_error_files,
+        complexity: ComplexityMeta {
+            hash_skipped_invalid_utf8: hash_skipped,
+            catalog_version: catalog.version.clone(),
+            overlay_version: catalog.overlay_version.clone(),
+            overlay_sha256,
+            claims_sha256,
+            timings_ms: std::collections::BTreeMap::from([
+                ("parse", parse_ms),
+                ("tier_a", tier_a_ms),
+                ("tier_b", tier_b_ms),
+                ("tier_c", tier_c_ms),
+            ]),
+            call_edges,
+            by_basis,
+            by_reason,
+            by_assumption,
+            claims: claim_stats,
+            findings_by_kind,
+            unlock,
+            loops_by_class,
+            tier_a: {
+                let mut m: std::collections::BTreeMap<&'static str, complexity::join::AttachStats> =
+                    tier_a_stats.into_iter().map(|(g, st)| (g.name(), st)).collect();
+                if c_count > 0 {
+                    m.insert(
+                        complexity::Grammar::C.name(),
+                        complexity::join::AttachStats { analysed: c_functions, attached: c_functions, error_nodes: c_errors, ..Default::default() },
+                    );
+                }
+                m
+            },
+        },
+        prepass: (c_count > 0).then(|| PrepassMeta {
+            loop_macros: macro_lists.loop_macros.iter().cloned().collect(),
+            short_loop_macros: macro_lists.short_loop_macros.iter().cloned().collect(),
+            erased_macro_count: macro_lists.erased.len(),
+            defined_macro_count: macro_lists.defined.len(),
+            unresolved_macro_statements,
+        }),
+        files_processed: parsed_count,
+        files_failed: errors,
+        triples_generated: graph.lines,
+        closure,
+        ntriples_checked: true,
+        graph_sha256: graph.sha256.clone(),
+        complexity_method: "ontosys-complexity/v1",
+        complexity_sha256: complexity.sha256.clone(),
+        inputs_sha256: sha256_hex(inputs_manifest_text.as_bytes()),
+        languages: target_languages.iter().map(|l| l.name().to_string()).collect(),
+        unparsed_by_extension: unparsed,
+        docs_extracted: None,
+        doc_comments_count: None,
+        regular_comments_count: None,
+        todo_count: None,
+        narratives: None,
+        narratives_sha256: None,
+        memory: None,
+    };
+    Ok(Some(BuiltOnDisk { graph, complexity, inputs_manifest: inputs_manifest_text, macro_lists, meta }))
 }
 
 /// Write `built` to `data_path`, with what only a repository on disk gives:
@@ -879,10 +1489,7 @@ fn write_build(git_root: &Path, data_path: &Path, plan: &Plan, options: &BuildOp
 
     // The build as a node of its own: only what the inputs decide.
     fs::write(data_path.join("build.nt"), &built.build_nt)?;
-    let closure = &built.meta.closure;
-    if closure.island_nodes > 0 {
-        warn(&format!("{} nodes are not connected to the project (build-meta.json: closure)", closure.island_nodes));
-    }
+    warn_islands(&built.meta.closure);
     // The commit's narratives, beside the graph; a build that reads none
     // leaves none from an earlier build, which would describe another graph.
     let narratives_path = data_path.join("narratives.jsonl");
@@ -945,26 +1552,10 @@ fn write_build(git_root: &Path, data_path: &Path, plan: &Plan, options: &BuildOp
     )?;
     // The vocabulary every term in this build's output is declared in: the
     // language-neutral terms, C's, the structure terms of the rest, and the
-    // narratives' terms.
-    for (file, text) in crate::ontology::ONTOLOGY_FILES {
-        fs::write(data_path.join(file), text)?;
-    }
-    // The C parse input in full: which macros the tree's own #defines made
-    // loop headers or erased (mostly include guards, hence not in build-meta).
-    let prepass_path = data_path.join("prepass.json");
-    if !has_c {
-        let _ = fs::remove_file(&prepass_path);
-    } else {
-        let macro_lists = &built.macro_lists;
-        fs::write(
-            &prepass_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "loop_macros": macro_lists.loop_macros,
-                "short_loop_macros": macro_lists.short_loop_macros,
-                "erased_macros": macro_lists.erased,
-            }))?,
-        )?;
-    }
+    // narratives' terms. The C parse input in full: which macros the tree's
+    // own #defines made loop headers or erased (mostly include guards, hence
+    // not in build-meta).
+    write_vocabulary_and_prepass(data_path, has_c, &built.macro_lists)?;
 
     crate::report::blank();
     crate::journal::line("build complete");
@@ -1019,6 +1610,14 @@ impl<'a> Files<'a> {
                 .get(rel)
                 .map(|b| Cow::Borrowed(*b))
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, format!("{rel}: not among the files"))),
+        }
+    }
+
+    /// One file's size in bytes; 0 when it cannot be read.
+    fn size(&self, rel: &str) -> u64 {
+        match &self.source {
+            Source::Disk(root) => fs::metadata(root.join(rel)).map_or(0, |m| m.len()),
+            Source::Memory(files) => files.get(rel).map_or(0, |b| b.len() as u64),
         }
     }
 
@@ -1159,6 +1758,119 @@ fn git_state(root: &Path) -> (Option<String>, Option<bool>) {
     (Some(head), dirty)
 }
 
+/// The C files read and parsed, sorted by path, the macros the tree's own
+/// `#define`s make loop headers or erase, and how many statement macros have
+/// no definition. Every file is read once, the macros derived from all of them
+/// (never from a shipped list), then each file parsed with them. A file that is
+/// not valid UTF-8 is parsed from a lossy decode, which is not its bytes: such
+/// files get no definition hashes.
+fn parse_c(files: &Files, c_paths: &[String], bar: &crate::report::Step) -> (Vec<CFile>, lang_c::prepass::MacroLists, usize) {
+    let (c_sources, c_exact): (Vec<(String, String)>, Vec<bool>) = c_paths
+        .par_iter()
+        .map(|rel| {
+            let bytes = files.read(rel).unwrap_or_default();
+            let exact = std::str::from_utf8(&bytes).is_ok();
+            let raw = String::from_utf8_lossy(&bytes).into_owned();
+            ((rel.clone(), raw), exact)
+        })
+        .unzip();
+    let macro_lists = lang_c::prepass::derive_macros(&c_sources);
+    let unresolved_macro_statements: usize = c_sources
+        .par_iter()
+        .map(|(_, raw)| lang_c::prepass::unresolved_macro_statements(raw, &macro_lists.defined))
+        .sum();
+    let mut c_files: Vec<CFile> = c_sources
+        .par_iter()
+        .zip(c_exact.par_iter())
+        .map_init(lang_c::new_parser, |parser, ((rel, raw), exact)| {
+            let f = lang_c::extract_with(parser, rel, raw, Some(&macro_lists), *exact);
+            bar.inc(1);
+            f
+        })
+        .collect();
+    c_files.sort_by(|a, b| a.path.cmp(&b.path));
+    (c_files, macro_lists, unresolved_macro_statements)
+}
+
+/// What a build reads besides the sources it parses, and what it passes over.
+struct Inputs {
+    /// The Markdown files among the inputs.
+    md_files: Vec<String>,
+    go_modules: complexity::go_calls::GoModules,
+    js_packages: Vec<complexity::js_calls::JsPackage>,
+    rs_crates: Vec<complexity::rs_calls::RsCrate>,
+    /// Every file read, hashed (`inputs.sha256`).
+    inputs_manifest_text: String,
+    /// The files passed over, counted by extension.
+    unparsed: std::collections::BTreeMap<String, usize>,
+}
+
+/// Every file this build reads, and every file it passes over by extension.
+fn inputs_of(
+    files: &Files,
+    plan: &Plan,
+    sources: &[String],
+    c_paths: &[String],
+    cpp_headers: &[String],
+    read_extensions: &std::collections::HashSet<&str>,
+) -> anyhow::Result<Inputs> {
+    let md_files = if plan.extract_docs { files.with_extension(|ext| ext.eq_ignore_ascii_case("md")) } else { Vec::new() };
+    let has_extension = |exts: &[&str]| sources.iter().any(|f| Path::new(f).extension().and_then(|x| x.to_str()).is_some_and(|x| exts.contains(&x)));
+    // The folder a file is in, from the root ("" at the root).
+    let dir_of = |rel: &str| rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    // Go: what an import path means comes from the repository's go.mod files,
+    // so they are inputs of the build like the sources.
+    let go_mod_paths: Vec<String> = if has_extension(&["go"]) { files.named("go.mod") } else { Vec::new() };
+    let go_modules = complexity::go_calls::GoModules::new(
+        go_mod_paths
+            .iter()
+            .filter_map(|rel| complexity::go_calls::GoModules::from_go_mod(&dir_of(rel), &files.text(rel)?))
+            .collect(),
+    );
+    // JavaScript and TypeScript: a bare import names a package the repository
+    // holds through its package.json, so those are inputs too.
+    let package_json_paths: Vec<String> = if has_extension(&["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]) {
+        files.named("package.json")
+    } else {
+        Vec::new()
+    };
+    let js_packages: Vec<complexity::js_calls::JsPackage> = {
+        let mut v: Vec<complexity::js_calls::JsPackage> = package_json_paths
+            .iter()
+            .filter_map(|rel| complexity::js_calls::JsPackage::from_json(&dir_of(rel), &files.text(rel)?))
+            .collect();
+        // Two packages of one name are no name to import by.
+        let names: Vec<String> = v.iter().map(|p| p.name.clone()).collect();
+        v.retain(|p| names.iter().filter(|n| **n == p.name).count() == 1);
+        v
+    };
+    // Rust: a crate's name and roots come from its Cargo.toml, so those are inputs too.
+    let rust_rel: Vec<String> = sources.iter().filter(|f| Path::new(f).extension().is_some_and(|x| x == "rs")).cloned().collect();
+    let cargo_toml_paths: Vec<String> = if rust_rel.is_empty() { Vec::new() } else { files.named("Cargo.toml") };
+    let rs_crates: Vec<complexity::rs_calls::RsCrate> = cargo_toml_paths
+        .iter()
+        .filter_map(|rel| complexity::rs_calls::RsCrate::from_cargo_toml(&dir_of(rel), &files.text(rel)?, &rust_rel))
+        .collect();
+    let read_inputs: Vec<String> = sources
+        .iter()
+        .chain(c_paths)
+        .chain(&md_files)
+        .chain(&go_mod_paths)
+        .chain(&package_json_paths)
+        .chain(&cargo_toml_paths)
+        .cloned()
+        .collect();
+    let inputs_manifest_text = inputs_manifest(files, &read_inputs)?;
+    let mut unparsed = unparsed_by_extension(files, |ext| {
+        read_extensions.contains(ext) || (plan.extract_docs && ext.eq_ignore_ascii_case("md"))
+    });
+    if !cpp_headers.is_empty() {
+        unparsed.insert(".h (c++)".to_string(), cpp_headers.len());
+    }
+
+    Ok(Inputs { md_files, go_modules, js_packages, rs_crates, inputs_manifest_text, unparsed })
+}
+
 fn process_file(
     parser: &MultiLanguageParser,
     files: &Files,
@@ -1246,6 +1958,18 @@ struct BuildMetadata {
     /// and V1–V4 completed before it was.
     #[serde(skip_serializing_if = "Option::is_none")]
     narratives_sha256: Option<String>,
+    /// A build that wrote to disk as it built: its budget, the limit found and
+    /// the most memory the process held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory: Option<MemoryMeta>,
+}
+
+/// The memory a build that wrote to disk worked in.
+#[derive(serde::Serialize)]
+struct MemoryMeta {
+    budget: crate::memory::Budget,
+    /// The most the process held (resident), in MiB.
+    peak_mb: u64,
 }
 
 #[derive(serde::Serialize)]
@@ -1442,21 +2166,26 @@ fn extract_label(uri: &str) -> String {
 
 /// `triples` with every email address in a literal replaced by `<email>`.
 fn redact_triples(triples: TripleSet) -> TripleSet {
+    triples.into_iter().map(redact_triple).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn redact_triples_for_test(triples: TripleSet) -> TripleSet {
+    redact_triples(triples)
+}
+
+/// `t` with every email address in its literal replaced by `<email>`.
+pub(crate) fn redact_triple(mut t: crate::ontology::Triple) -> crate::ontology::Triple {
     use crate::ontology::redact::emails;
     use crate::ontology::{Literal, Term};
-    triples
-        .into_iter()
-        .map(|mut t| {
-            if let Term::Literal(l) = &mut t.object {
-                *l = match std::mem::replace(l, Literal::string("")) {
-                    Literal::String(v) => Literal::String(emails(&v)),
-                    Literal::LangString { value, lang } => Literal::LangString { value: emails(&value), lang },
-                    Literal::Typed { value, datatype } => Literal::Typed { value: emails(&value), datatype },
-                };
-            }
-            t
-        })
-        .collect()
+    if let Term::Literal(l) = &mut t.object {
+        *l = match std::mem::replace(l, Literal::string("")) {
+            Literal::String(v) => Literal::String(emails(&v)),
+            Literal::LangString { value, lang } => Literal::LangString { value: emails(&value), lang },
+            Literal::Typed { value, datatype } => Literal::Typed { value: emails(&value), datatype },
+        };
+    }
+    t
 }
 
 /// `v` with every email address in any string replaced by `<email>`, but
@@ -1634,6 +2363,135 @@ mod tests {
         for f in ["node_modules", "vendor/example.org", "only.h"] {
             assert!(!out.graph_nt.contains(f), "{f}");
         }
+    }
+
+    /// A small repository with no C, its own cost catalog overlay and
+    /// complexity claims, and addresses in its texts.
+    const OWN: &[(&str, &[u8])] = &[
+        ("orders.py", b"def contains(items, value):\n    \"\"\"Ask a@b.io.\"\"\"\n    for item in items:\n        if item == value:\n            return True\n    return False\n\n\ndef common(a, b):\n    return [x for x in a if contains(b, x)]\n"),
+        ("mail.py", b"def mail():\n    return 'c@d.io'\n\n\nclass Box:\n    size: int = 0\n"),
+        ("web/app.ts", b"export function twice(n: number): number {\n  return n * 2;\n}\n"),
+        // a finding, and two functions on one line the graph declares once
+        ("seen.py", b"def f(xs):\n    seen = []\n    for x in xs:\n        if x in seen:\n            pass\n"),
+        ("web/min.js", b"function f(){return 1}function f(){return 2}\n"),
+        // an estimate with a blocker (a call through a value it cannot follow)
+        ("go.mod", b"module example.com/m\n\ngo 1.22\n"),
+        ("main.go", b"package main\n\nimport \"strings\"\n\nfunc f(xs []string) {\n\tfor _, x := range xs {\n\t\tstrings.ToUpper(x)\n\t}\n}\n"),
+        (".ontosys/cost-catalog.ttl", b"@prefix code: <https://ontosys.io/ns/code#> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n<urn:x> owl:versionInfo \"mine 1\" .\n[] a code:CostEntry ; code:language \"python\" ; code:operation \"contains\" ; code:worstClass code:ON ; code:sizeOf \"arg1\" ; code:source \"read\" .\n"),
+        (".ontosys/claims/complexity.ttl", b"@prefix code: <https://ontosys.io/ns/code#> .\n[] a code:Claim ; code:about <http://example.org/data/project/project/file/orders.py/fn/contains> ; code:madeAgainst \"0000000000000000000000000000000000000000000000000000000000000000\" ;\n  code:upperClass code:ON ; code:lowerClass code:O1 ; code:sizeMeaning \"n = len(items)\" ;\n  code:madeBy \"a reader\" ; code:madeAt \"2026-12-26\" .\n"),
+    ];
+
+    /// A graph with nodes the project does not reach is warned of; a closed one is not.
+    #[test]
+    fn islands_are_warned_of() {
+        let open = ClosureMeta::from(crate::closure::check(&["<http://e/a> <http://e/b> <http://e/c> .\n"]));
+        assert!(open.island_nodes > 0);
+        warn_islands(&open);
+        warn_islands(&ClosureMeta::from(crate::closure::check(&[""])));
+    }
+
+    /// The sizes that make every step go a piece at a time: one file a batch,
+    /// one record a sorted run, one function a batch of estimates.
+    const SMALLEST: Tuning = Tuning { batch_bytes: 1, sort_buffer: 1, functions_per_batch: 1 };
+
+    fn no_budget() -> crate::memory::Budget {
+        crate::memory::Budget { bytes: None, limit: None, given: false }
+    }
+
+    /// Written to disk as it builds, a build gives the bytes the build in
+    /// memory gives, however small its batches and its sort.
+    #[test]
+    fn a_build_written_to_disk_is_the_build_in_memory() {
+        for tree in [TREE, OWN] {
+            let options = FilesOptions::default();
+            let in_memory = from_files(tree, &options).unwrap();
+            for tuning in [SMALLEST, Tuning::of(&no_budget())] {
+                let dir = tempfile::tempdir().unwrap();
+                let written = files_to_dir(tree, &options, dir.path(), no_budget(), tuning).unwrap();
+                for ((name, text), (written_name, path)) in in_memory.files().into_iter().zip(&written.files) {
+                    assert_eq!(name, *written_name);
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), text, "{name} with {tuning:?}");
+                }
+                assert_eq!((written.graph_triples, written.complexity_triples), (in_memory.graph_nt.lines().count(), in_memory.complexity_nt.lines().count()));
+                let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+                assert_eq!(left.len(), 3, "the build's own folder is gone: {left:?}");
+            }
+        }
+        assert!(from_files(OWN, &FilesOptions::default()).unwrap().graph_nt.contains("Ask <email>."), "a line redaction changes");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".ontosys-build")).unwrap();
+        std::fs::write(dir.path().join(".ontosys-build/graph.records"), "left by a build that was killed").unwrap();
+        let written = from_files_to_dir(TREE, &FilesOptions::default(), dir.path()).unwrap();
+        assert!(!dir.path().join(".ontosys-build").exists(), "a work folder left behind is replaced, then removed");
+        assert_eq!(std::fs::read_to_string(&written.files[0].1).unwrap(), from_files(TREE, &FilesOptions::default()).unwrap().graph_nt);
+        assert!(written.budget.bytes.is_some() && written.peak_mb > 0, "{written:?}");
+    }
+
+    /// Over its budget a build stops after the step that went over, says so,
+    /// and leaves nothing behind; a tree with nothing to read is refused as
+    /// `from_files` refuses it.
+    #[test]
+    fn over_its_budget_a_build_stops_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let one_byte = crate::memory::Budget { bytes: Some(1), limit: None, given: true };
+        let err = files_to_dir(TREE, &FilesOptions::default(), dir.path(), one_byte, SMALLEST).unwrap_err().to_string();
+        assert!(err.starts_with("memory budget exceeded after batch 1 of "), "{err}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no file and no work folder left");
+        let given = FilesOptions { memory_budget_mb: Some(0), ..FilesOptions::default() };
+        assert!(from_files_to_dir(TREE, &given, dir.path()).unwrap_err().to_string().contains("(given)"));
+        let err = files_to_dir(&[("notes.txt", b"x")], &FilesOptions::default(), dir.path(), no_budget(), SMALLEST).unwrap_err().to_string();
+        assert_eq!(err, "no source file of the languages read (Rust, Python, TypeScript, JavaScript, Go)");
+        let in_file = dir.path().join("a-file");
+        std::fs::write(&in_file, "").unwrap();
+        assert!(files_to_dir(TREE, &FilesOptions::default(), &in_file, no_budget(), SMALLEST).is_err(), "no folder to work in");
+    }
+
+    /// `ontosys build --spill` writes the files the build in memory writes,
+    /// the same bytes, removes what only that build writes, and says the
+    /// memory it worked in.
+    #[test]
+    fn build_with_spill_writes_the_files_the_build_in_memory_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for (name, bytes) in TREE {
+            let p = root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        }
+        super::super::init::run(root, false).unwrap();
+        let data = root.join(".ontosys/data");
+        let read = |name: &str| std::fs::read_to_string(data.join(name)).unwrap();
+        let in_memory: Vec<String> = ["graph.nt", "complexity.nt", "build.nt", "inputs.sha256"].iter().map(|n| read(n)).collect();
+        assert!(data.join("graph.ttl").exists() && data.join("docs.json").exists());
+        let mut options = BuildOptions::default();
+        options.spill = true;
+        options.memory_budget_mb = Some(1 << 20);
+        run_with(root, None, 2, &options).unwrap();
+        for (name, before) in ["graph.nt", "complexity.nt", "build.nt", "inputs.sha256"].iter().zip(&in_memory) {
+            assert_eq!(&read(name), before, "{name}");
+        }
+        for gone in ["graph.ttl", "graph.json", "docs.json"] {
+            assert!(!data.join(gone).exists(), "{gone}");
+        }
+        let meta: serde_json::Value = serde_json::from_str(&read("build-meta.json")).unwrap();
+        assert_eq!(meta["memory"]["budget"]["bytes"], 1u64 << 40);
+        assert_eq!(meta["memory"]["budget"]["given"], true);
+        assert!(meta["closure"].is_object() && data.join("prepass.json").exists());
+        assert!(!root.join(".ontosys/cache/build").exists(), "the work folder is gone");
+        // Again, with nothing to remove from an earlier build.
+        run_with(root, None, 2, &options).unwrap();
+        options.narratives = true;
+        let err = run_with(root, None, 2, &options).unwrap_err().to_string();
+        assert!(err.contains("cannot be given with --spill"), "{err}");
+        // A repository with no source file builds nothing, spilled or not.
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::create_dir(empty.path().join(".git")).unwrap();
+        std::fs::write(empty.path().join("notes.txt"), "notes\n").unwrap();
+        super::super::init::run(empty.path(), false).unwrap();
+        options.narratives = false;
+        run_with(empty.path(), None, 2, &options).unwrap();
+        assert!(!empty.path().join(".ontosys/data/graph.nt").exists());
     }
 
     /// A repository with no file of a language read builds nothing and
