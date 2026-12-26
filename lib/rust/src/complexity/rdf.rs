@@ -63,7 +63,7 @@ pub fn tier_b_triples(
         .iter()
         .map(|c| super::tier_b::cycle_iri(project, m, c))
         .collect();
-    for (f, b) in m.fns.iter().zip(tb) {
+    for (i, (f, b)) in m.fns.iter().zip(tb).enumerate() {
         let s = &f.iri;
         out.add(Triple::type_of(s.clone(), OC.iri("AnalysedFunction")));
         out.add(Triple::new(s.clone(), OC.iri("fanIn"), int(b.fan_in)));
@@ -87,11 +87,11 @@ pub fn tier_b_triples(
                 cycle_iris[k].clone(),
             ));
         }
-        if f.defs.len() > 1 {
+        if m.def_count(i) > 1 {
             out.add(Triple::new(
                 s.clone(),
                 OC.iri("definitionCount"),
-                int(f.defs.len()),
+                int(m.def_count(i)),
             ));
         }
     }
@@ -188,7 +188,7 @@ pub fn tier_c_triples_of(
             }
         }
         let mut n = 0;
-        for d in &f.defs {
+        for d in m.defs(i).iter() {
             for l in &d.loops {
                 n += 1;
                 let li = Iri::new(format!("{}/loop/{n}", fi.as_str()));
@@ -467,8 +467,9 @@ mod tests {
         let found = m
             .fns
             .iter()
-            .map(|f| {
-                f.defs
+            .enumerate()
+            .map(|(i, f)| {
+                m.defs(i)
                     .iter()
                     .flat_map(|d| findings::findings(d, &d.evidence, &cat, f.grammar, &f.name))
                     .collect()

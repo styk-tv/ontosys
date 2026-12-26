@@ -708,11 +708,11 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
     }
     let (tier_b, call_cycles) = complexity::tier_b::tier_b(&model);
     let tier_b_ms = tier_b_started.elapsed().as_millis() as u64;
-    let call_edges: usize = model.fns.iter().flat_map(|f| &f.defs).map(|d| d.targets.len()).sum();
+    let call_edges: usize = (0..model.fns.len()).map(|i| model.defs(i).iter().map(|d| d.targets.len()).sum::<usize>()).sum();
     let tier_c_started = crate::clock::Instant::now();
     let mut loops_by_class: std::collections::BTreeMap<complexity::loops::BoundClass, usize> = std::collections::BTreeMap::new();
-    for f in &model.fns {
-        for d in &f.defs {
+    for i in 0..model.fns.len() {
+        for d in model.defs(i).iter() {
             for l in &d.loops {
                 *loops_by_class.entry(l.class).or_default() += 1;
             }
@@ -724,7 +724,8 @@ fn build_files(files: &Files, plan: &Plan) -> anyhow::Result<Option<Built>> {
     let findings: Vec<Vec<complexity::findings::Finding>> = model
         .fns
         .iter()
-        .map(|f| f.defs.iter().flat_map(|d| complexity::findings::findings(d, &d.evidence, &catalog, f.grammar, &f.name)).collect())
+        .enumerate()
+        .map(|(i, f)| model.defs(i).iter().flat_map(|d| complexity::findings::findings(d, &d.evidence, &catalog, f.grammar, &f.name)).collect())
         .collect();
     complexity::rdf::tier_c_triples(&model, &estimates, &findings, &catalog.version, &mut complexity_triples);
     let tier_c_ms = tier_c_started.elapsed().as_millis() as u64;
@@ -1015,7 +1016,9 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     let (mut parsed_count, mut errors) = (0usize, 0usize);
     let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
     let (mut go_scopes, mut py_scopes, mut js_scopes, mut rs_scopes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut attached = Vec::new();
+    // Each attached function's definition goes to disk with its batch; what the resolvers read of the function stays.
+    let mut facts = complexity::store::Writer::create(spill.work.join("facts.records"))?;
+    let mut attached: Vec<complexity::model::Attached> = Vec::new();
     let mut tier_a_stats = std::collections::BTreeMap::new();
     let mut unattached_names: std::collections::BTreeSet<(complexity::Grammar, String)> = std::collections::BTreeSet::new();
     let mut tier_a_ms = 0u64;
@@ -1087,13 +1090,15 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
             complexity::rdf::tier_a_triples(iri, &facts.tier_a, facts.definition_sha256.as_deref(), &mut tier_a);
         }
         sp::graph(tier_a, &mut gsink, redact, None)?;
-        attached.extend(here);
+        for (iri, f) in here {
+            attached.push(complexity::model::Attached::written(iri, f, &mut facts)?);
+        }
         tier_a_ms += started.elapsed().as_millis() as u64;
         budget.check(&format!("batch {} of {} ({} files)", b + 1, all.len(), batch.len()))?;
     }
     drop(builder);
     crate::journal::line(&format!(
-        "held across batches: {} attached functions, {} scopes, {} unattached names, and {} rows of the member view on disk; the IRIs definitions claimed {}",
+        "held across batches: {} attached functions (their definitions on disk), {} scopes, {} unattached names, and {} rows of the member view on disk; the IRIs definitions claimed {}",
         attached.len(),
         go_scopes.len() + py_scopes.len() + js_scopes.len() + rs_scopes.len(),
         unattached_names.len(),
@@ -1101,7 +1106,8 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
         if apart { "were forgotten after each batch" } else { "were kept: two files read as one name, or one as another's folder" }
     ));
     // As `attach` orders what it attached, over all files.
-    attached.sort_by(|a: &(crate::ontology::Iri, complexity::scan::FunctionFacts), b| a.0.as_str().cmp(b.0.as_str()));
+    attached.sort_by(|a, b| a.iri().cmp(b.iri()));
+    let facts = facts.finish()?;
     for (grammar, errors) in scan_errors {
         tier_a_stats.entry(grammar).or_default().error_nodes += errors;
     }
@@ -1155,7 +1161,8 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
         }
         None => complexity::model::Model::default(),
     };
-    complexity::model::model_add_scanned_all(&mut model, attached, &unattached_names, &go_modules, &py_files, &js_files, &rs_files);
+    let store = spill.work.join("model.records");
+    complexity::model::model_add_scanned_on_disk(&mut model, attached, facts, store, &unattached_names, &go_modules, &py_files, &js_files, &rs_files)?;
     drop(unattached_names);
     budget.check("the call model")?;
     crate::journal::begin("links and members");
@@ -1207,11 +1214,11 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     }
     let (tier_b, call_cycles) = complexity::tier_b::tier_b(&model);
     let tier_b_ms = tier_b_started.elapsed().as_millis() as u64;
-    let call_edges: usize = model.fns.iter().flat_map(|f| &f.defs).map(|d| d.targets.len()).sum();
+    let call_edges: usize = (0..model.fns.len()).map(|i| model.defs(i).iter().map(|d| d.targets.len()).sum::<usize>()).sum();
     let tier_c_started = crate::clock::Instant::now();
     let mut loops_by_class: std::collections::BTreeMap<complexity::loops::BoundClass, usize> = std::collections::BTreeMap::new();
-    for f in &model.fns {
-        for d in &f.defs {
+    for i in 0..model.fns.len() {
+        for d in model.defs(i).iter() {
             for l in &d.loops {
                 *loops_by_class.entry(l.class).or_default() += 1;
             }
@@ -1229,9 +1236,12 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     let mut from = 0;
     while from < n {
         let range = from..(from + tuning.functions_per_batch).min(n);
-        let findings: Vec<Vec<complexity::findings::Finding>> = model.fns[range.clone()]
-            .iter()
-            .map(|f| f.defs.iter().flat_map(|d| complexity::findings::findings(d, &d.evidence, &catalog, f.grammar, &f.name)).collect())
+        let findings: Vec<Vec<complexity::findings::Finding>> = range
+            .clone()
+            .map(|i| {
+                let f = &model.fns[i];
+                model.defs(i).iter().flat_map(|d| complexity::findings::findings(d, &d.evidence, &catalog, f.grammar, &f.name)).collect()
+            })
             .collect();
         for fd in findings.iter().flatten() {
             *findings_by_kind.entry(fd.kind).or_default() += 1;
@@ -1275,6 +1285,8 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     }
     let hash_skipped = c_files.iter().filter(|f| f.hash_skipped).count();
     let c_count = c_files.len();
+    // A definition that could not be read was read as none: nothing made from the model is the build's.
+    model.disk_error()?;
     drop((estimates, model, call_cycles, c_index, c_files));
     crate::journal::end("complexity");
 

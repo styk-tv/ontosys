@@ -26,10 +26,11 @@ pub fn tier_b(m: &Model) -> (Vec<TierB>, Vec<Vec<usize>>) {
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut self_call = vec![false; n];
     let mut indirect = vec![false; n];
-    for (i, f) in m.fns.iter().enumerate() {
+    for i in 0..n {
+        let defs = m.defs(i);
         let mut callees = BTreeSet::new();
         let mut external = BTreeSet::new();
-        for d in &f.defs {
+        for d in defs.iter() {
             for (site, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 match t {
                     Target::Repo(j) if *j == i => self_call[i] = true,
@@ -84,7 +85,7 @@ pub fn tier_b(m: &Model) -> (Vec<TierB>, Vec<Vec<usize>>) {
         }
         let mut depth = 0u32;
         let mut known = true;
-        'defs: for d in &m.fns[i].defs {
+        'defs: for d in m.defs(i).iter() {
             depth = depth.max(d.tier_a.max_loop_nesting);
             for (site, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 let k = site.loop_path.len() as u32;

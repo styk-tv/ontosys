@@ -6,8 +6,10 @@
 
 use super::engine::{CallKind, TierA};
 use super::scan::FunctionFacts;
+use super::store::{At, Reader, Span, Store, Writer};
 use super::Grammar;
 use crate::ontology::Iri;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// What a call site resolves to.
@@ -48,7 +50,8 @@ pub struct FnRec {
     pub name: String,
     pub file: String,
     pub grammar: Grammar,
-    pub defs: Vec<DefRec>,
+    /// The definitions, when the model holds them: read them with [`Model::defs`].
+    defs: Vec<DefRec>,
 }
 
 #[derive(Debug, Default)]
@@ -58,11 +61,67 @@ pub struct Model {
     /// C: the resolution the model's C targets come from, for calls the
     /// estimates find inside macro bodies.
     pub c_calls: Option<std::sync::Arc<crate::lang_c::rdf::CCalls>>,
+    /// The definitions of the functions from `from` on, on disk (a build in a
+    /// memory budget).
+    disk: Option<Store>,
 }
 
 impl Model {
     pub fn index_of(&self, iri: &str) -> Option<usize> {
         self.by_iri.get(iri).copied()
+    }
+
+    /// The definitions of the `i`th function: held, or read from disk.
+    pub fn defs(&self, i: usize) -> Cow<'_, [DefRec]> {
+        match &self.disk {
+            Some(s) if i >= s.from => Cow::Owned(s.get(i - s.from)),
+            _ => Cow::Borrowed(&self.fns[i].defs),
+        }
+    }
+
+    /// How many definitions the `i`th function has.
+    pub fn def_count(&self, i: usize) -> usize {
+        match &self.disk {
+            Some(s) if i >= s.from => s.at[i - s.from].defs,
+            _ => self.fns[i].defs.len(),
+        }
+    }
+
+    /// Every definition of the `i`th function is a stub.
+    pub fn all_stub(&self, i: usize) -> bool {
+        match &self.disk {
+            Some(s) if i >= s.from => s.at[i - s.from].stub,
+            _ => self.fns[i].defs.iter().all(|d| d.stub),
+        }
+    }
+
+    /// Some definition of the `i`th function is deferred (a generator or an
+    /// async function).
+    pub fn any_deferred(&self, i: usize) -> bool {
+        match &self.disk {
+            Some(s) if i >= s.from => s.at[i - s.from].deferred,
+            _ => self.fns[i].defs.iter().any(|d| d.tier_a.deferred),
+        }
+    }
+
+    /// Whether every definition read from disk was read: one that was not was
+    /// given as none, so what was made from it is not the build's.
+    pub(crate) fn disk_error(&self) -> anyhow::Result<()> {
+        match self.disk.as_ref().and_then(Store::error) {
+            Some(e) => Err(anyhow::anyhow!("the definitions on disk: {e}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Add a function without its definitions, or find the one of that IRI.
+    fn add_head(&mut self, iri: Iri, name: String, file: String, grammar: Grammar) -> usize {
+        if let Some(&i) = self.by_iri.get(iri.as_str()) {
+            return i;
+        }
+        let i = self.fns.len();
+        self.by_iri.insert(iri.as_str().to_string(), i);
+        self.fns.push(FnRec { iri, name, file, grammar, defs: Vec::new() });
+        i
     }
 
     /// Add a definition, merging into an existing function of the same IRI.
@@ -224,6 +283,121 @@ pub fn model_add_scanned_py(
     model_add_scanned_all(m, attached, unattached, modules, py_files, &super::js_calls::JsFiles::default(), &super::rs_calls::RsFiles::default());
 }
 
+/// Where a Go function stands, for resolving its calls by Go's rules: its
+/// file's scope, its receiver, its locals and its results.
+type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>, Vec<String>);
+
+/// What a function's resolver reads of where it stands: the part its own
+/// grammar has.
+enum Stands {
+    Nowhere,
+    Go(Box<GoAt>),
+    Py(Box<super::py_scan::PyFnInfo>),
+    Js(Box<super::js_scan::JsFnInfo>),
+    Rs(Box<super::rs_scan::RsFnInfo>),
+}
+
+/// A function the scan attached, as the model takes it: its name and place,
+/// where it stands, and its definition.
+pub(crate) struct Attached {
+    iri: Iri,
+    name: String,
+    file: String,
+    grammar: Grammar,
+    stands: Stands,
+    def: Def,
+}
+
+/// A definition held, or written to disk with the one thing read of it before
+/// its calls are resolved: how many it makes.
+enum Def {
+    Held(DefRec),
+    Written { span: Span, calls: usize },
+}
+
+impl Attached {
+    fn split(iri: Iri, f: FunctionFacts) -> (Attached, DefRec) {
+        let stands = match f.grammar {
+            Grammar::Go => f.scope.map(|s| Stands::Go(Box::new((s, f.owner, f.locals, f.results)))),
+            Grammar::Python => f.py.map(|p| Stands::Py(Box::new(p))),
+            Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx => f.js.map(|j| Stands::Js(Box::new(j))),
+            Grammar::Rust => f.rs.map(|r| Stands::Rs(Box::new(r))),
+            Grammar::C => None,
+        };
+        let def = DefRec {
+            tier_a: f.tier_a,
+            loops: f.loops,
+            evidence: f.evidence,
+            definition_sha256: f.definition_sha256,
+            targets: Vec::new(),
+            stub: f.stub,
+        };
+        let calls = def.tier_a.calls.len();
+        let a = Attached {
+            iri,
+            name: f.name,
+            file: f.file,
+            grammar: f.grammar,
+            stands: stands.unwrap_or(Stands::Nowhere),
+            def: Def::Written { span: Span { offset: 0, len: 0 }, calls },
+        };
+        (a, def)
+    }
+
+    /// The scan's facts of a function, its definition held.
+    fn held(iri: Iri, f: FunctionFacts) -> Attached {
+        let (a, def) = Attached::split(iri, f);
+        Attached { def: Def::Held(def), ..a }
+    }
+
+    /// The scan's facts of a function, its definition written to `facts`.
+    pub(crate) fn written(iri: Iri, f: FunctionFacts, facts: &mut Writer) -> std::io::Result<Attached> {
+        let (a, def) = Attached::split(iri, f);
+        let span = facts.put(std::slice::from_ref(&def))?;
+        Ok(Attached { def: Def::Written { span, calls: def.tier_a.calls.len() }, ..a })
+    }
+
+    pub(crate) fn iri(&self) -> &str {
+        self.iri.as_str()
+    }
+}
+
+/// The definitions being resolved on disk: read from the scan's records, and
+/// written resolved to the model's.
+struct Resolving {
+    facts: Reader,
+    out: Writer,
+    at: Vec<At>,
+    /// The first read or write that failed.
+    error: Option<anyhow::Error>,
+}
+
+impl Resolving {
+    fn read(&mut self, spans: &[Span]) -> Vec<DefRec> {
+        let mut defs = Vec::new();
+        for span in spans {
+            match self.facts.get(*span) {
+                Ok(d) => defs.extend(d),
+                Err(e) => {
+                    self.error.get_or_insert(e);
+                }
+            }
+        }
+        defs
+    }
+
+    fn keep(&mut self, mut defs: Vec<DefRec>, targets: Vec<Vec<Target>>) {
+        for (d, t) in defs.iter_mut().zip(targets) {
+            d.targets = t;
+        }
+        let span = self.out.put(&defs).unwrap_or_else(|e| {
+            self.error.get_or_insert(e.into());
+            Span { offset: 0, len: 0 }
+        });
+        self.at.push(At::of(span, &defs));
+    }
+}
+
 /// As [`model_add_scanned_py`]; JavaScript and TypeScript calls resolve by the
 /// module system and what the source writes (see [`super::js_calls`]), which
 /// need every file's scope and the repository's packages.
@@ -236,43 +410,88 @@ pub fn model_add_scanned_all(
     js_files: &super::js_calls::JsFiles,
     rs_files: &super::rs_calls::RsFiles,
 ) {
+    let attached = attached.into_iter().map(|(iri, f)| Attached::held(iri, f)).collect();
+    add_scanned(m, attached, unattached, modules, py_files, js_files, rs_files, None);
+}
+
+/// As [`model_add_scanned_all`], each definition already written to `facts`
+/// (by [`Attached::written`]). They are read back one function at a time,
+/// resolved, and written to `store`, where [`Model::defs`] reads them; `facts`
+/// is removed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn model_add_scanned_on_disk(
+    m: &mut Model,
+    attached: Vec<Attached>,
+    facts: Reader,
+    store: std::path::PathBuf,
+    unattached: &std::collections::BTreeSet<(Grammar, String)>,
+    modules: &super::go_calls::GoModules,
+    py_files: &super::py_calls::PyFiles,
+    js_files: &super::js_calls::JsFiles,
+    rs_files: &super::rs_calls::RsFiles,
+) -> anyhow::Result<()> {
+    let from = m.fns.len();
+    let mut r = Resolving { facts, out: Writer::create(store)?, at: Vec::new(), error: None };
+    add_scanned(m, attached, unattached, modules, py_files, js_files, rs_files, Some(&mut r));
+    let Resolving { facts, out, at, error } = r;
+    drop(facts);
+    if let Some(e) = error {
+        return Err(e.context("the definitions on disk"));
+    }
+    m.disk = Some(Store::new(out.finish()?, from, at));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_scanned(
+    m: &mut Model,
+    attached: Vec<Attached>,
+    unattached: &std::collections::BTreeSet<(Grammar, String)>,
+    modules: &super::go_calls::GoModules,
+    py_files: &super::py_calls::PyFiles,
+    js_files: &super::js_calls::JsFiles,
+    rs_files: &super::rs_calls::RsFiles,
+    mut disk: Option<&mut Resolving>,
+) {
     crate::journal::begin("resolve calls");
     let unattached: std::collections::HashSet<(u8, &str)> = unattached
         .iter()
         .map(|(g, n)| (family(*g), n.as_str()))
         .collect();
     let first = m.fns.len();
-    // Where each Go function stands, for resolving its calls by Go's rules.
-    type GoAt = (std::sync::Arc<super::scan::FileScope>, Option<super::scan::Owner>, Vec<super::scan::Local>, Vec<String>);
     let mut go_at: HashMap<usize, GoAt> = HashMap::new();
     let mut py_at: HashMap<usize, super::py_scan::PyFnInfo> = HashMap::new();
     let mut js_at: HashMap<usize, super::js_scan::JsFnInfo> = HashMap::new();
     let mut rs_at: HashMap<usize, super::rs_scan::RsFnInfo> = HashMap::new();
-    for (iri, f) in attached {
-        let go = f.scope.clone().map(|s| (s, f.owner.clone(), f.locals.clone(), f.results.clone()));
-        let py = f.py.clone();
-        let js = f.js.clone();
-        let rs = f.rs.clone();
-        let def = DefRec {
-            tier_a: f.tier_a,
-            loops: f.loops,
-            evidence: f.evidence,
-            definition_sha256: f.definition_sha256,
-            targets: Vec::new(),
-            stub: f.stub,
-        };
-        let at = m.add_def(iri, &f.name, &f.file, f.grammar, def);
-        if let (Grammar::Go, Some(go)) = (f.grammar, go) {
-            go_at.entry(at).or_insert(go);
+    // Per function from `first`: the records of its definitions on disk, and the calls they make.
+    let mut written: Vec<(Vec<Span>, usize)> = Vec::new();
+    for a in attached {
+        let Attached { iri, name, file, grammar, stands, def } = a;
+        let at = m.add_head(iri, name, file, grammar);
+        match def {
+            Def::Held(d) => m.fns[at].defs.push(d),
+            Def::Written { span, calls } => {
+                if written.len() <= at - first {
+                    written.resize_with(at - first + 1, Default::default);
+                }
+                written[at - first].0.push(span);
+                written[at - first].1 += calls;
+            }
         }
-        if let (Grammar::Python, Some(py)) = (f.grammar, py) {
-            py_at.entry(at).or_insert(py);
-        }
-        if let (Grammar::JavaScript | Grammar::TypeScript | Grammar::Tsx, Some(js)) = (f.grammar, js) {
-            js_at.entry(at).or_insert(js);
-        }
-        if let (Grammar::Rust, Some(rs)) = (f.grammar, rs) {
-            rs_at.entry(at).or_insert(rs);
+        match stands {
+            Stands::Go(go) => {
+                go_at.entry(at).or_insert(*go);
+            }
+            Stands::Py(py) => {
+                py_at.entry(at).or_insert(*py);
+            }
+            Stands::Js(js) => {
+                js_at.entry(at).or_insert(*js);
+            }
+            Stands::Rs(rs) => {
+                rs_at.entry(at).or_insert(*rs);
+            }
+            Stands::Nowhere => {}
         }
     }
     let go_fns: Vec<super::go_calls::GoFn> = {
@@ -332,12 +551,12 @@ pub fn model_add_scanned_all(
     }
     // What is about to be resolved, per language: the journal's first answer to
     // "why is this slow".
-    let calls_of = |f: &FnRec| f.defs.iter().map(|d| d.tier_a.calls.len()).sum::<usize>();
+    let calls_of = |k: usize| m.fns[first + k].defs.iter().map(|d| d.tier_a.calls.len()).sum::<usize>() + written.get(k).map_or(0, |w| w.1);
     let mut per_language: std::collections::BTreeMap<&str, (usize, usize)> = std::collections::BTreeMap::new();
-    for f in &m.fns[first..] {
+    for (k, f) in m.fns[first..].iter().enumerate() {
         let e = per_language.entry(f.grammar.name()).or_default();
         e.0 += 1;
-        e.1 += calls_of(f);
+        e.1 += calls_of(k);
     }
     let (all_fns, all_calls) = per_language.values().fold((0, 0), |(a, b), (f, c)| (a + f, b + c));
     crate::journal::line(&format!(
@@ -355,13 +574,19 @@ pub fn model_add_scanned_all(
         .iter()
         .enumerate()
         .map(|(k, f)| {
-            progress.start(&f.file, &f.name, f.grammar.name(), calls_of(f));
+            progress.start(&f.file, &f.name, f.grammar.name(), calls_of(k));
             let started = crate::clock::Instant::now();
             let go_caller = go_by_idx.get(&(first + k)).copied();
             let py_caller = py_by_idx.get(&(first + k)).copied();
             let js_caller = js_by_idx.get(&(first + k)).copied();
             let rs_caller = rs_by_idx.get(&(first + k)).copied();
-            let targets: Vec<Vec<Target>> = f.defs
+            // On disk, the function's definitions are read for its calls, and written with their targets.
+            let on_disk = disk.as_deref_mut().zip(written.get(k));
+            let defs: Cow<'_, [DefRec]> = match on_disk {
+                Some((r, (spans, _))) => Cow::Owned(r.read(spans)),
+                None => Cow::Borrowed(&f.defs),
+            };
+            let targets: Vec<Vec<Target>> = defs
                 .iter()
                 .map(|d| {
                     d.tier_a
@@ -433,8 +658,14 @@ pub fn model_add_scanned_all(
                         .collect()
                 })
                 .collect();
-            progress.step(&f.file, &f.name, f.grammar.name(), calls_of(f), started.elapsed());
-            targets
+            progress.step(&f.file, &f.name, f.grammar.name(), calls_of(k), started.elapsed());
+            match disk.as_deref_mut() {
+                Some(r) if written.get(k).is_some() => {
+                    r.keep(defs.into_owned(), targets);
+                    Vec::new()
+                }
+                _ => targets,
+            }
         })
         .collect();
     progress.finish();
@@ -550,5 +781,86 @@ mod tests {
             &Target::Repo(a),
             "self-recursion resolves to itself"
         );
+    }
+
+    /// Python functions as the scan attaches them: two definitions under one IRI, a stub, a generator, calls
+    /// between them.
+    fn python_attached() -> Vec<(Iri, FunctionFacts)> {
+        let a = "def stub():\n    ...\n\ndef gen():\n    yield helper([1])\n\ndef helper(xs):\n    for x in xs:\n        stub()\n    return gen()\n\ndef helper(xs):\n    return 0\n";
+        let b = "from a import helper\n\ndef other():\n    return helper([2])\n";
+        let mut attached = Vec::new();
+        for (file, src) in [("a.py", a), ("b.py", b)] {
+            for f in scan_file(file, src.as_bytes(), Grammar::Python).0 {
+                attached.push((Iri::new(format!("urn:t:{file}/{}", f.name)), f));
+            }
+        }
+        attached
+    }
+
+    fn on_disk(dir: &std::path::Path, attached: Vec<(Iri, FunctionFacts)>) -> (Vec<Attached>, Reader) {
+        let mut w = Writer::create(dir.join("facts.records")).unwrap();
+        let on: Vec<Attached> = attached.into_iter().map(|(iri, f)| Attached::written(iri, f, &mut w).unwrap()).collect();
+        (on, w.finish().unwrap())
+    }
+
+    #[test]
+    fn a_model_on_disk_is_the_model_in_memory() {
+        let none = std::collections::BTreeSet::new();
+        let (go, py, js, rs) = (super::super::go_calls::GoModules::default(), super::super::py_calls::PyFiles::default(), super::super::js_calls::JsFiles::default(), super::super::rs_calls::RsFiles::default());
+        let mut held = Model::default();
+        model_add_scanned_all(&mut held, python_attached(), &none, &go, &py, &js, &rs);
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = Model::default();
+        let (on, facts) = on_disk(dir.path(), python_attached());
+        model_add_scanned_on_disk(&mut disk, on, facts, dir.path().join("model.records"), &none, &go, &py, &js, &rs).unwrap();
+        assert!(!dir.path().join("facts.records").exists(), "the scan's records are removed once resolved");
+        assert_eq!(held.fns.len(), 4);
+        let helper = held.index_of("urn:t:a.py/helper").unwrap();
+        assert_eq!(held.def_count(helper), 2, "two definitions, one IRI");
+        let stub = held.index_of("urn:t:a.py/stub").unwrap();
+        let gen = held.index_of("urn:t:a.py/gen").unwrap();
+        assert!(held.all_stub(stub) && !held.all_stub(helper));
+        assert!(held.any_deferred(gen) && !held.any_deferred(stub));
+        assert!(held.defs(helper)[0].targets.contains(&Target::Repo(stub)), "{:?}", held.defs(helper));
+        for i in 0..held.fns.len() {
+            assert_eq!(disk.fns[i].iri, held.fns[i].iri);
+            assert!(disk.fns[i].defs.is_empty(), "nothing is held of a function on disk");
+            assert_eq!(format!("{:?}", disk.defs(i)), format!("{:?}", held.defs(i)));
+            assert_eq!(
+                (disk.def_count(i), disk.all_stub(i), disk.any_deferred(i)),
+                (held.def_count(i), held.all_stub(i), held.any_deferred(i))
+            );
+        }
+        assert!(disk.disk_error().is_ok() && held.disk_error().is_ok());
+        // C's functions come from C's own model: one handed here brings nothing for a resolver.
+        let (iri, mut c) = python_attached().remove(0);
+        c.grammar = Grammar::C;
+        assert!(matches!(Attached::held(iri, c).stands, Stands::Nowhere));
+        // A definition that cannot be read is given as none, and the model says so.
+        disk.disk.as_mut().unwrap().at[gen].span.offset += 1 << 20;
+        assert!(disk.defs(gen).is_empty());
+        assert_eq!(disk.disk_error().unwrap_err().to_string(), "the definitions on disk: failed to fill whole buffer");
+        drop(disk);
+        assert!(!dir.path().join("model.records").exists(), "the model's records go with it");
+    }
+
+    #[test]
+    fn a_definition_that_cannot_be_read_or_written_fails_the_build() {
+        let none = std::collections::BTreeSet::new();
+        let (go, py, js, rs) = (super::super::go_calls::GoModules::default(), super::super::py_calls::PyFiles::default(), super::super::js_calls::JsFiles::default(), super::super::rs_calls::RsFiles::default());
+        let dir = tempfile::tempdir().unwrap();
+        // Read from another file than the one written.
+        let mut m = Model::default();
+        let (on, _) = on_disk(dir.path(), python_attached());
+        let empty = Writer::create(dir.path().join("empty.records")).unwrap().finish().unwrap();
+        let e = model_add_scanned_on_disk(&mut m, on, empty, dir.path().join("model.records"), &none, &go, &py, &js, &rs).unwrap_err();
+        assert_eq!(format!("{e:#}"), "the definitions on disk: failed to fill whole buffer");
+        // Written where no write can go.
+        let mut m = Model::default();
+        let (on, facts) = on_disk(dir.path(), python_attached());
+        let mut r = Resolving { facts, out: Writer::failing(dir.path().join("read-only.records")).unwrap(), at: Vec::new(), error: None };
+        add_scanned(&mut m, on, &none, &go, &py, &js, &rs, Some(&mut r));
+        assert_eq!(r.at.len(), 4, "each function keeps its place");
+        assert!(r.error.is_some());
     }
 }

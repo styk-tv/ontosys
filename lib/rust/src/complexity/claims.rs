@@ -97,8 +97,7 @@ pub fn claim_triples(claims: &[Claim], m: &Model, out: &mut TripleSet) -> ClaimS
     for c in claims {
         let found = m.index_of(&c.about);
         let current = found.is_some_and(|i| {
-            m.fns[i]
-                .defs
+            m.defs(i)
                 .iter()
                 .any(|d| d.definition_sha256.as_deref() == Some(c.made_against.as_str()))
         });

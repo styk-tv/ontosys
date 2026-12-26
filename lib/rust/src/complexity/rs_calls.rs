@@ -1341,7 +1341,7 @@ mod tests {
 
     pub(super) fn calls(m: &Model, caller: &str) -> Vec<String> {
         let i = m.index_of(&format!("urn:t:{caller}")).unwrap_or_else(|| panic!("no function {caller}"));
-        m.fns[i].defs[0].targets.iter().map(|t| show(m, t)).collect()
+        m.defs(i)[0].targets.iter().map(|t| show(m, t)).collect()
     }
 
     /// Modules that glob-import each other (`pub use crate::*` in each, the
@@ -1534,7 +1534,7 @@ mod tests {
         assert_eq!(calls(&m, "src/lib.rs#impl#0::caller"), vec!["src/lib.rs#impl#0::inner_m", "src/rt.rs#spawn"]);
         assert_eq!(calls(&m, "src/lib.rs#impl#0::inner_m"), vec!["src/lib.rs#helper"]);
         let i = m.index_of("urn:t:src/lib.rs#impl#0::inner_m").unwrap();
-        assert_eq!(m.fns[i].defs[0].tier_a.calls[0].line, 8, "a call in a macro has the file's line");
+        assert_eq!(m.defs(i)[0].tier_a.calls[0].line, 8, "a call in a macro has the file's line");
     }
 
     #[test]

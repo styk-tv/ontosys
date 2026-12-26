@@ -761,8 +761,9 @@ pub fn call_triples(project: &str, m: &super::model::Model, out: &mut TripleSet)
 pub fn call_triples_of(project: &str, m: &super::model::Model, range: std::ops::Range<usize>, out: &mut TripleSet) {
     use crate::ontology::{instance_iri, Triple, OC};
     use sha2::{Digest, Sha256};
-    for f in m.fns[range].iter().filter(|f| matches!(f.grammar, super::Grammar::Go | super::Grammar::Python | super::Grammar::Rust | super::Grammar::JavaScript | super::Grammar::TypeScript | super::Grammar::Tsx)) {
-        for d in &f.defs {
+    for i in range.filter(|i| matches!(m.fns[*i].grammar, super::Grammar::Go | super::Grammar::Python | super::Grammar::Rust | super::Grammar::JavaScript | super::Grammar::TypeScript | super::Grammar::Tsx)) {
+        let f = &m.fns[i];
+        for d in m.defs(i).iter() {
             for (call, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 let to = match t {
                     Target::Repo(i) => m.fns[*i].iri.clone(),
@@ -846,7 +847,7 @@ mod tests {
     /// What each call in `caller` (a `file#Owner.name`) resolves to, in order.
     fn calls(m: &Model, caller: &str) -> Vec<String> {
         let i = m.index_of(&format!("urn:t:{caller}")).unwrap_or_else(|| panic!("no function {caller}"));
-        m.fns[i].defs[0].targets.iter().map(|t| show(m, t)).collect()
+        m.defs(i)[0].targets.iter().map(|t| show(m, t)).collect()
     }
 
     #[test]

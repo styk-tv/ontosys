@@ -127,7 +127,9 @@ documents and history (`narratives`) are not read in memory yet.
 
 **In a memory budget:** the same build, written to a folder as it is made. The files are parsed and built a batch at
 a time, each batch's triples written to disk at once, and the files sorted on disk at the end, so the bytes are the
-ones `from_files` gives. What stays in memory is what links the files: the call model and each file's scope. The
+ones `from_files` gives. What stays in memory is what links the files: each function's name and file, what its
+language's resolver reads of where it stands, and each file's scope. Each function's definition (its calls, loops
+and, once resolved, their targets) goes to disk with its batch and is read back one function at a time. The
 triples the member links read are written to disk too, and read back sorted, only those the links look up. The
 memory is checked after each step, the last after the files are written, so a build that returns stayed in its
 budget.

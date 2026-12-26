@@ -1013,7 +1013,7 @@ mod tests {
     /// What each call in `caller` (`file#qual`) resolves to, in source order.
     fn calls(m: &Model, caller: &str) -> Vec<String> {
         let i = m.index_of(&format!("urn:t:{caller}")).unwrap_or_else(|| panic!("no function {caller}"));
-        m.fns[i].defs[0].targets.iter().map(|t| show(m, t)).collect()
+        m.defs(i)[0].targets.iter().map(|t| show(m, t)).collect()
     }
 
     #[test]

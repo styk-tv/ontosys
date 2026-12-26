@@ -25,6 +25,7 @@ pub mod rdf;
 pub mod rs_calls;
 pub mod rs_scan;
 pub mod scan;
+pub(crate) mod store;
 pub mod tier_b;
 
 use engine::Profile;

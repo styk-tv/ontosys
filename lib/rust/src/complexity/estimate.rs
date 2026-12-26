@@ -290,12 +290,12 @@ impl<'a> Env<'a> {
 
     /// Whether every definition of model function `j` is a stub.
     fn is_stub(&self, j: usize) -> bool {
-        self.m.fns[j].defs.iter().all(|d| d.stub)
+        self.m.all_stub(j)
     }
 
     /// A generator or async function: calling it runs none of its body.
     fn is_deferred(&self, j: usize) -> bool {
-        self.m.fns[j].defs.iter().any(|d| d.tier_a.deferred)
+        self.m.any_deferred(j)
     }
 
     /// What one repository function costs its caller.
@@ -1163,7 +1163,7 @@ pub fn estimate_all(
     let mut succ: Vec<Vec<usize>> = vec![Vec::new(); m.fns.len()];
     for (i, f) in m.fns.iter().enumerate() {
         let mut set = BTreeSet::new();
-        for d in &f.defs {
+        for d in m.defs(i).iter() {
             // Functions handed by name to higher-order calls are estimated first too.
             for (c, t) in d.tier_a.calls.iter().zip(&d.targets) {
                 if env.entries_for(f.grammar, c, t).is_empty() {
@@ -1223,8 +1223,8 @@ pub fn estimate_all(
     for comp in &components {
         for &i in comp {
             let f = &m.fns[i];
-            let defs: Vec<Estimate> = f
-                .defs
+            let defs: Vec<Estimate> = m
+                .defs(i)
                 .iter()
                 .map(|d| {
                     env.estimate_body(

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.22.25 — the definitions on disk
+
+- In a build written to disk, each function's definition (its calls, loops,
+  evidence and, once resolved, targets) is written to disk with its batch.
+  Memory keeps what the resolvers read across functions: its IRI, name,
+  file, and where it stands in its language. Calls are resolved one function
+  at a time from those records, and the later tiers read the definitions
+  back the same way. The bytes are the same; vLLM peaks at about 300 MiB (was
+  580) and builds in a 435 MiB budget; ruff peaks at about 200 MiB (was 315).
+- `FnRec::defs` is no longer a public field: read a function's definitions
+  with `Model::defs`, and `Model::def_count`, `Model::all_stub` and
+  `Model::any_deferred` for what is kept of them in memory.
+
 ## 0.22.24 — the member view on disk
 
 - In a build written to disk, the triples the member links read are written
