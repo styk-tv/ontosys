@@ -26,6 +26,9 @@ pub struct GraphBuilder {
     files_emitted: std::collections::HashSet<String>,
     /// IRIs already minted for definitions, so two definitions never share one
     claimed: std::collections::HashSet<String>,
+    /// The files the batches hold, when they keep the IRIs of different files apart: then a batch's claims are
+    /// forgotten when it ends (see [`plan_batches`](Self::plan_batches))
+    planned: Option<Planned>,
     /// Per file, the definitions that can hold another one (classes, impl
     /// blocks, traits, modules, functions), with their spans
     holders: std::collections::HashMap<String, Vec<Holder>>,
@@ -33,6 +36,14 @@ pub struct GraphBuilder {
     shared: std::collections::HashSet<String>,
     /// In the counting pass: how many definitions take each IRI
     counting: Option<std::collections::HashMap<String, usize>>,
+}
+
+/// The files the batches of a build hold.
+struct Planned {
+    /// Each file's key, sorted
+    keys: Vec<String>,
+    /// Whether an earlier batch held it, by place in `keys`
+    built: Vec<bool>,
 }
 
 /// The most of an initializer's text the graph keeps.
@@ -113,6 +124,7 @@ impl GraphBuilder {
             triples: TripleSet::new(),
             files_emitted: std::collections::HashSet::new(),
             claimed: std::collections::HashSet::new(),
+            planned: None,
             holders: std::collections::HashMap::new(),
             shared: std::collections::HashSet::new(),
             counting: None,
@@ -199,12 +211,26 @@ impl GraphBuilder {
     /// The triples of one batch of files, taken in the order a build of all of them takes them: batches given in
     /// turn give together the triples [`build_from_ast`](Self::build_from_ast) gives for all their nodes, the
     /// project's own triples with the first batch only. Each file's nodes are all in one batch. The IRIs claimed are
-    /// kept across batches; a definition's IRI is its file's, so the counting pass of a batch sees every definition
-    /// that could take it. A top-level node with no location would hang off the project, where definitions of other
-    /// batches could take its IRI, so it is refused.
+    /// kept across batches, unless [`plan_batches`](Self::plan_batches) found they need not be; a definition's IRI is
+    /// its file's, so the counting pass of a batch sees every definition that could take it. A top-level node with no
+    /// location would hang off the project, where definitions of other batches could take its IRI, so it is refused.
     pub fn build_batch(&mut self, nodes: &[AstNode], first: bool) -> Result<TripleSet, PipelineError> {
         if nodes.iter().any(|n| n.location().is_none()) {
             return Err(PipelineError::BuildError(format!("{}: a definition with no location cannot be built in batches", self.project_id)));
+        }
+        let mut here = Vec::new();
+        if let Some(plan) = &self.planned {
+            for file in nodes.iter().filter_map(|n| n.location().map(file_key)) {
+                let why = match plan.keys.binary_search(&file) {
+                    Ok(at) if !plan.built[at] => {
+                        here.push(at);
+                        continue;
+                    }
+                    Ok(_) => "was in an earlier batch",
+                    Err(_) => "is not one of the files planned for the batches",
+                };
+                return Err(PipelineError::BuildError(format!("{}: {file} {why}", self.project_id)));
+            }
         }
         let mut probe = GraphBuilder::new(self.project_id.clone());
         probe.counting = Some(std::collections::HashMap::new());
@@ -213,7 +239,30 @@ impl GraphBuilder {
         self.shared = counts.into_iter().filter(|(_, n)| *n > 1).map(|(iri, _)| iri).collect();
         self.holders = holders_of(nodes);
         self.emit(nodes, first)?;
+        if let Some(plan) = self.planned.as_mut() {
+            for at in here {
+                plan.built[at] = true;
+            }
+            self.claimed.clear();
+            self.files_emitted.clear();
+        }
         Ok(std::mem::take(&mut self.triples))
+    }
+
+    /// Name every file the batches will hold, before the first. Every IRI a definition claims begins with its
+    /// file's IRI and a `/`, so when no two files share a key and no key is another's followed by `/`, a
+    /// definition of one file can never take an IRI a definition of another took: the IRIs a batch claimed are
+    /// then forgotten when it ends, and the set holds one batch's. The IRIs are the same either way. A repository
+    /// keeps its files apart, unless a name holds a `\`, which reads as `/`; then the claims are kept across
+    /// batches, as before. Returns whether they are forgotten. While they are, a batch is refused if it holds a
+    /// file not named here, or one an earlier batch held.
+    pub fn plan_batches<'a>(&mut self, files: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut keys: Vec<String> = files.into_iter().map(|f| f.replace('\\', "/")).collect();
+        keys.sort_unstable();
+        let shared = keys.windows(2).any(|w| w[0] == w[1]);
+        let folder = keys.iter().any(|k| k.match_indices('/').any(|(at, _)| keys.binary_search_by(|x| x.as_str().cmp(&k[..at])).is_ok()));
+        self.planned = (!shared && !folder).then(|| Planned { built: vec![false; keys.len()], keys });
+        self.planned.is_some()
     }
 
     fn emit(&mut self, nodes: &[AstNode], with_project: bool) -> Result<(), PipelineError> {
@@ -1350,6 +1399,59 @@ mod tests {
         }
         let err = GraphBuilder::new("p").build_batch(&[nowhere], true).unwrap_err().to_string();
         assert!(err.contains("a definition with no location cannot be built in batches"), "{err}");
+    }
+
+    /// Batches planned over files that keep apart forget their claims when each ends and give the triples of one
+    /// build. Two files that read as one name, or a file that reads as another's folder, keep the claims across
+    /// batches, so the second of two definitions that take one IRI is still told apart. A planned batch with a file
+    /// not planned, or one an earlier batch held, is refused.
+    #[test]
+    fn planned_batches_forget_their_claims_when_files_keep_apart() {
+        let parser = crate::parser::MultiLanguageParser::new().unwrap();
+        let files = [
+            ("a.py", "class A:\n    def get(self):\n        pass\n\ndef f():\n    pass\n\ndef f():\n    pass\n"),
+            ("b/a.py", "def f():\n    pass\n"),
+            ("c.rs", "pub struct P;\nimpl P { pub fn new() -> P { P } }\n"),
+        ];
+        let parsed: Vec<Vec<AstNode>> = files.iter().map(|(p, src)| parser.parse_file(std::path::Path::new(p), src).unwrap()).collect();
+        let whole = GraphBuilder::new("p").build_from_ast(&parsed.concat()).unwrap();
+        let mut b = GraphBuilder::new("p");
+        assert!(b.plan_batches(files.iter().map(|(p, _)| *p)));
+        let mut batched = TripleSet::new();
+        for (i, nodes) in parsed.iter().enumerate() {
+            batched.extend(b.build_batch(nodes, i == 0).unwrap().into_iter());
+            assert!(b.claimed.is_empty() && b.files_emitted.is_empty(), "batch {i} forgot its claims");
+        }
+        assert_eq!(batched.to_ntriples(), whole.to_ntriples());
+        assert!(whole.to_ntriples().contains("/fn/f~2>"), "a redefinition in one file is told apart");
+        let err = b.build_batch(&parsed[0], false).unwrap_err().to_string();
+        assert_eq!(err, "Graph build error: p: a.py was in an earlier batch");
+        let mut other = GraphBuilder::new("p");
+        assert!(other.plan_batches(["a.py"]));
+        let err = other.build_batch(&parsed[1], true).unwrap_err().to_string();
+        assert_eq!(err, "Graph build error: p: b/a.py is not one of the files planned for the batches");
+
+        // `f/fn/g` in `x` and `g` in `x/fn/f` take one IRI.
+        let f = |name: &str, file: &str| {
+            AstNode::Function(FunctionNode {
+                name: name.into(), visibility: crate::parser::Visibility::Public, generics: vec![], parameters: vec![],
+                return_type: None, is_async: false, is_const: false, is_unsafe: false, is_extern: false, abi: None,
+                body_calls: vec![], doc_comment: None, attributes: vec![], location: Some(SourceLocation::new(file, 1, 0, 1, 10)),
+            })
+        };
+        let nodes = [f("f/fn/g", "x"), f("g", "x/fn/f")];
+        let whole = GraphBuilder::new("p").build_from_ast(&nodes).unwrap();
+        assert!(whole.to_ntriples().contains("/file/x/fn/f/fn/g~2>"), "the second is told apart");
+        for planned in [["x", "x/fn/f"], ["x/fn/f", "x\\fn\\f"]] {
+            let mut b = GraphBuilder::new("p");
+            assert!(!b.plan_batches(planned), "{planned:?} do not keep apart");
+            let mut batched = TripleSet::new();
+            for (i, node) in nodes.iter().enumerate() {
+                batched.extend(b.build_batch(std::slice::from_ref(node), i == 0).unwrap().into_iter());
+            }
+            assert!(!b.claimed.is_empty(), "the claims are kept");
+            assert_eq!(batched.to_ntriples(), whole.to_ntriples());
+        }
     }
 
     /// A flag is stated once, with its value, in the languages that have it:

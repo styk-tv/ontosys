@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.23 — a batch forgets the IRIs it claimed
+
+- In a build written to disk, the IRIs a batch's definitions claimed are
+  forgotten when the batch ends: each begins with its own file's IRI, so no
+  definition in a later batch can take one. `GraphBuilder::plan_batches`
+  names the files first and checks that they keep apart; when two names read
+  as one (a `\` reads as `/`), the IRIs are kept, as before. The builder is
+  freed when the last batch ends. The bytes are the same; vLLM holds about
+  90 MiB less from the last batch on, ruff about 30 MiB.
+
 ## 0.22.22 — the budget counts what is held
 
 - The memory budget is checked against what the process cannot give back

@@ -1011,6 +1011,7 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     // What the member links read of the graph built so far, in its order.
     let mut view = sp::MemberView::default();
     let mut builder = GraphBuilder::new(project_id);
+    let apart = builder.plan_batches(sources.iter().map(String::as_str));
     let (mut parsed_count, mut errors) = (0usize, 0usize);
     let mut scan_errors: std::collections::BTreeMap<complexity::Grammar, usize> = std::collections::BTreeMap::new();
     let (mut go_scopes, mut py_scopes, mut js_scopes, mut rs_scopes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1090,12 +1091,14 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
         tier_a_ms += started.elapsed().as_millis() as u64;
         budget.check(&format!("batch {} of {} ({} files)", b + 1, all.len(), batch.len()))?;
     }
+    drop(builder);
     crate::journal::line(&format!(
-        "held across batches: {} member-view triples, {} attached functions, {} scopes, {} unattached names",
+        "held across batches: {} member-view triples, {} attached functions, {} scopes, {} unattached names; the IRIs definitions claimed {}",
         view.len(),
         attached.len(),
         go_scopes.len() + py_scopes.len() + js_scopes.len() + rs_scopes.len(),
-        unattached_names.len()
+        unattached_names.len(),
+        if apart { "were forgotten after each batch" } else { "were kept: two files read as one name, or one as another's folder" }
     ));
     // As `attach` orders what it attached, over all files.
     attached.sort_by(|a: &(crate::ontology::Iri, complexity::scan::FunctionFacts), b| a.0.as_str().cmp(b.0.as_str()));
