@@ -2395,7 +2395,7 @@ mod tests {
     const SMALLEST: Tuning = Tuning { batch_bytes: 1, sort_buffer: 1, functions_per_batch: 1 };
 
     fn no_budget() -> crate::memory::Budget {
-        crate::memory::Budget { bytes: None, limit: None, given: false }
+        crate::memory::Budget { bytes: None, limit: None, given: false, high_water_at_start: None }
     }
 
     /// Written to disk as it builds, a build gives the bytes the build in
@@ -2433,7 +2433,7 @@ mod tests {
     #[test]
     fn over_its_budget_a_build_stops_and_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let one_byte = crate::memory::Budget { bytes: Some(1), limit: None, given: true };
+        let one_byte = crate::memory::Budget { bytes: Some(1), limit: None, given: true, high_water_at_start: None };
         let err = files_to_dir(TREE, &FilesOptions::default(), dir.path(), one_byte, SMALLEST).unwrap_err().to_string();
         assert!(err.starts_with("memory budget exceeded after batch 1 of "), "{err}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no file and no work folder left");

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.22 — the budget counts what is held
+
+- The memory budget is checked against what the process cannot give back
+  (`memory::held`): on Linux its anonymous and shared pages less those freed
+  lazily (`RssAnon + RssShmem - LazyFree`), on macOS its physical footprint.
+  Before, it was the resident set, which also counts files' pages and pages
+  already freed (on macOS about 60% more on large builds), so builds that fit
+  were refused. Each check also takes the process's high-water mark when it
+  has risen since the build began, so a step that grew past the budget and
+  freed what it built before the check is refused too. The journal and the
+  error name each part.
+
 ## 0.22.21 — builds in a memory budget
 
 - `ontosys build --spill` and `build::from_files_to_dir` write the triples to

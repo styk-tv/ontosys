@@ -5,8 +5,10 @@
 //! over it, so a container's limit ends a build cleanly instead of the kernel killing the process.
 //!
 //! The limit is read where the process runs: its cgroup's (`memory.max` in cgroup v2, `memory.limit_in_bytes` in
-//! v1), else the machine's memory. The memory held is the resident set, the whole process's: what the kernel counts
-//! against a container's limit.
+//! v1), else the machine's memory. The memory held is what the process cannot give back ([`Held`]): on Linux its
+//! anonymous and shared pages, less those it freed lazily; on macOS its physical footprint. The resident set counts
+//! more: the pages of files, and pages already freed that the system has not yet taken back. The kernel takes both
+//! back before it kills a process, so neither is held against a budget.
 
 use serde::Serialize;
 
@@ -38,6 +40,10 @@ pub struct Budget {
     pub limit: Option<Limit>,
     /// The budget was given by the caller.
     pub given: bool,
+    /// The process's high-water mark when the budget was made ([`Held::high_water`]): a mark no higher than this was
+    /// set before the build.
+    #[serde(skip)]
+    pub(crate) high_water_at_start: Option<u64>,
 }
 
 /// The share of a limit a build takes when no budget is given; the rest is room for what the process holds besides
@@ -50,9 +56,10 @@ impl Budget {
     /// `given_mb` MiB when given; else 85% of the limit this process runs under.
     pub fn new(given_mb: Option<u64>) -> Budget {
         let limit = limit();
+        let high_water_at_start = held().and_then(|h| h.high_water());
         match given_mb {
-            Some(mb) => Budget { bytes: Some(mb.saturating_mul(MIB)), limit, given: true },
-            None => Budget { bytes: limit.map(|l| l.bytes / 100 * SHARE_PERCENT), limit, given: false },
+            Some(mb) => Budget { bytes: Some(mb.saturating_mul(MIB)), limit, given: true, high_water_at_start },
+            None => Budget { bytes: limit.map(|l| l.bytes / 100 * SHARE_PERCENT), limit, given: false, high_water_at_start },
         }
     }
 
@@ -79,24 +86,108 @@ impl Budget {
     /// or where the memory held cannot be read. What a step that starts late sizes itself by, the process holding
     /// what the steps before it freed but kept.
     pub(crate) fn room_for(&self, wanted: usize) -> usize {
-        let (Some(budget), Some(held)) = (self.bytes, resident_bytes()) else { return wanted };
-        wanted.min((budget.saturating_sub(held) / 2).max(4 * MIB) as usize)
+        let (Some(budget), Some(held)) = (self.bytes, held()) else { return wanted };
+        wanted.min((budget.saturating_sub(held.bytes()) / 2).max(4 * MIB) as usize)
     }
 
-    /// An error when the process holds more than the budget after `step`; `Ok` with no budget, or where the memory
-    /// held cannot be read.
+    /// An error when the process holds more than the budget after `step`, or held more at some moment since the
+    /// budget was made; `Ok` with no budget, or where the memory held cannot be read.
     pub(crate) fn check(&self, step: &str) -> anyhow::Result<()> {
-        let (Some(budget), Some(held)) = (self.bytes, resident_bytes()) else { return Ok(()) };
-        crate::journal::line(&format!("memory after {step}: {} MiB of {} MiB", held / MIB, budget / MIB));
-        if held <= budget {
+        if self.bytes.is_none() {
             return Ok(());
         }
-        anyhow::bail!("{}", over_budget(step, held, self));
+        let Some(held) = held() else { return Ok(()) };
+        self.judge(step, &held)
+    }
+
+    /// [`Budget::check`] on `held`. The checks run between steps and what is held falls when a step frees what it
+    /// built, so a step's own peak is seen only through the high-water mark.
+    fn judge(&self, step: &str, held: &Held) -> anyhow::Result<()> {
+        let Some(budget) = self.bytes else { return Ok(()) };
+        let peak = self.peak_since_start(held);
+        let since = peak.map(|p| format!(", at most {} MiB since the build began", p / MIB)).unwrap_or_default();
+        crate::journal::line(&format!("memory after {step}: {} MiB of {} MiB{since} ({})", held.bytes() / MIB, budget / MIB, held.parts()));
+        if held.bytes().max(peak.unwrap_or(0)) <= budget {
+            return Ok(());
+        }
+        anyhow::bail!("{}", over_budget(step, held, peak, self));
+    }
+
+    /// The most the process held since the budget was made, when its high-water mark has risen since then; `None`
+    /// when it has not (the mark was set before the build), or where the system keeps none.
+    fn peak_since_start(&self, held: &Held) -> Option<u64> {
+        let mark = held.high_water()?;
+        if mark > self.high_water_at_start.unwrap_or(0) {
+            held.peak()
+        } else {
+            None
+        }
     }
 }
 
-/// What a build that stops for memory says: where, how much it held, the budget and the limit it came from.
-fn over_budget(step: &str, held: u64, budget: &Budget) -> String {
+/// What the process holds now, as the system counts it, with the parts it was counted from. [`Held::bytes`] is what
+/// a budget is checked against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Linux (`/proc/self/status`, `/proc/self/smaps_rollup`): the anonymous pages (`RssAnon`) and the shared-memory
+    /// pages (`RssShmem`) held, less the anonymous pages freed lazily (`LazyFree`, freed with `MADV_FREE` and not yet
+    /// taken back). The pages of files (`RssFile`) are not held: the kernel can drop them.
+    /// `high_water` is the resident set's high-water mark (`VmHWM`).
+    Linux { anon: u64, file: u64, shmem: u64, lazy_free: u64, high_water: u64 },
+    /// macOS: the physical footprint (`ri_phys_footprint`). The resident set beside it keeps pages already freed.
+    /// `high_water` is the footprint's high-water mark (`ri_lifetime_max_phys_footprint`).
+    Footprint { footprint: u64, resident: u64, high_water: u64 },
+    /// Only the resident set could be read (a Linux before 4.5, which has no `RssAnon`).
+    Resident { resident: u64 },
+}
+
+impl Held {
+    /// The bytes held.
+    pub fn bytes(&self) -> u64 {
+        match *self {
+            Held::Linux { anon, shmem, lazy_free, .. } => (anon + shmem).saturating_sub(lazy_free),
+            Held::Footprint { footprint, .. } => footprint,
+            Held::Resident { resident } => resident,
+        }
+    }
+
+    /// The high-water mark the system keeps for the process, since it started; `None` where it keeps none here.
+    pub fn high_water(&self) -> Option<u64> {
+        match *self {
+            Held::Linux { high_water, .. } | Held::Footprint { high_water, .. } => Some(high_water),
+            Held::Resident { .. } => None,
+        }
+    }
+
+    /// The most held at the high-water mark. On macOS the mark itself. On Linux the resident mark less the pages of
+    /// files and those freed lazily now: their share at the mark is not kept, so this is an estimate.
+    pub fn peak(&self) -> Option<u64> {
+        match *self {
+            Held::Linux { file, lazy_free, high_water, .. } => Some(high_water.saturating_sub(file + lazy_free)),
+            Held::Footprint { high_water, .. } => Some(high_water),
+            Held::Resident { .. } => None,
+        }
+    }
+
+    /// How the bytes were counted, in MiB, as the journal and an error give it.
+    pub fn parts(&self) -> String {
+        match *self {
+            Held::Linux { anon, file, shmem, lazy_free, .. } => format!(
+                "RssAnon {} MiB + RssShmem {} MiB - LazyFree {} MiB; RssFile {} MiB not counted",
+                anon / MIB,
+                shmem / MIB,
+                lazy_free / MIB,
+                file / MIB
+            ),
+            Held::Footprint { resident, .. } => format!("the physical footprint; resident {} MiB", resident / MIB),
+            Held::Resident { .. } => "the resident set".to_string(),
+        }
+    }
+}
+
+/// What a build that stops for memory says: where, how much it holds, the most it held since it began, how that was
+/// counted, the budget and the limit it came from.
+fn over_budget(step: &str, held: &Held, peak: Option<u64>, budget: &Budget) -> String {
     let mib = |b: u64| b / MIB;
     let whence = match (budget.given, budget.limit) {
         (true, _) => "given".to_string(),
@@ -104,8 +195,10 @@ fn over_budget(step: &str, held: u64, budget: &Budget) -> String {
         (false, None) => "no limit".to_string(),
     };
     format!(
-        "memory budget exceeded after {step}: the process holds {} MiB, the budget is {} MiB ({whence}); the build stopped and wrote no graph",
-        mib(held),
+        "memory budget exceeded after {step}: the process holds {} MiB{} ({}), the budget is {} MiB ({whence}); the build stopped and wrote no graph",
+        mib(held.bytes()),
+        peak.map(|p| format!(" and held {} MiB since the build began", mib(p))).unwrap_or_default(),
+        held.parts(),
         mib(budget.bytes.unwrap_or(0))
     )
 }
@@ -132,7 +225,45 @@ fn lower(cgroup: Option<Limit>, physical: Option<Limit>) -> Option<Limit> {
     }
 }
 
-/// The resident set of this process now, in bytes. `None` where the system does not say.
+/// What this process holds now. `None` where the system does not say.
+pub fn held() -> Option<Held> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok();
+        let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok();
+        return linux_held(status.as_deref(), rollup.as_deref()).or_else(|| resident_bytes().map(|resident| Held::Resident { resident }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        let got = unsafe { libc::proc_pid_rusage(std::process::id() as libc::c_int, libc::RUSAGE_INFO_V4, (&mut info as *mut libc::rusage_info_v4).cast()) };
+        return (got == 0).then_some(Held::Footprint {
+            footprint: info.ri_phys_footprint,
+            resident: info.ri_resident_size,
+            high_water: info.ri_lifetime_max_phys_footprint,
+        });
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// What a Linux process holds, from its `/proc/self/status` and `/proc/self/smaps_rollup`; `None` where the status
+/// has no `RssAnon`. With no rollup (a Linux before 4.14) nothing is counted as freed lazily.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn linux_held(status: Option<&str>, rollup: Option<&str>) -> Option<Held> {
+    let status = status?;
+    let anon = kib_field(status, "RssAnon:")?;
+    Some(Held::Linux {
+        anon,
+        file: kib_field(status, "RssFile:").unwrap_or(0),
+        shmem: kib_field(status, "RssShmem:").unwrap_or(0),
+        lazy_free: rollup.and_then(|r| kib_field(r, "LazyFree:")).unwrap_or(0),
+        high_water: kib_field(status, "VmHWM:").unwrap_or(0),
+    })
+}
+
+/// The resident set of this process now, in bytes: more than it holds ([`held`]). `None` where the system does not
+/// say.
 pub fn resident_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
@@ -157,7 +288,7 @@ pub fn resident_bytes() -> Option<u64> {
 fn physical_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        return meminfo_total(&std::fs::read_to_string("/proc/meminfo").ok()?);
+        return kib_field(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal:");
     }
     #[cfg(target_os = "macos")]
     {
@@ -228,11 +359,12 @@ fn cgroup1_limit(text: &str) -> Option<u64> {
     text.trim().parse::<u64>().ok().filter(|&b| b < 1 << 60)
 }
 
-/// `MemTotal` in `/proc/meminfo`, in bytes.
+/// The field `name` (with its colon) of a `/proc` file that gives sizes in kB (`/proc/meminfo`,
+/// `/proc/self/status`, `/proc/self/smaps_rollup`), in bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn meminfo_total(text: &str) -> Option<u64> {
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kib: u64 = line.trim_start_matches("MemTotal:").trim().trim_end_matches("kB").trim().parse().ok()?;
+fn kib_field(text: &str, name: &str) -> Option<u64> {
+    let line = text.lines().find(|l| l.starts_with(name))?;
+    let kib: u64 = line[name.len()..].trim().trim_end_matches("kB").trim().parse().ok()?;
     Some(kib * 1024)
 }
 
@@ -282,8 +414,9 @@ mod tests {
 
     #[test]
     fn meminfo_and_statm_are_read_in_bytes() {
-        assert_eq!(meminfo_total("MemFree: 10 kB\nMemTotal:       16384 kB\n"), Some(16384 * 1024));
-        assert_eq!(meminfo_total("MemFree: 10 kB\n"), None);
+        assert_eq!(kib_field("MemFree: 10 kB\nMemTotal:       16384 kB\n", "MemTotal:"), Some(16384 * 1024));
+        assert_eq!(kib_field("MemFree: 10 kB\n", "MemTotal:"), None);
+        assert_eq!(kib_field("MemTotal: many kB\n", "MemTotal:"), None);
         assert_eq!(statm_resident("2000 300 40 5 0 60 0\n", 4096), Some(300 * 4096));
         assert_eq!(statm_resident("2000\n", 4096), None);
     }
@@ -292,8 +425,36 @@ mod tests {
     fn this_machine_has_a_limit_and_a_resident_set() {
         let l = limit().expect("macOS and Linux both say");
         assert!(l.bytes > 64 * MIB, "{l:?}");
-        let held = resident_bytes().expect("macOS and Linux both say");
-        assert!(held > MIB && held < l.bytes, "{held}");
+        let resident = resident_bytes().expect("macOS and Linux both say");
+        assert!(resident > MIB && resident < l.bytes, "{resident}");
+        let held = held().expect("macOS and Linux both say");
+        assert!(held.bytes() > MIB && held.bytes() < l.bytes, "{held:?}");
+        assert!(!matches!(held, Held::Resident { .. }), "a current system says more than the resident set: {held:?}");
+    }
+
+    /// Linux: anonymous and shared pages are held, less those freed lazily; files' pages are not. Without a rollup
+    /// nothing is freed lazily; without `RssAnon` nothing is read here, and the resident set is taken instead.
+    #[test]
+    fn linux_holds_anonymous_and_shared_pages_less_those_freed_lazily() {
+        let status = "Name:\tontosys\nVmHWM:\t  900000 kB\nVmRSS:\t  600000 kB\nRssAnon:\t  400000 kB\nRssFile:\t  150000 kB\nRssShmem:\t   50000 kB\n";
+        let rollup = "55d0-7ffe ---p 00000000 00:00 0 [rollup]\nRss:   600000 kB\nAnonymous:   400000 kB\nLazyFree:   120000 kB\n";
+        let held = linux_held(Some(status), Some(rollup)).unwrap();
+        assert_eq!(held, Held::Linux { anon: 400000 * 1024, file: 150000 * 1024, shmem: 50000 * 1024, lazy_free: 120000 * 1024, high_water: 900000 * 1024 });
+        assert_eq!(held.peak(), Some((900000 - 150000 - 120000) * 1024));
+        assert_eq!(held.bytes(), (400000 + 50000 - 120000) * 1024);
+        assert_eq!(held.parts(), "RssAnon 390 MiB + RssShmem 48 MiB - LazyFree 117 MiB; RssFile 146 MiB not counted");
+        assert_eq!(linux_held(Some(status), None).unwrap().bytes(), (400000 + 50000) * 1024);
+        assert_eq!(linux_held(Some("RssAnon: 10 kB\n"), Some("LazyFree: 99 kB\n")).unwrap().bytes(), 0, "never below nothing");
+        assert_eq!(linux_held(Some("VmRSS: 600000 kB\n"), Some(rollup)), None);
+        assert_eq!(linux_held(None, Some(rollup)), None);
+    }
+
+    #[test]
+    fn each_count_names_its_parts() {
+        let mac = Held::Footprint { footprint: 449 * MIB, resident: 753 * MIB, high_water: 449 * MIB };
+        assert_eq!((mac.bytes(), mac.parts().as_str()), (449 * MIB, "the physical footprint; resident 753 MiB"));
+        let old = Held::Resident { resident: 600 * MIB };
+        assert_eq!((old.bytes(), old.parts().as_str()), (600 * MIB, "the resident set"));
     }
 
     #[test]
@@ -307,8 +468,8 @@ mod tests {
 
     #[test]
     fn sizes_follow_the_budget_within_their_bounds() {
-        let b = |mb: u64| Budget { bytes: Some(mb * MIB), limit: None, given: true };
-        let none = Budget { bytes: None, limit: None, given: false };
+        let b = |mb: u64| Budget { bytes: Some(mb * MIB), limit: None, given: true, high_water_at_start: None };
+        let none = Budget { bytes: None, limit: None, given: false, high_water_at_start: None };
         assert_eq!((b(435).sort_buffer(), b(1).sort_buffer(), b(8192).sort_buffer(), none.sort_buffer()), ((435 * MIB / 4) as usize, (4 * MIB) as usize, (512 * MIB) as usize, (64 * MIB) as usize));
         assert_eq!((b(435).batch_bytes(), b(1).batch_bytes(), b(8192).batch_bytes(), none.batch_bytes()), ((435 * MIB / 256) as usize, 64 * 1024, (8 * MIB) as usize, (8 * MIB) as usize));
         assert_eq!((b(435).functions_per_batch(), b(1).functions_per_batch(), none.functions_per_batch()), ((435 * MIB / 16 / 16384) as usize, 64, 4096));
@@ -330,24 +491,54 @@ mod tests {
     #[test]
     fn a_late_step_takes_half_the_room_left() {
         let wanted = 64 * MIB as usize;
-        let room = |bytes: Option<u64>| Budget { bytes, limit: None, given: true }.room_for(wanted);
+        let room = |bytes: Option<u64>| Budget { bytes, limit: None, given: true, high_water_at_start: None }.room_for(wanted);
         assert_eq!((room(Some(u64::MAX)), room(Some(1)), room(None)), (wanted, 4 * MIB as usize, wanted));
-        let held = resident_bytes().unwrap();
+        let held = held().unwrap().bytes();
         assert_eq!(room(Some(held + 2 * wanted as u64 + 64 * MIB)), wanted);
     }
 
     #[test]
     fn over_the_budget_the_build_stops_and_says_why() {
-        let tiny = Budget { bytes: Some(1), limit: Some(Limit { bytes: 512 * MIB, source: LimitSource::Cgroup2 }), given: false };
+        let tiny = Budget { bytes: Some(1), limit: Some(Limit { bytes: 512 * MIB, source: LimitSource::Cgroup2 }), given: false, high_water_at_start: None };
         let err = tiny.check("parsing 3 files").unwrap_err().to_string();
         assert!(err.starts_with("memory budget exceeded after parsing 3 files: the process holds "), "{err}");
+        assert!(err.contains(" since the build began (the physical footprint; resident ") || err.contains(" since the build began (RssAnon "), "{err}");
         assert!(err.contains("the budget is 0 MiB (85% of the cgroup v2 limit, 512 MiB)"), "{err}");
-        let given = Budget { bytes: Some(1), limit: None, given: true };
+        let given = Budget { bytes: Some(1), limit: None, given: true, high_water_at_start: None };
         assert!(given.check("x").unwrap_err().to_string().contains("(given)"));
-        assert!(over_budget("x", 3 * MIB, &Budget { bytes: None, limit: None, given: false }).contains("(no limit)"));
-        assert!(over_budget("x", 3 * MIB, &Budget { bytes: Some(MIB), limit: Some(Limit { bytes: 2 * MIB, source: LimitSource::Cgroup1 }), given: false }).contains("cgroup v1 limit, 2 MiB"));
-        assert!(over_budget("x", 3 * MIB, &Budget { bytes: Some(MIB), limit: Some(Limit { bytes: 2 * MIB, source: LimitSource::Physical }), given: false }).contains("machine's limit"));
-        Budget { bytes: Some(u64::MAX), limit: None, given: true }.check("x").unwrap();
-        Budget { bytes: None, limit: None, given: false }.check("x").unwrap();
+        let held = Held::Linux { anon: 3 * MIB, file: 5 * MIB, shmem: 0, lazy_free: 0, high_water: 8 * MIB };
+        let at = |bytes, limit| Budget { bytes, limit, given: false, high_water_at_start: None };
+        assert!(over_budget("x", &held, None, &at(None, None)).contains("(no limit)"));
+        assert!(over_budget("x", &held, None, &at(Some(MIB), Some(Limit { bytes: 2 * MIB, source: LimitSource::Cgroup1 }))).contains("cgroup v1 limit, 2 MiB"));
+        assert_eq!(
+            over_budget("x", &held, None, &at(Some(MIB), Some(Limit { bytes: 2 * MIB, source: LimitSource::Physical }))),
+            "memory budget exceeded after x: the process holds 3 MiB (RssAnon 3 MiB + RssShmem 0 MiB - LazyFree 0 MiB; RssFile 5 MiB not counted), the budget is 1 MiB (85% of the machine's limit, 2 MiB); the build stopped and wrote no graph"
+        );
+        Budget { bytes: Some(u64::MAX), limit: None, given: true, high_water_at_start: None }.check("x").unwrap();
+        Budget { bytes: None, limit: None, given: false, high_water_at_start: None }.check("x").unwrap();
+    }
+
+    /// A step that built more than the budget and freed it before the check is refused through the high-water mark,
+    /// once that mark has risen since the budget was made; a mark the caller set before the build is not the build's.
+    #[test]
+    fn a_peak_between_two_checks_is_refused() {
+        let budget = |start: Option<u64>| Budget { bytes: Some(500 * MIB), limit: None, given: true, high_water_at_start: start };
+        let mac = |high_water| Held::Footprint { footprint: 100 * MIB, resident: 900 * MIB, high_water };
+        assert_eq!(budget(Some(400 * MIB)).peak_since_start(&mac(450 * MIB)), Some(450 * MIB));
+        budget(Some(400 * MIB)).judge("x", &mac(450 * MIB)).unwrap();
+        let err = budget(Some(400 * MIB)).judge("the member links", &mac(1075 * MIB)).unwrap_err().to_string();
+        assert!(err.starts_with("memory budget exceeded after the member links: the process holds 100 MiB and held 1075 MiB since the build began (the physical footprint; resident 900 MiB), the budget is 500 MiB (given)"), "{err}");
+        // The caller's mark, set before the build: the build is judged by what it holds now.
+        assert_eq!(budget(Some(2000 * MIB)).peak_since_start(&mac(2000 * MIB)), None);
+        budget(Some(2000 * MIB)).judge("x", &mac(2000 * MIB)).unwrap();
+        assert_eq!(budget(None).peak_since_start(&mac(450 * MIB)), Some(450 * MIB), "no mark at the start: every mark is the build's");
+        // Linux: the resident mark less files' pages and those freed lazily now.
+        let linux = Held::Linux { anon: 300 * MIB, file: 50 * MIB, shmem: 0, lazy_free: 20 * MIB, high_water: 800 * MIB };
+        assert_eq!(budget(Some(700 * MIB)).peak_since_start(&linux), Some(730 * MIB));
+        assert!(budget(Some(700 * MIB)).judge("x", &linux).is_err());
+        let old = Held::Resident { resident: 300 * MIB };
+        assert_eq!((old.high_water(), old.peak(), budget(None).peak_since_start(&old)), (None, None, None));
+        budget(None).judge("x", &old).unwrap();
+        Budget { bytes: None, limit: None, given: false, high_water_at_start: None }.judge("x", &old).unwrap();
     }
 }

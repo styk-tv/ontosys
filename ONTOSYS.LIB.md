@@ -141,8 +141,13 @@ let written = build::from_files_to_dir(&files, &options, Path::new("out"))?;
 // out/graph.nt, out/complexity.nt, out/build.nt: the bytes from_files gives; written.peak_mb, written.budget
 ```
 
-After each batch and each step, the process's resident memory is held to the budget: over it, the build stops with
-an error that names the step, and writes nothing. The budget is checked between steps, not inside them, so it needs
+After each batch and each step, what the process holds is checked against the budget: on Linux its anonymous and
+shared pages, less those freed lazily (`RssAnon + RssShmem - LazyFree`); on macOS its physical footprint
+(`memory::held`). Pages of files, and pages already freed that the system has not yet taken back, are in the
+resident set but not held, since the kernel takes them back before it kills. What a step builds and frees before
+the next check is seen through the process's high-water mark, once it has risen since the build began (macOS: the
+footprint's; Linux: `VmHWM` less the pages of files and those freed lazily, an estimate). Over the budget, the build
+stops with an error that names the step and the parts it counted, and writes nothing. The budget is checked between steps, not inside them, so it needs
 room above it: by default it is 85% of the limit, which leaves 15%. The batches are sized from the budget (a 256th
 of it, at most 8 MiB of source). While it works, the build needs about twice the graph's size on disk, in a folder
 of its own inside `out`, removed when it ends. `ontosys build --spill` is the same build from the command line.
