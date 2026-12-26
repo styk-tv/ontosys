@@ -22,7 +22,8 @@ fn copy_dir(from: &Path, to: &Path) {
     }
 }
 
-/// Build the fixture of one language, with extra files, as a repository.
+/// Build the fixture of one language, with extra files, as a repository: in memory, then written to disk as it is
+/// built, which gives the same bytes.
 fn build(lang: &str, extra: &[(&str, &str)]) -> String {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -42,6 +43,10 @@ fn build(lang: &str, extra: &[(&str, &str)]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).arg("init").current_dir(&repo).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let nt = fs::read_to_string(repo.join(".ontosys/data/graph.nt")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ontosys")).args(["build", "--spill", "--memory-budget", "4096"]).current_dir(&repo).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!repo.join(".ontosys/data/graph.ttl").exists(), "{lang}: the build written to disk ran (it writes no Turtle)");
+    assert!(fs::read_to_string(repo.join(".ontosys/data/graph.nt")).unwrap() == nt, "{lang}: the build written to disk gives the same graph");
     let _ = fs::remove_dir_all(&root);
     nt
 }

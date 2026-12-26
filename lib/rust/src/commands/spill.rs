@@ -103,9 +103,14 @@ impl MemberView {
     /// Keep `t` when the member links read its predicate.
     pub(crate) fn add(&mut self, t: &Triple) -> anyhow::Result<()> {
         let Some(p) = READ_BY_MEMBERS.iter().position(|q| *q == t.predicate.as_str()) else { return Ok(()) };
-        let (s_kind, s, _) = self.term(t.subject.borrowed())?;
-        let (o_kind, o, o2) = self.term(t.object.borrowed())?;
-        self.rows.push(Row { s, o, o2, p: p as u8, s_kind, o_kind });
+        self.push_row(p as u8, t.subject.borrowed(), t.object.borrowed())
+    }
+
+    /// Keep a row: its predicate's place in [`READ_BY_MEMBERS`], its subject and object.
+    fn push_row(&mut self, p: u8, subject: TermRef<'_>, object: TermRef<'_>) -> anyhow::Result<()> {
+        let (s_kind, s, _) = self.term(subject)?;
+        let (o_kind, o, o2) = self.term(object)?;
+        self.rows.push(Row { s, o, o2, p, s_kind, o_kind });
         Ok(())
     }
 
@@ -187,8 +192,227 @@ impl MemberView {
     }
 }
 
-/// `triples` of graph.nt into `out`; with `view`, each one the member links read is kept there too, in order.
-pub(crate) fn graph(triples: TripleSet, out: &mut Records, redact_emails: bool, mut view: Option<&mut MemberView>) -> anyhow::Result<()> {
+/// The rows of the member view, written to disk as the build makes them: each row the member links read (an IRI
+/// subject, for every member step passes over the others, and a predicate of [`READ_BY_MEMBERS`]) as a record keyed by
+/// its subject, then by its place in the order the rows came. [`project`] reads them back.
+pub(crate) struct ViewRecords {
+    records: Records,
+}
+
+impl ViewRecords {
+    pub(crate) fn create(path: PathBuf) -> anyhow::Result<ViewRecords> {
+        Ok(ViewRecords { records: Records::create(path)? })
+    }
+
+    /// Write `t` when the member links read it.
+    pub(crate) fn add(&mut self, t: &Triple) -> anyhow::Result<()> {
+        let Some(p) = READ_BY_MEMBERS.iter().position(|q| *q == t.predicate.as_str()) else { return Ok(()) };
+        let TermRef::Iri(subject) = t.subject.borrowed() else { return Ok(()) };
+        let mut key = Vec::with_capacity(subject.len() + 10);
+        put_text(&mut key, subject.as_bytes());
+        key.extend_from_slice(&(self.records.count as u64).to_be_bytes());
+        let mut row = vec![p as u8];
+        put_term(&mut row, t.object.borrowed())?;
+        self.records.put(&key, Some(&row))?;
+        Ok(())
+    }
+
+    /// The rows written.
+    pub(crate) fn len(&self) -> usize {
+        self.records.count
+    }
+}
+
+/// `text` into `key` so that keys sort by it and no text's key begins another's: each 0 byte as 0, 255, and two 0
+/// bytes at the end.
+fn put_text(key: &mut Vec<u8>, text: &[u8]) {
+    for &b in text {
+        key.push(b);
+        if b == 0 {
+            key.push(255);
+        }
+    }
+    key.extend_from_slice(&[0, 0]);
+}
+
+/// The text [`put_text`] put at the start of `key`, and where the rest begins.
+fn get_text(key: &[u8]) -> anyhow::Result<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(key.len());
+    let mut i = 0;
+    loop {
+        match (key.get(i), key.get(i + 1)) {
+            (Some(0), Some(0)) => return Ok((out, i + 2)),
+            (Some(0), Some(255)) => {
+                out.push(0);
+                i += 2;
+            }
+            (Some(&b), _) if b != 0 => {
+                out.push(b);
+                i += 1;
+            }
+            _ => anyhow::bail!("a member-view key cut short"),
+        }
+    }
+}
+
+/// An object as its kind, then each of its texts as its length and bytes.
+fn put_term(row: &mut Vec<u8>, t: TermRef<'_>) -> std::io::Result<()> {
+    let (kind, a, b) = match t {
+        TermRef::Iri(i) => (IRI, i, None),
+        TermRef::String(v) => (STRING, v, None),
+        TermRef::LangString { value, lang } => (LANG_STRING, value, Some(lang)),
+        TermRef::Typed { value, datatype } => (TYPED, value, Some(datatype)),
+        TermRef::BlankNode(b) => (BLANK, b, None),
+    };
+    row.push(kind);
+    for text in std::iter::once(a).chain(b) {
+        put_varint(row, text.len())?;
+        row.extend_from_slice(text.as_bytes());
+    }
+    Ok(())
+}
+
+/// One row read back: its place in the order the rows came, its predicate's place, its object's kind and texts.
+struct ViewRow {
+    seq: u64,
+    p: u8,
+    kind: u8,
+    a: String,
+    b: String,
+}
+
+impl ViewRow {
+    fn read(key: &[u8], row: &[u8]) -> anyhow::Result<(Vec<u8>, ViewRow)> {
+        let (subject, at) = get_text(key)?;
+        let seq = u64::from_be_bytes(key.get(at..).and_then(|b| b.try_into().ok()).ok_or_else(|| anyhow::anyhow!("a member-view key without its place"))?);
+        let (&p, rest) = row.split_first().ok_or_else(|| anyhow::anyhow!("a member-view row cut short"))?;
+        let (&kind, mut rest) = rest.split_first().ok_or_else(|| anyhow::anyhow!("a member-view row cut short"))?;
+        let mut text = || -> anyhow::Result<String> {
+            let n = get_varint(&mut rest)?.ok_or_else(|| anyhow::anyhow!("a member-view row cut short"))?;
+            anyhow::ensure!(n <= rest.len(), "a member-view row cut short");
+            let (t, r) = rest.split_at(n);
+            rest = r;
+            Ok(String::from_utf8(t.to_vec())?)
+        };
+        let a = text()?;
+        let b = if matches!(kind, LANG_STRING | TYPED) { text()? } else { String::new() };
+        Ok((subject, ViewRow { seq, p, kind, a, b }))
+    }
+
+    fn object(&self) -> TermRef<'_> {
+        match self.kind {
+            IRI => TermRef::Iri(&self.a),
+            STRING => TermRef::String(&self.a),
+            LANG_STRING => TermRef::LangString { value: &self.a, lang: &self.b },
+            TYPED => TermRef::Typed { value: &self.a, datatype: &self.b },
+            _ => TermRef::BlankNode(&self.a),
+        }
+    }
+}
+
+/// The places in [`READ_BY_MEMBERS`] of `hasField`, `filePath`, `rdf:type`, and the links a declaration holds:
+/// `hasField`, `hasTypeParameter`, `hasImport`.
+const P_TYPE: u8 = 0;
+const P_HAS_FIELD: u8 = 2;
+const P_FILE_PATH: u8 = 6;
+const P_LINKS: [u8; 3] = [2, 3, 4];
+
+/// The kinds of node the member steps look a node of a file up as: what is declared in it, or holds its imports.
+const DECLARES: [&str; 12] = [
+    "http://codeontology.org/ontology/File",
+    "http://codeontology.org/ontology/Module",
+    "http://codeontology.org/ontology/Struct",
+    "http://codeontology.org/ontology/Enum",
+    "http://codeontology.org/ontology/Trait",
+    "http://codeontology.org/ontology/TypeAlias",
+    "http://example.org/code/File",
+    "http://example.org/code/Module",
+    "http://example.org/code/Struct",
+    "http://example.org/code/Enum",
+    "http://example.org/code/Trait",
+    "http://example.org/code/TypeAlias",
+];
+
+/// Whether a node's rows make it one the member steps look up by its file: it has a file path and is a declaration
+/// or holds fields.
+fn declares(rows: &[ViewRow]) -> bool {
+    rows.iter().any(|r| r.p == P_FILE_PATH)
+        && rows.iter().any(|r| r.p == P_HAS_FIELD || (r.p == P_TYPE && r.kind == IRI && DECLARES.contains(&r.a.as_str())))
+}
+
+fn hash_of(text: &[u8]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Each node's rows from the sorted `runs`, in the order they came, given to `each` with the node.
+fn each_node(runs: &[PathBuf], mut each: impl FnMut(&[u8], &[ViewRow]) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let mut node: Vec<u8> = Vec::new();
+    let mut rows: Vec<ViewRow> = Vec::new();
+    merge(runs, |key, row| {
+        let (subject, r) = ViewRow::read(key, row.unwrap_or_default())?;
+        if subject != node {
+            if !rows.is_empty() {
+                each(&node, &rows)?;
+            }
+            rows.clear();
+            node = subject;
+        }
+        rows.push(r);
+        Ok(())
+    })?;
+    if !rows.is_empty() {
+        each(&node, &rows)?;
+    }
+    Ok(())
+}
+
+/// What the member links read of the view on disk, in memory. Each member step looks a node up only when its file
+/// is of the step's language and it is a declaration or holds fields (see [`declares`]), or when such a node holds
+/// it through `hasField`, `hasTypeParameter` or `hasImport`, and passes over every other: a view of those nodes
+/// alone gives each step its links. The view keeps those nodes, every row of each in the order they came, then the
+/// `hasField` rows that name one of them, in the order they came, for a field's owner is the last that names it.
+/// The other nodes' rows are no row a step reads, so their order does not matter. The nodes held through the links
+/// are matched by a 64-bit hash: one more node kept by a shared hash is one more passed over. Reads the sorted runs
+/// twice; `buffer` bytes of records are held at once while they are sorted, and the runs are removed.
+pub(crate) fn project(view: ViewRecords, tmp: &Path, buffer: usize) -> anyhow::Result<MemberView> {
+    let runs = runs_of(view.records, tmp, buffer, "view")?;
+    let mut held: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    each_node(&runs, |_, rows| {
+        if declares(rows) {
+            held.extend(rows.iter().filter(|r| P_LINKS.contains(&r.p) && r.kind == IRI).map(|r| hash_of(r.a.as_bytes())));
+        }
+        Ok(())
+    })?;
+    let mut out = MemberView::default();
+    let mut fields: Vec<(u64, String, String)> = Vec::new();
+    each_node(&runs, |node, rows| {
+        let subject = std::str::from_utf8(node)?;
+        let keep = declares(rows) || held.contains(&hash_of(node));
+        for r in rows {
+            if r.p == P_HAS_FIELD {
+                if r.kind == IRI && held.contains(&hash_of(r.a.as_bytes())) {
+                    fields.push((r.seq, subject.to_string(), r.a.clone()));
+                }
+            } else if keep {
+                out.push_row(r.p, TermRef::Iri(subject), r.object())?;
+            }
+        }
+        Ok(())
+    })?;
+    for p in &runs {
+        std::fs::remove_file(p)?;
+    }
+    fields.sort_unstable_by_key(|f| f.0);
+    for (_, owner, field) in &fields {
+        out.push_row(P_HAS_FIELD, TermRef::Iri(owner), TermRef::Iri(field))?;
+    }
+    Ok(out)
+}
+
+/// `triples` of graph.nt into `out`; with `view`, each one the member links read is written there too, in order.
+pub(crate) fn graph(triples: TripleSet, out: &mut Records, redact_emails: bool, mut view: Option<&mut ViewRecords>) -> anyhow::Result<()> {
     for t in triples {
         if let Some(v) = view.as_deref_mut() {
             v.add(&t)?;
@@ -224,10 +448,58 @@ pub(crate) struct Sorted {
 /// runs are removed. `name` names the file in a refusal, as the build in memory names it. `tmp` holds the runs;
 /// `buffer` bytes of records are held at once.
 pub(crate) fn sort(records: Records, out: &Path, tmp: &Path, buffer: usize, name: &str) -> anyhow::Result<Sorted> {
+    let stem = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let runs = runs_of(records, tmp, buffer, &stem)?;
+    let mut o = BufWriter::with_capacity(1 << 20, File::create(out)?);
+    let mut sha = Sha256::new();
+    let mut lines = 0usize;
+    let mut piece = String::new();
+    let mut before = 0usize;
+    let mut refused: Vec<crate::ontology::Violation> = Vec::new();
+    let mut refused_count = 0usize;
+    let check = |piece: &mut String, before: &mut usize, refused: &mut Vec<crate::ontology::Violation>, refused_count: &mut usize| {
+        let found = crate::ontology::strict_violations(piece);
+        *refused_count += found.len();
+        refused.extend(found.into_iter().take(5usize.saturating_sub(refused.len())).map(|v| crate::ontology::Violation { line: *before + v.line, reason: v.reason }));
+        *before += piece.lines().count();
+        piece.clear();
+    };
+    merge(&runs, |key, written| {
+        let line = written.unwrap_or(key);
+        o.write_all(line)?;
+        o.write_all(b"\n")?;
+        sha.update(line);
+        sha.update(b"\n");
+        lines += 1;
+        piece.push_str(std::str::from_utf8(line).map_err(|_| anyhow::anyhow!("{name}: a line that is not UTF-8"))?);
+        piece.push('\n');
+        if piece.len() >= PIECE {
+            check(&mut piece, &mut before, &mut refused, &mut refused_count);
+        }
+        Ok(())
+    })?;
+    if !piece.is_empty() {
+        check(&mut piece, &mut before, &mut refused, &mut refused_count);
+    }
+    o.flush()?;
+    drop(o);
+    for p in &runs {
+        std::fs::remove_file(p)?;
+    }
+    if refused_count > 0 {
+        let _ = std::fs::remove_file(out);
+        let shown: Vec<String> = refused.iter().map(|v| format!("line {}: {}", v.line, v.reason)).collect();
+        anyhow::bail!("{name} is not strict N-Triples: {refused_count} line(s) refused, e.g. {}", shown.join("; "));
+    }
+    Ok(Sorted { sha256: sha.finalize().iter().map(|b| format!("{b:02x}")).collect(), lines })
+}
+
+/// `records` sorted into at most [`FAN_IN`] runs in `tmp`, named after `stem`, holding `buffer` bytes of records at
+/// once; the records file is removed.
+fn runs_of(records: Records, tmp: &Path, buffer: usize, stem: &str) -> anyhow::Result<Vec<PathBuf>> {
     let Records { mut w, path, .. } = records;
     w.flush()?;
     drop(w);
-    let stem = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut runs = Vec::new();
     {
         let mut r = BufReader::with_capacity(1 << 20, File::open(&path)?);
@@ -284,48 +556,7 @@ pub(crate) fn sort(records: Records, out: &Path, tmp: &Path, buffer: usize, name
         runs = next;
         level += 1;
     }
-    let mut o = BufWriter::with_capacity(1 << 20, File::create(out)?);
-    let mut sha = Sha256::new();
-    let mut lines = 0usize;
-    let mut piece = String::new();
-    let mut before = 0usize;
-    let mut refused: Vec<crate::ontology::Violation> = Vec::new();
-    let mut refused_count = 0usize;
-    let check = |piece: &mut String, before: &mut usize, refused: &mut Vec<crate::ontology::Violation>, refused_count: &mut usize| {
-        let found = crate::ontology::strict_violations(piece);
-        *refused_count += found.len();
-        refused.extend(found.into_iter().take(5usize.saturating_sub(refused.len())).map(|v| crate::ontology::Violation { line: *before + v.line, reason: v.reason }));
-        *before += piece.lines().count();
-        piece.clear();
-    };
-    merge(&runs, |key, written| {
-        let line = written.unwrap_or(key);
-        o.write_all(line)?;
-        o.write_all(b"\n")?;
-        sha.update(line);
-        sha.update(b"\n");
-        lines += 1;
-        piece.push_str(std::str::from_utf8(line).map_err(|_| anyhow::anyhow!("{name}: a line that is not UTF-8"))?);
-        piece.push('\n');
-        if piece.len() >= PIECE {
-            check(&mut piece, &mut before, &mut refused, &mut refused_count);
-        }
-        Ok(())
-    })?;
-    if !piece.is_empty() {
-        check(&mut piece, &mut before, &mut refused, &mut refused_count);
-    }
-    o.flush()?;
-    drop(o);
-    for p in &runs {
-        std::fs::remove_file(p)?;
-    }
-    if refused_count > 0 {
-        let _ = std::fs::remove_file(out);
-        let shown: Vec<String> = refused.iter().map(|v| format!("line {}: {}", v.line, v.reason)).collect();
-        anyhow::bail!("{name} is not strict N-Triples: {refused_count} line(s) refused, e.g. {}", shown.join("; "));
-    }
-    Ok(Sorted { sha256: sha.finalize().iter().map(|b| format!("{b:02x}")).collect(), lines })
+    Ok(runs)
 }
 
 /// How many bytes `a` and `b` share at their start.
@@ -500,10 +731,11 @@ mod tests {
         expected.canonicalize();
         let expected = super::super::build::redact_triples_for_test(expected).to_ntriples();
         let mut r = Records::create(dir.path().join("g.records")).unwrap();
-        let mut view = MemberView::default();
+        let mut view = ViewRecords::create(dir.path().join("v.records")).unwrap();
         graph(set, &mut r, true, Some(&mut view)).unwrap();
         assert_eq!(r.count, 5);
         assert_eq!(view.len(), 1, "only rdf:type is read by the member links");
+        drop(view);
         let (sorted, text) = sorted_text(dir.path(), r, 1 << 20, "graph");
         assert_eq!(text, expected);
         assert_eq!(sorted.lines, 4);
@@ -533,6 +765,111 @@ mod tests {
         assert_eq!(view.iter().collect::<Vec<_>>(), kept.iter().map(Triple::borrowed).collect::<Vec<_>>());
         // http://e/a, A, b0, en, 3, the datatype, http://e/C
         assert_eq!(view.ends.len(), 7);
+    }
+
+    const CODE: &str = "http://example.org/code/";
+    const CO: &str = "http://codeontology.org/ontology/";
+    const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+    fn row(s: &str, p: &str, o: Term) -> Triple {
+        Triple::new(Iri::new(s), Iri::new(p), o)
+    }
+
+    use crate::ontology::Term;
+
+    /// The view on disk gives each node back once, with every row of it in the order the rows came and every kind
+    /// of object as it was, however many runs it is sorted in: a node whose IRI holds a 0 byte, or begins another's,
+    /// is still one node. A node that is not an IRI, or a predicate the member links do not read, is not written.
+    #[test]
+    fn the_view_on_disk_gives_each_node_back_with_its_rows_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let label = "http://www.w3.org/2000/01/rdf-schema#label".to_string();
+        let integer = Iri::new("http://www.w3.org/2001/XMLSchema#integer");
+        let rows = [
+            row("http://e/a", &label, Literal::string("A").into()),
+            row("http://e/a\u{0}b", &label, Literal::LangString { value: "AB".into(), lang: "en".into() }.into()),
+            row("http://e/a", &format!("{CODE}startLine"), Literal::Typed { value: "3".into(), datatype: integer }.into()),
+            row("http://e/a/b", RDF_TYPE, Iri::new("http://e/C").into()),
+            row("http://e/a", &label, Term::blank("b0")),
+            row("http://e/a", "http://e/unread", Literal::string("x").into()),
+            Triple::new(Term::blank("n"), Iri::new(label.as_str()), Literal::string("blank")),
+            row("http://e/a", &label, Literal::string("A").into()),
+        ];
+        let mut view = ViewRecords::create(dir.path().join("v.records")).unwrap();
+        rows.iter().try_for_each(|t| view.add(t)).unwrap();
+        assert_eq!(view.len(), 6);
+        let runs = runs_of(view.records, dir.path(), 1, "view").unwrap();
+        assert!(runs.len() > 1);
+        let mut nodes: Vec<(String, Vec<(u64, String)>)> = Vec::new();
+        each_node(&runs, |node, rows| {
+            let triples = rows.iter().map(|r| (r.seq, format!("{} {:?}", READ_BY_MEMBERS[r.p as usize], r.object()))).collect();
+            nodes.push((String::from_utf8(node.to_vec()).unwrap(), triples));
+            Ok(())
+        })
+        .unwrap();
+        let names: Vec<&str> = nodes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["http://e/a", "http://e/a\u{0}b", "http://e/a/b"]);
+        let seqs: Vec<u64> = nodes[0].1.iter().map(|(s, _)| *s).collect();
+        assert_eq!(seqs, [0, 2, 4, 5], "a repeat is kept, in order");
+        let a: Vec<String> = rows.iter().filter(|t| t.subject.borrowed() == TermRef::Iri("http://e/a") && t.predicate.as_str() != "http://e/unread")
+            .map(|t| format!("{} {:?}", t.predicate.as_str(), t.object.borrowed())).collect();
+        assert_eq!(nodes[0].1.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>(), a);
+        assert!(nodes[1].1[0].1.contains("LangString"));
+        let err = |key: &[u8], row: &[u8]| ViewRow::read(key, row).err().unwrap().to_string();
+        assert_eq!(err(b"ab", b""), "a member-view key cut short");
+        assert_eq!(err(b"a\0", b""), "a member-view key cut short");
+        assert_eq!(err(b"a\0\0", b""), "a member-view key without its place");
+        let key = [b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 7];
+        assert_eq!(err(&key, b""), "a member-view row cut short");
+        assert_eq!(err(&key, &[1]), "a member-view row cut short");
+        assert_eq!(err(&key, &[1, IRI]), "a member-view row cut short");
+        assert_eq!(err(&key, &[1, IRI, 5, b'a']), "a member-view row cut short");
+    }
+
+    /// The projection keeps the nodes a member step looks up by their file (a declaration or a holder of fields,
+    /// with a file path) and the nodes they hold through their links, each with all its rows in order, then every
+    /// `hasField` row that names a held node, in the order they came: a field two owners name keeps both, the last
+    /// last. Every other row is left out; an empty view projects to nothing.
+    #[test]
+    fn the_projection_keeps_what_the_member_steps_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = |t: &str| Literal::string(t).into();
+        let i = |t: &str| Term::from(Iri::new(t));
+        let (has_field, has_import, has_tp, path, label) =
+            (format!("{CO}hasField"), format!("{CODE}hasImport"), format!("{CODE}hasTypeParameter"), format!("{CODE}filePath"), "http://www.w3.org/2000/01/rdf-schema#label".to_string());
+        let rows = [
+            row("http://e/S", RDF_TYPE, i(&format!("{CODE}Struct"))),
+            row("http://e/S", &path, s("a.rs")),
+            row("http://e/S", &has_field, i("http://e/S/f")),
+            row("http://e/fn", RDF_TYPE, i(&format!("{CO}Function"))),
+            row("http://e/fn", &path, s("a.rs")),
+            row("http://e/S/f", &label, s("f")),
+            row("http://e/S", &has_tp, i("http://e/S/T")),
+            row("http://e/S/T", &label, s("T")),
+            row("http://e/F", RDF_TYPE, i(&format!("{CO}File"))),
+            row("http://e/F", &path, s("a.rs")),
+            row("http://e/F", &has_import, i("http://e/F/use")),
+            row("http://e/F/use", &format!("{CODE}importAlias"), s("U")),
+            // a holder of fields with no type it is looked up as, and one with no file path
+            row("http://e/H", &path, s("b.go")),
+            row("http://e/H", &has_field, i("http://e/H/g")),
+            row("http://e/N", RDF_TYPE, i(&format!("{CODE}Struct"))),
+            row("http://e/N", &has_field, i("http://e/N/h")),
+            // the field S holds is named again, last, by a node not looked up
+            row("http://e/Z", &has_field, i("http://e/S/f")),
+            row("http://e/N/h", &label, s("h")),
+        ];
+        let mut view = ViewRecords::create(dir.path().join("v.records")).unwrap();
+        rows.iter().try_for_each(|t| view.add(t)).unwrap();
+        let projected = project(view, dir.path(), 1).unwrap();
+        let want: Vec<TripleRef<'_>> = [8, 9, 10, 11, 12, 0, 1, 6, 7, 5, 2, 13, 16].iter().map(|&n| rows[n].borrowed()).collect();
+        assert_eq!(projected.iter().collect::<Vec<_>>(), want);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "the records and runs are removed");
+        // A view with no row (nothing the member links read) projects to nothing.
+        let empty = ViewRecords::create(dir.path().join("e.records")).unwrap();
+        assert_eq!(project(empty, dir.path(), 1).unwrap().len(), 0);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     /// Two texts with one hash are two texts.

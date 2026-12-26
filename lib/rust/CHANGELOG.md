@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.22.24 — the member view on disk
+
+- In a build written to disk, the triples the member links read are written
+  to disk as they are made and sorted there by node. Only what the links look
+  up is read back into memory, in the order it came: each declaration or
+  holder of fields with its file path, what those hold through `hasField`,
+  `hasTypeParameter` and `hasImport`, and the `hasField` rows that name
+  them. The bytes are the same; vLLM peaks at about 580 MiB (was 800) and
+  builds in an 870 MiB budget.
+- The memory is also checked after the two files are sorted and after the
+  closure check, so a build that returns stayed in its budget.
+
 ## 0.22.23 — a batch forgets the IRIs it claimed
 
 - In a build written to disk, the IRIs a batch's definitions claimed are

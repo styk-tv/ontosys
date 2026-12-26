@@ -1008,8 +1008,8 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     let redact = plan.redact_emails;
     let mut gsink = sp::Records::create(spill.work.join("graph.records"))?;
     let mut csink = sp::Records::create(spill.work.join("complexity.records"))?;
-    // What the member links read of the graph built so far, in its order.
-    let mut view = sp::MemberView::default();
+    // What the member links read of the graph built so far, in its order, on disk.
+    let mut view = sp::ViewRecords::create(spill.work.join("view.records"))?;
     let mut builder = GraphBuilder::new(project_id);
     let apart = builder.plan_batches(sources.iter().map(String::as_str));
     let (mut parsed_count, mut errors) = (0usize, 0usize);
@@ -1093,11 +1093,11 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     }
     drop(builder);
     crate::journal::line(&format!(
-        "held across batches: {} member-view triples, {} attached functions, {} scopes, {} unattached names; the IRIs definitions claimed {}",
-        view.len(),
+        "held across batches: {} attached functions, {} scopes, {} unattached names, and {} rows of the member view on disk; the IRIs definitions claimed {}",
         attached.len(),
         go_scopes.len() + py_scopes.len() + js_scopes.len() + rs_scopes.len(),
         unattached_names.len(),
+        view.len(),
         if apart { "were forgotten after each batch" } else { "were kept: two files read as one name, or one as another's folder" }
     ));
     // As `attach` orders what it attached, over all files.
@@ -1168,7 +1168,11 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
         from = range.end;
     }
     // The member links read the graph built so far and what each before them added.
-    crate::journal::line(&format!("member view: {} triples", view.len()));
+    let on_disk = view.len();
+    // Sorted while the call model is held, so in an eighth of the sort's buffer, or less when the room is less.
+    let mut view = sp::project(view, &spill.work, budget.room_for(tuning.sort_buffer / 8))?;
+    crate::journal::line(&format!("member view: {} of the {on_disk} rows on disk are read by the member links", view.len()));
+    budget.check("the member view")?;
     crate::journal::begin("go members");
     let go = crate::graph::go_members::member_triples_of(project_id, &go_modules, view.iter());
     crate::journal::end("go members");
@@ -1280,6 +1284,7 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     crate::journal::begin("sort graph");
     let graph = sp::sort(gsink, &spill.work.join("graph.nt"), spill.work, buffer, "graph")?;
     crate::journal::end("sort graph");
+    budget.check("the sorted graph")?;
     crate::journal::line(&format!("graph: {} triples", graph.lines));
     crate::report::line(&format!("  Generated {} RDF triples", graph.lines));
     crate::report::blank();
@@ -1290,6 +1295,7 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     crate::journal::begin("sort complexity");
     let complexity = sp::sort(csink, &spill.work.join("complexity.nt"), spill.work, buffer, "complexity.nt")?;
     crate::journal::end("sort complexity");
+    budget.check("the sorted complexity")?;
 
     let (ontosys_commit, ontosys_dirty) = tool_commit();
     let build_facts = crate::graph::build_node::BuildFacts {
@@ -1315,6 +1321,8 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     crate::journal::begin("closure");
     let closure = ClosureMeta::from(crate::closure::check_files(&[&spill.work.join("graph.nt"), &spill.work.join("complexity.nt"), &spill.work.join("build.nt")])?);
     crate::journal::end("closure");
+    // The last check: it judges the most held since the build began, so a build that returns stayed in its budget.
+    budget.check("the closure check")?;
     let meta = BuildMetadata {
         phases_ms: Vec::new(),
         slowest_functions: Vec::new(),
@@ -2370,6 +2378,22 @@ mod tests {
 
     /// A small repository with no C, its own cost catalog overlay and
     /// complexity claims, and addresses in its texts.
+    /// Fields typed by the repository's own types, in each language the member links read: through an import, an
+    /// alias, a nested module, a type parameter.
+    const MEMBERS: &[(&str, &[u8])] = &[
+        ("go.mod", b"module example.org/m\n\ngo 1.22\n"),
+        ("a/a.go", b"package a\n\ntype Addr struct{ Line string }\n"),
+        ("b/b.go", b"package b\n\nimport \"example.org/m/a\"\n\ntype Mode int\n\ntype Box[T any] struct {\n\tItem T\n\tMode Mode\n\tAt   *a.Addr\n\tAll  []a.Addr\n}\n"),
+        ("common.py", b"class Address:\n    line: str = ''\n"),
+        ("spec.py", b"from common import Address as Addr\n\n\nclass Spec:\n    home: Addr\n    many: list[Addr] = []\n    again: 'Spec'\n"),
+        ("web/common.ts", b"export interface Address {\n  line: string;\n}\n"),
+        ("web/spec.ts", b"import { Address as Addr } from './common';\n\nexport interface Spec<T> {\n  home: Addr;\n  item: T;\n  again?: Spec<T>;\n}\n"),
+        ("Cargo.toml", b"[package]\nname = \"m\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", b"pub mod common;\npub mod spec;\n"),
+        ("src/common.rs", b"pub struct Address {\n    pub line: String,\n}\n"),
+        ("src/spec.rs", b"use crate::common::Address as Addr;\n\npub struct Spec<T> {\n    pub home: Addr,\n    pub all: Vec<Addr>,\n    pub item: T,\n}\n\nmod inner {\n    pub struct Deep;\n    pub struct Holder {\n        pub d: Deep,\n    }\n}\n"),
+    ];
+
     const OWN: &[(&str, &[u8])] = &[
         ("orders.py", b"def contains(items, value):\n    \"\"\"Ask a@b.io.\"\"\"\n    for item in items:\n        if item == value:\n            return True\n    return False\n\n\ndef common(a, b):\n    return [x for x in a if contains(b, x)]\n"),
         ("mail.py", b"def mail():\n    return 'c@d.io'\n\n\nclass Box:\n    size: int = 0\n"),
@@ -2402,10 +2426,18 @@ mod tests {
     }
 
     /// Written to disk as it builds, a build gives the bytes the build in
-    /// memory gives, however small its batches and its sort.
+    /// memory gives, however small its batches and its sort, the member links
+    /// of every language included.
     #[test]
     fn a_build_written_to_disk_is_the_build_in_memory() {
-        for tree in [TREE, OWN] {
+        let members = from_files(MEMBERS, &FilesOptions::default()).unwrap().graph_nt;
+        for file in ["b/b.go", "spec.py", "web/spec.ts", "src/spec.rs"] {
+            for link in ["typeRef", "typeVia"] {
+                let n = members.lines().filter(|l| l.contains(&format!("/file/{file}/")) && l.contains(&format!("#{link}>"))).count();
+                assert!(n > 0, "{file} has a field with a {link}");
+            }
+        }
+        for tree in [TREE, OWN, MEMBERS] {
             let options = FilesOptions::default();
             let in_memory = from_files(tree, &options).unwrap();
             for tuning in [SMALLEST, Tuning::of(&no_budget())] {
