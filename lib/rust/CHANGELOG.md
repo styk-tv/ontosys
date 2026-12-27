@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.22.26 — the C model on disk
+
+- In a build written to disk, C's graph is written one file at a time, and
+  each C function's definitions are resolved and written to disk as the
+  model is made, as the other languages' are; C's files and their index are
+  let go once the model is made. The bytes are the same; redis peaks at
+  about 160 MiB (was 330).
+- A build written to disk of a repository with C files alone now writes the
+  project node, as the build in memory does.
+
 ## 0.22.25 — the definitions on disk
 
 - In a build written to disk, each function's definition (its calls, loops,

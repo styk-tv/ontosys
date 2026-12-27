@@ -1096,6 +1096,10 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
         tier_a_ms += started.elapsed().as_millis() as u64;
         budget.check(&format!("batch {} of {} ({} files)", b + 1, all.len(), batch.len()))?;
     }
+    // A repository of C files alone has no batch: its project node is written as a first batch writes it.
+    if all.is_empty() {
+        sp::graph(builder.build_batch(&[], true)?, &mut gsink, redact, Some(&mut view))?;
+    }
     drop(builder);
     crate::journal::line(&format!(
         "held across batches: {} attached functions (their definitions on disk), {} scopes, {} unattached names, and {} rows of the member view on disk; the IRIs definitions claimed {}",
@@ -1138,31 +1142,47 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     crate::report::blank();
 
     let c_index = (!c_files.is_empty()).then(|| lang_c::rdf::index(project_id, &c_files));
-    if let Some(ix) = &c_index {
-        let mut c_triples = TripleSet::new();
-        lang_c::rdf::to_triples(project_id, &c_files, ix, &mut c_triples);
-        lang_c::rdf::oc_call_triples(project_id, &c_files, ix, &mut c_triples);
-        sp::graph(c_triples, &mut gsink, redact, Some(&mut view))?;
+    // One resolution of C's calls, for `code:calls` and the model.
+    let c_calls = c_index.as_ref().map(|ix| std::sync::Arc::new(lang_c::rdf::CCalls::new(project_id, &c_files, ix)));
+    if let (Some(ix), Some(calls)) = (&c_index, &c_calls) {
+        // One file at a time, each triple in the order the build in memory adds it.
+        let headers = lang_c::rdf::headers(&c_files);
+        for f in &c_files {
+            let mut c_triples = TripleSet::new();
+            lang_c::rdf::file_triples(project_id, f, &headers, ix, &mut c_triples);
+            sp::graph(c_triples, &mut gsink, redact, Some(&mut view))?;
+        }
+        for f in &c_files {
+            let mut c_triples = TripleSet::new();
+            lang_c::rdf::file_call_triples(project_id, f, calls, &mut c_triples);
+            sp::graph(c_triples, &mut gsink, redact, Some(&mut view))?;
+        }
+        budget.check("the C graph")?;
     }
     let go_modules = go_modules.with_scopes(go_scopes);
     let py_files = complexity::py_calls::PyFiles(py_scopes);
     let js_files = complexity::js_calls::JsFiles { scopes: js_scopes, packages: js_packages };
     let rs_files = complexity::rs_calls::RsFiles { scopes: rs_scopes, crates: rs_crates };
     let tier_b_started = crate::clock::Instant::now();
-    let mut model = match &c_index {
-        Some(ix) => {
+    let mut disk = complexity::model::OnDisk::create(spill.work.join("model.records"))?;
+    let mut model = match (&c_index, c_calls) {
+        (Some(ix), Some(calls)) => {
             crate::journal::begin("c model");
             let mut links = TripleSet::new();
             complexity::rdf::macro_links(project_id, &c_files, ix, &mut links);
             sp::complexity(links, &mut csink, redact)?;
-            let m = complexity::model::model_from_c(project_id, &c_files, ix);
+            let m = complexity::model::model_from_c_on_disk(project_id, &c_files, calls, &mut disk);
             crate::journal::end("c model");
             m
         }
-        None => complexity::model::Model::default(),
+        _ => complexity::model::Model::default(),
     };
-    let store = spill.work.join("model.records");
-    complexity::model::model_add_scanned_on_disk(&mut model, attached, facts, store, &unattached_names, &go_modules, &py_files, &js_files, &rs_files)?;
+    // What the rest of the build reads of the C files; the files and their index are let go.
+    let macro_bodies = complexity::estimate::macro_bodies(project_id, &c_files);
+    let hash_skipped = c_files.iter().filter(|f| f.hash_skipped).count();
+    let c_count = c_files.len();
+    drop((c_index, c_files));
+    complexity::model::model_add_scanned_on_disk(&mut model, attached, facts, disk, &unattached_names, &go_modules, &py_files, &js_files, &rs_files)?;
     drop(unattached_names);
     budget.check("the call model")?;
     crate::journal::begin("links and members");
@@ -1228,7 +1248,6 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
     complexity::rdf::tier_b_triples(project_id, &model, &tier_b, &call_cycles, &mut tb);
     sp::complexity(tb, &mut csink, redact)?;
     drop(tier_b);
-    let macro_bodies = complexity::estimate::macro_bodies(project_id, &c_files);
     let estimates = complexity::estimate::estimate_all(&model, &call_cycles, &catalog, &macro_bodies);
     drop(macro_bodies);
     let mut findings_by_kind: std::collections::BTreeMap<complexity::findings::FindingKind, usize> = std::collections::BTreeMap::new();
@@ -1283,11 +1302,9 @@ fn build_files_spilled(files: &Files, plan: &Plan, spill: &Spill) -> anyhow::Res
             *by_reason.entry(r).or_default() += 1;
         }
     }
-    let hash_skipped = c_files.iter().filter(|f| f.hash_skipped).count();
-    let c_count = c_files.len();
     // A definition that could not be read was read as none: nothing made from the model is the build's.
     model.disk_error()?;
-    drop((estimates, model, call_cycles, c_index, c_files));
+    drop((estimates, model, call_cycles));
     crate::journal::end("complexity");
 
     // What links the files is gone: the records are sorted into the files.
@@ -2429,6 +2446,15 @@ mod tests {
         warn_islands(&ClosureMeta::from(crate::closure::check(&[""])));
     }
 
+    /// C alone, so no batch: a header's struct and static inline, calls from
+    /// one file to another and to a macro, a callback, and two `#ifdef`
+    /// alternatives of one function.
+    const C_ONLY: &[(&str, &[u8])] = &[
+        ("src/list.h", b"#ifndef LIST_H\n#define LIST_H\nstruct node { int value; struct node *next; };\nstatic inline int head(struct node *n) { return n->value; }\nint length(struct node *n);\n#define TWICE(x) ((x) * 2)\n#endif\n"),
+        ("src/list.c", b"#include \"list.h\"\nint length(struct node *n) {\n  int k = 0;\n  while (n) { k++; n = n->next; }\n  return k;\n}\n"),
+        ("src/main.c", b"#include \"list.h\"\n#ifdef FAST\nint run(struct node *n, int (*cb)(int)) { return length(n) + cb(head(n)); }\n#else\nint run(struct node *n, int (*cb)(int)) { return TWICE(length(n)) + missing(); }\n#endif\n"),
+    ];
+
     /// The sizes that make every step go a piece at a time: one file a batch,
     /// one record a sorted run, one function a batch of estimates.
     const SMALLEST: Tuning = Tuning { batch_bytes: 1, sort_buffer: 1, functions_per_batch: 1 };
@@ -2449,7 +2475,9 @@ mod tests {
                 assert!(n > 0, "{file} has a field with a {link}");
             }
         }
-        for tree in [TREE, OWN, MEMBERS] {
+        let c_only = from_files(C_ONLY, &FilesOptions::default()).unwrap().graph_nt;
+        assert!(c_only.contains("doap#Project>") && c_only.contains("code#calls>"), "{c_only}");
+        for tree in [TREE, OWN, MEMBERS, C_ONLY] {
             let options = FilesOptions::default();
             let in_memory = from_files(tree, &options).unwrap();
             for tuning in [SMALLEST, Tuning::of(&no_budget())] {

@@ -157,53 +157,80 @@ pub fn model_from_c(
     files: &[crate::lang_c::CFile],
     ix: &crate::lang_c::rdf::CIndex,
 ) -> Model {
-    use crate::lang_c::rdf::fn_iri;
+    let calls = crate::lang_c::rdf::CCalls::new(project, files, ix);
+    let (mut m, places) = c_heads(project, files);
+    for (i, at) in places.iter().enumerate() {
+        m.fns[i].defs = c_defs(&m, i, files, at, &calls);
+    }
+    m.c_calls = Some(std::sync::Arc::new(calls));
+    m
+}
+
+/// As [`model_from_c`], each function's definitions written to `disk` as they
+/// are resolved, in the model's order: the model holds none of them. `calls` is
+/// the build's resolution, as [`crate::lang_c::rdf::oc_call_triples`] makes it.
+pub(crate) fn model_from_c_on_disk(
+    project: &str,
+    files: &[crate::lang_c::CFile],
+    calls: std::sync::Arc<crate::lang_c::rdf::CCalls>,
+    disk: &mut OnDisk,
+) -> Model {
+    let (mut m, places) = c_heads(project, files);
+    for (i, at) in places.iter().enumerate() {
+        disk.keep(&c_defs(&m, i, files, at, &calls));
+    }
+    m.c_calls = Some(calls);
+    m
+}
+
+/// The C functions of `files`, numbered as the model numbers them, without
+/// their definitions; and where each definition of each is: its file, and its
+/// place among that file's functions. `#ifdef` alternatives in one file are
+/// one function.
+fn c_heads(project: &str, files: &[crate::lang_c::CFile]) -> (Model, Vec<Vec<(usize, usize)>>) {
     let mut m = Model::default();
-    let mut params: Vec<Vec<Vec<String>>> = Vec::new();
-    for f in files {
-        for func in &f.functions {
-            let def = DefRec {
-                tier_a: func.tier_a.clone(),
-                loops: func.loops.clone(),
-                evidence: func.evidence.clone(),
-                definition_sha256: func.definition_sha256.clone(),
-                targets: Vec::new(),
-                stub: false,
-            };
-            let i = m.add_def(
-                fn_iri(project, &f.path, &func.name),
-                &func.name,
-                &f.path,
-                Grammar::C,
-                def,
-            );
-            if i == params.len() {
-                params.push(Vec::new());
+    let mut places: Vec<Vec<(usize, usize)>> = Vec::new();
+    for (file, f) in files.iter().enumerate() {
+        for (k, func) in f.functions.iter().enumerate() {
+            let i = m.add_head(crate::lang_c::rdf::fn_iri(project, &f.path, &func.name), func.name.clone(), f.path.clone(), Grammar::C);
+            if i == places.len() {
+                places.push(Vec::new());
             }
-            params[i].push(func.params.iter().map(|p| p.name.clone()).collect());
+            places[i].push((file, k));
         }
     }
-    let calls = crate::lang_c::rdf::CCalls::new(project, files, ix);
-    for i in 0..m.fns.len() {
-        let file = m.fns[i].file.clone();
-        for d in 0..m.fns[i].defs.len() {
-            let own_params = &params[i][d];
-            let targets: Vec<Target> = m.fns[i].defs[d]
+    (m, places)
+}
+
+/// The definitions of the `i`th C function, found at `at` among `files`, each
+/// call resolved by `calls`.
+fn c_defs(m: &Model, i: usize, files: &[crate::lang_c::CFile], at: &[(usize, usize)], calls: &crate::lang_c::rdf::CCalls) -> Vec<DefRec> {
+    let file = &m.fns[i].file;
+    at.iter()
+        .map(|&(f, k)| {
+            let func = &files[f].functions[k];
+            let own_params: Vec<String> = func.params.iter().map(|p| p.name.clone()).collect();
+            let targets: Vec<Target> = func
                 .tier_a
                 .calls
                 .iter()
                 .map(|c| match c.kind {
                     // A call through one of the function's own parameters is a callback.
                     CallKind::Direct if own_params.contains(&c.callee) => Target::Indirect,
-                    CallKind::Direct => c_target(&m, calls.resolve(&c.callee, &file), &c.callee),
+                    CallKind::Direct => c_target(m, calls.resolve(&c.callee, file), &c.callee),
                     _ => Target::Indirect,
                 })
                 .collect();
-            m.fns[i].defs[d].targets = targets;
-        }
-    }
-    m.c_calls = Some(std::sync::Arc::new(calls));
-    m
+            DefRec {
+                tier_a: func.tier_a.clone(),
+                loops: func.loops.clone(),
+                evidence: func.evidence.clone(),
+                definition_sha256: func.definition_sha256.clone(),
+                targets,
+                stub: false,
+            }
+        })
+        .collect()
 }
 
 /// A C call's target in the model.
@@ -362,14 +389,36 @@ impl Attached {
     }
 }
 
-/// The definitions being resolved on disk: read from the scan's records, and
-/// written resolved to the model's.
-struct Resolving {
-    facts: Reader,
+/// The model's definitions as they are written to its records on disk, one
+/// function after another in the model's order, from the first function whose
+/// definitions are not held.
+pub(crate) struct OnDisk {
     out: Writer,
     at: Vec<At>,
     /// The first read or write that failed.
     error: Option<anyhow::Error>,
+}
+
+impl OnDisk {
+    pub(crate) fn create(path: std::path::PathBuf) -> std::io::Result<OnDisk> {
+        Ok(OnDisk { out: Writer::create(path)?, at: Vec::new(), error: None })
+    }
+
+    /// Write the next function's definitions.
+    fn keep(&mut self, defs: &[DefRec]) {
+        let span = self.out.put(defs).unwrap_or_else(|e| {
+            self.error.get_or_insert(e.into());
+            Span { offset: 0, len: 0 }
+        });
+        self.at.push(At::of(span, defs));
+    }
+}
+
+/// The definitions being resolved on disk: read from the scan's records, and
+/// written resolved to the model's.
+struct Resolving {
+    facts: Reader,
+    disk: OnDisk,
 }
 
 impl Resolving {
@@ -379,7 +428,7 @@ impl Resolving {
             match self.facts.get(*span) {
                 Ok(d) => defs.extend(d),
                 Err(e) => {
-                    self.error.get_or_insert(e);
+                    self.disk.error.get_or_insert(e);
                 }
             }
         }
@@ -390,11 +439,7 @@ impl Resolving {
         for (d, t) in defs.iter_mut().zip(targets) {
             d.targets = t;
         }
-        let span = self.out.put(&defs).unwrap_or_else(|e| {
-            self.error.get_or_insert(e.into());
-            Span { offset: 0, len: 0 }
-        });
-        self.at.push(At::of(span, &defs));
+        self.disk.keep(&defs);
     }
 }
 
@@ -416,24 +461,26 @@ pub fn model_add_scanned_all(
 
 /// As [`model_add_scanned_all`], each definition already written to `facts`
 /// (by [`Attached::written`]). They are read back one function at a time,
-/// resolved, and written to `store`, where [`Model::defs`] reads them; `facts`
-/// is removed.
+/// resolved, and written to `disk` after what it holds already (C's, from
+/// [`model_from_c_on_disk`]), where [`Model::defs`] reads them; `facts` is
+/// removed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn model_add_scanned_on_disk(
     m: &mut Model,
     attached: Vec<Attached>,
     facts: Reader,
-    store: std::path::PathBuf,
+    disk: OnDisk,
     unattached: &std::collections::BTreeSet<(Grammar, String)>,
     modules: &super::go_calls::GoModules,
     py_files: &super::py_calls::PyFiles,
     js_files: &super::js_calls::JsFiles,
     rs_files: &super::rs_calls::RsFiles,
 ) -> anyhow::Result<()> {
-    let from = m.fns.len();
-    let mut r = Resolving { facts, out: Writer::create(store)?, at: Vec::new(), error: None };
+    // The functions written already are the last of the model's.
+    let from = m.fns.len() - disk.at.len();
+    let mut r = Resolving { facts, disk };
     add_scanned(m, attached, unattached, modules, py_files, js_files, rs_files, Some(&mut r));
-    let Resolving { facts, out, at, error } = r;
+    let Resolving { facts, disk: OnDisk { out, at, error } } = r;
     drop(facts);
     if let Some(e) = error {
         return Err(e.context("the definitions on disk"));
@@ -812,7 +859,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut disk = Model::default();
         let (on, facts) = on_disk(dir.path(), python_attached());
-        model_add_scanned_on_disk(&mut disk, on, facts, dir.path().join("model.records"), &none, &go, &py, &js, &rs).unwrap();
+        let records = OnDisk::create(dir.path().join("model.records")).unwrap();
+        model_add_scanned_on_disk(&mut disk, on, facts, records, &none, &go, &py, &js, &rs).unwrap();
         assert!(!dir.path().join("facts.records").exists(), "the scan's records are removed once resolved");
         assert_eq!(held.fns.len(), 4);
         let helper = held.index_of("urn:t:a.py/helper").unwrap();
@@ -853,14 +901,61 @@ mod tests {
         let mut m = Model::default();
         let (on, _) = on_disk(dir.path(), python_attached());
         let empty = Writer::create(dir.path().join("empty.records")).unwrap().finish().unwrap();
-        let e = model_add_scanned_on_disk(&mut m, on, empty, dir.path().join("model.records"), &none, &go, &py, &js, &rs).unwrap_err();
+        let records = OnDisk::create(dir.path().join("model.records")).unwrap();
+        let e = model_add_scanned_on_disk(&mut m, on, empty, records, &none, &go, &py, &js, &rs).unwrap_err();
         assert_eq!(format!("{e:#}"), "the definitions on disk: failed to fill whole buffer");
         // Written where no write can go.
         let mut m = Model::default();
         let (on, facts) = on_disk(dir.path(), python_attached());
-        let mut r = Resolving { facts, out: Writer::failing(dir.path().join("read-only.records")).unwrap(), at: Vec::new(), error: None };
+        let disk = OnDisk { out: Writer::failing(dir.path().join("read-only.records")).unwrap(), at: Vec::new(), error: None };
+        let mut r = Resolving { facts, disk };
         add_scanned(&mut m, on, &none, &go, &py, &js, &rs, Some(&mut r));
-        assert_eq!(r.at.len(), 4, "each function keeps its place");
-        assert!(r.error.is_some());
+        assert_eq!(r.disk.at.len(), 4, "each function keeps its place");
+        assert!(r.disk.error.is_some());
+    }
+
+    /// C's functions on disk are C's model in memory: the same functions, in
+    /// the same order, with the same definitions and targets; and the scanned
+    /// functions written after them are numbered as in memory.
+    #[test]
+    fn a_c_model_on_disk_is_the_c_model_in_memory() {
+        use crate::lang_c::{extract, new_parser, rdf as crdf};
+        let x = "#ifdef A\nint run(int (*cb)(void)) { return twice() + cb(); }\n#else\nint run(int (*cb)(void)) { return once() + MAC(1); }\n#endif\n#define MAC(x) ((x) + 1)\nstatic int sum(int n) { int t = 0; for (int i = 0; i < n; i++) t += i; return t; }\n";
+        let files = vec![
+            extract(&mut new_parser(), "a/x.c", x, None),
+            extract(&mut new_parser(), "a/z.c", "int twice(void) { return 1; }\nint once(void) { return sum(2); }\n", None),
+            extract(&mut new_parser(), "b/z.c", "int twice(void) { return 2; }\n", None),
+        ];
+        let ix = crdf::index("p", &files);
+        let none = std::collections::BTreeSet::new();
+        let (go, py, js, rs) = (super::super::go_calls::GoModules::default(), super::super::py_calls::PyFiles::default(), super::super::js_calls::JsFiles::default(), super::super::rs_calls::RsFiles::default());
+        let mut held = model_from_c("p", &files, &ix);
+        model_add_scanned_all(&mut held, python_attached(), &none, &go, &py, &js, &rs);
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = OnDisk::create(dir.path().join("model.records")).unwrap();
+        let mut disk = model_from_c_on_disk("p", &files, std::sync::Arc::new(crdf::CCalls::new("p", &files, &ix)), &mut records);
+        assert_eq!(records.at.len(), disk.fns.len(), "every C function is written");
+        let (on, facts) = on_disk(dir.path(), python_attached());
+        model_add_scanned_on_disk(&mut disk, on, facts, records, &none, &go, &py, &js, &rs).unwrap();
+        assert_eq!(disk.disk.as_ref().unwrap().from, 0, "the store holds every function's definitions");
+        let run = held.index_of(crdf::fn_iri("p", "a/x.c", "run").as_str()).unwrap();
+        assert_eq!(held.def_count(run), 2, "two #ifdef alternatives, one function");
+        let run_defs = held.defs(run);
+        let targets: Vec<&Target> = run_defs.iter().flat_map(|d| d.targets.iter()).collect();
+        assert!(targets.contains(&&Target::Indirect), "{targets:?}");
+        assert!(targets.iter().any(|t| matches!(t, Target::Ambiguous(v) if v.len() == 2)), "{targets:?}");
+        assert!(targets.iter().any(|t| matches!(t, Target::Macro(_))), "{targets:?}");
+        assert_eq!(held.fns.len(), 9);
+        for i in 0..held.fns.len() {
+            let (a, b) = (&disk.fns[i], &held.fns[i]);
+            assert_eq!((&a.iri, &a.name, &a.file, a.grammar), (&b.iri, &b.name, &b.file, b.grammar));
+            assert!(a.defs.is_empty(), "nothing is held of a function on disk");
+            assert_eq!(format!("{:?}", disk.defs(i)), format!("{:?}", held.defs(i)));
+            assert_eq!(
+                (disk.def_count(i), disk.all_stub(i), disk.any_deferred(i)),
+                (held.def_count(i), held.all_stub(i), held.any_deferred(i))
+            );
+        }
+        assert!(disk.c_calls.is_some() && disk.disk_error().is_ok());
     }
 }

@@ -178,13 +178,25 @@ fn resolve_include(inc: &str, from: &str, headers: &BTreeSet<&str>) -> Option<St
     None
 }
 
+/// The headers among a build's files: what an `#include` may name.
+pub(crate) fn headers(files: &[CFile]) -> BTreeSet<&str> {
+    files.iter().filter(|f| f.is_header).map(|f| f.path.as_str()).collect()
+}
+
 /// Emit the language-level graph for all files.
 pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleSet) {
-    let headers: BTreeSet<&str> = files.iter().filter(|f| f.is_header).map(|f| f.path.as_str()).collect();
+    let headers = headers(files);
+    for f in files {
+        file_triples(project, f, &headers, ix, out);
+    }
+}
+
+/// [`to_triples`] of one file of a build, whose headers are `headers`: the
+/// triples it adds for that file, in the same order.
+pub(crate) fn file_triples(project: &str, f: &CFile, headers: &BTreeSet<&str>, ix: &CIndex, out: &mut TripleSet) {
     // C's files hang on the project node, as every other language's do.
     let project_iri = Project::new(project, project).iri;
-
-    for f in files {
+    {
         let fi = file_iri(project, &f.path);
         out.add(Triple::new(project_iri.clone(), containment::has_file(), fi.clone()));
         out.add(Triple::type_of(fi.clone(), cx(if f.is_header { "HeaderFile" } else { "SourceFile" })));
@@ -192,7 +204,7 @@ pub fn to_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleS
         out.add(Triple::new(fi.clone(), cx("path"), lit(&f.path)));
         out.add(Triple::new(fi.clone(), cx("parseErrors"), int(f.parse_errors)));
         for inc in &f.includes {
-            let target = match resolve_include(inc, &f.path, &headers) {
+            let target = match resolve_include(inc, &f.path, headers) {
                 Some(p) => file_iri(project, &p),
                 None => {
                     let sys = instance_iri(project, "sysheader", inc);
@@ -574,15 +586,23 @@ impl CCalls {
 /// `code:candidates`. A call through a parameter (a callback) is no edge. A
 /// function-like macro is a definition like a function.
 pub fn oc_call_triples(project: &str, files: &[CFile], ix: &CIndex, out: &mut TripleSet) {
-    use crate::complexity::engine::CallKind;
     let calls = CCalls::new(project, files, ix);
+    for f in files {
+        file_call_triples(project, f, &calls, out);
+    }
+}
+
+/// [`oc_call_triples`] of one file of a build, whose calls `calls` resolves:
+/// the triples it adds for that file, in the same order.
+pub(crate) fn file_call_triples(project: &str, f: &CFile, calls: &CCalls, out: &mut TripleSet) {
+    use crate::complexity::engine::CallKind;
     let symbol = |key: &str, label: &str, out: &mut TripleSet| -> Iri {
         let sym = instance_iri(project, "xsym", key);
         out.add(Triple::type_of(sym.clone(), OC.iri("ExternalSymbol")));
         out.add(Triple::label(sym.clone(), label));
         sym
     };
-    for f in files {
+    {
         for func in &f.functions {
             let caller = fn_iri(project, &f.path, &func.name);
             let params: Vec<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
