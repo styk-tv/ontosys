@@ -99,7 +99,7 @@ Call edges checked against each language's own tooling on real projects:
 curl -fsSL https://raw.githubusercontent.com/styk-tv/ontosys/main/lib/rust/install.sh | sh
 
 # Anywhere else: needs Rust and a C compiler
-cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.17 ontosys-cli
+cargo install --locked --git https://github.com/styk-tv/ontosys --tag v0.22 ontosys-cli
 ```
 
 Then, at the top of any git repository:
