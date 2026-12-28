@@ -9,11 +9,12 @@
 [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/styk-tv/ontosys/blob/main/LICENSE)
 [![status: before 1.0](https://img.shields.io/badge/status-before%201.0-lightgrey.svg)](https://github.com/styk-tv/ontosys/blob/main/lib/rust/CHANGELOG.md)
 
-ontosys turns a git repository's code into a graph. It reads the Go, Rust,
-Python, TypeScript, JavaScript and C with each language's own grammar, and
-writes what it finds to `.ontosys/data/` as an RDF graph: N-Triples and Turtle
-that any RDF tool can read, described by an OWL
-[ontology](https://github.com/styk-tv/ontosys/tree/main/lib/rust/ontology).
+**A repository's code, as a graph.** ontosys reads Go, Rust, Python,
+TypeScript, JavaScript and C, each with the language's own grammar, and writes
+what it finds as RDF: every function, what it calls and what calls it, how
+complex it is, and how its work grows, with the assumptions behind that. Then
+you ask it in SPARQL, at the command line, from Rust, JavaScript or Python, or
+in your browser at [ontosys.io](https://ontosys.io).
 
 ## Deeper than the syntax tree
 
